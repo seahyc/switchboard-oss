@@ -1,6 +1,8 @@
 # Self-hosting
 
-Switchboard runs on macOS or Linux. A source install requires Go 1.25.8 or newer. No database server, model service, gbrain, Honcho, or paid inference API is required for an empty archive or basic message capture.
+Switchboard runs on macOS or Linux. A source install requires Go 1.26 or newer. No database server, model service, gbrain, Honcho, or paid inference API is required for an empty archive or basic message capture.
+
+Before you connect a WhatsApp or Telegram account, read the [account warning](../README.md#warning-your-whatsapp-or-telegram-account-can-be-banned). Both connectors are unofficial clients, and either company can ban the account.
 
 ## Install
 
@@ -49,16 +51,58 @@ Run this in a terminal and leave it running:
   -qr-dir "$HOME/.switchboard"
 ```
 
-The API defaults to `127.0.0.1:8717`; keep it on loopback. The daemon creates a random administrator token at `~/.switchboard/api.token` if the file is missing. Treat that token like a password. In another terminal, use the CLI:
+The API defaults to `127.0.0.1:8717`. The daemon refuses to listen on anything but a loopback address. On first start it creates two random credentials beside each other, each readable only by you:
+
+| File | What it allows | Who uses it |
+| --- | --- | --- |
+| `~/.switchboard/read.token` | Search and read the archive | The CLI and the MCP adapter, by default |
+| `~/.switchboard/api.token` | Everything: connector login, backfill, people-graph changes and, if enabled, sending | You, with `--admin` |
+
+Treat both like passwords. In another terminal, use the CLI:
 
 ```sh
-export SWITCHBOARD_TOKEN_FILE="$HOME/.switchboard/api.token"
 ~/.local/bin/switchboard list-chats
 ```
 
-The default daemon has no connectors registered, so `list-chats` returns an empty list. The CLI also reads the default token file automatically, but the explicit environment setting makes the credential source clear.
+The default daemon has no connectors registered, so `list-chats` returns an empty list. The CLI found `read.token` by itself. A command that changes something needs the administrator token; add `--admin` to it (or set `SWITCHBOARD_ADMIN=1`):
 
-Outbound actions are disabled by default. `-allow-outbound` only enables daemon capability; callers still need to require per-action approval. Do not expose the API on a public interface.
+```sh
+~/.local/bin/switchboard reproject --admin
+```
+
+If your tokens are not in `~/.switchboard`, set `SWITCHBOARD_TOKEN_FILE` to the read token and `SWITCHBOARD_ADMIN_TOKEN_FILE` to the administrator token.
+
+## Sending is off by default
+
+The daemon refuses to send, react, start a chat, tap a button or vote in a poll until it is started with `-allow-outbound`. Sending as you on WhatsApp or Telegram is the most likely way to get an account banned, so leave it off unless you need it.
+
+When you do turn it on:
+
+```sh
+printf '%s\n' 'whatsapp:15555550123@s.whatsapp.net' 'telegram:*' > "$HOME/.switchboard/outbound-allow.txt"
+chmod 600 "$HOME/.switchboard/outbound-allow.txt"
+
+~/.local/bin/switchboardd \
+  -allow-outbound \
+  -outbound-allow-file "$HOME/.switchboard/outbound-allow.txt"
+```
+
+- `-outbound-allow-file` lists the only recipients that can be written to, one per line: an exact chat id as `list-chats` prints it, or `<platform>:*` for every chat on a platform. Lines starting with `#` are comments. An empty list is an error. Without this flag every recipient is allowed and the daemon logs a warning. For `start-chat`, list the recipient as `<platform>:<handle>`.
+- `-outbound-rate-per-min` (default 20) and `-outbound-rate-per-day` (default 500) cap sends across all recipients. A request over the cap is refused with HTTP 429 and a `Retry-After` header. Set a cap to 0 to remove it.
+- Only the administrator token can send. A caller with the read token is refused whatever the flags say.
+
+These limits bound mistakes. They do not replace asking the person before each send: an agent that holds the administrator token should still confirm every message.
+
+## Settings and secrets
+
+Every `switchboardd` flag can also be set through the environment as `SWITCHBOARD_<FLAG>`, with dashes turned into underscores: `-whatsapp-db` becomes `SWITCHBOARD_WHATSAPP_DB`, and `-allow-outbound` becomes `SWITCHBOARD_ALLOW_OUTBOUND=true`. A flag on the command line wins over the environment. [`.env.example`](../.env.example) lists the common ones.
+
+Command-line arguments are visible to every user on the machine through the process list. Keep secrets out of them:
+
+- put a secret in a private file (mode `600`) and pass the path: `-slack-token-file`, `-telegram-app-hash-file`, `-telegram-bot-token-file`, `-meta-token-file`;
+- or set it in a private environment file, for example `SWITCHBOARD_TELEGRAM_APP_HASH`.
+
+The daemon logs a warning when a secret is passed as an argument. For a login code or password, `switchboard auth-submit` reads the value from a file (`--value-file PATH`), from standard input (`--value -`) or from `SWITCHBOARD_AUTH_VALUE`.
 
 ## Connect WhatsApp
 
@@ -73,6 +117,8 @@ Stop the empty daemon with Ctrl-C. Restart it with a separate WhatsApp session d
   -media-root "$HOME/.switchboard/media"
 ```
 
+`-db`, `-api-token-file` and the read token already default to `~/.switchboard`, so the first two flags are shown only to make the paths explicit.
+
 `-media-root` enables attachment storage. Switchboard downloads attachments
 automatically only when the chat's importance score allows it. The CLI or MCP
 `get-media` operation can request an attachment on demand when its source
@@ -86,15 +132,17 @@ The connector starts a QR login and writes the current code to `~/.switchboard/w
 In the CLI terminal, check status and list chats:
 
 ```sh
-~/.local/bin/switchboard auth-status whatsapp
+~/.local/bin/switchboard auth-status whatsapp --admin
 ~/.local/bin/switchboard list-chats --platform whatsapp
 ```
+
+`auth-status` needs the administrator token, like every other step of a connector login.
 
 Messages become available as WhatsApp delivers live messages and any history-sync events. Do not assume every message or deletion is available in the linked-device history. You can disconnect Switchboard from the phone's Linked devices screen; local records remain until you use the documented [local purge process](PRIVACY.md).
 
 ## Other connectors
 
-See [Connector setup and limitations](CONNECTORS.md) for Slack, Telegram, Lark, Gmail, Meta, Instagram, and X. Connectors require their own credentials or sessions and are disabled unless configured. Keep every token, session, and OAuth file out of shell history and source control. Read the [privacy guide](PRIVACY.md) before enabling capture.
+See [Connector setup and limitations](CONNECTORS.md) for Slack, Telegram, Lark, Lark Mail, Gmail, Meta, Instagram, and X. Connectors require their own credentials or sessions and are disabled unless configured. Keep every token, session, and OAuth file out of shell history and source control. Read the [privacy guide](PRIVACY.md) before enabling capture.
 
 ## Run as a Linux user service
 
@@ -106,11 +154,20 @@ systemctl --user enable --now switchboardd.service
 journalctl --user -u switchboardd.service -f
 ```
 
-For WhatsApp or Slack, add the connector flags to the unit's `ExecStart` before starting it. Keep token values in private files.
+The unit reads optional settings from `~/.switchboard/switchboardd.env`, a private file the installer creates. Add connector settings there, one `NAME=value` per line, instead of editing `ExecStart`:
+
+```sh
+SWITCHBOARD_WHATSAPP_DB=/home/you/.switchboard/whatsapp.db
+SWITCHBOARD_MEDIA_ROOT=/home/you/.switchboard/media
+```
+
+Use absolute paths; systemd does not expand `~` or `$HOME` in this file. Restart the unit after a change.
 
 ## Update and back up
 
 Stop the daemon before replacing binaries or copying its SQLite database and connector state. Protect backups as private message data. Install the next release, review its release notes, then restart. The installer preserves state.
+
+An upgrade from a version that had only `api.token` creates `read.token` on the next start. From then on the CLI and the MCP adapter use the read token, so scripts that run administrative or send commands need `--admin` or `SWITCHBOARD_ADMIN=1`. A script that sets `SWITCHBOARD_TOKEN_FILE` to `api.token` keeps working unchanged.
 
 If startup reports a port conflict, stop the existing process or choose another loopback port with `-addr 127.0.0.1:8718`. Point the CLI at it with `SWITCHBOARD_ADDR=127.0.0.1:8718`. Credential files must have mode `600`.
 
@@ -118,6 +175,19 @@ For agent setup using the CLI and PDF retrieval, see [Agent setup](AGENT_SETUP.m
 
 ### WhatsApp pairing does not finish
 
-A successful phone scan is only the first step. Confirm that `switchboard auth-status whatsapp` reports `connected: true` and `needs_auth: false` before treating setup as complete. Scan the current QR file in your private QR directory; a screenshot copied earlier may have expired.
+A successful phone scan is only the first step. Confirm that `switchboard auth-status whatsapp --admin` reports `connected: true` and `needs_auth: false` before treating setup as complete. Scan the current QR file in your private QR directory; a screenshot copied earlier may have expired.
 
 Expired codes are removed and renewed automatically. A pairing failure clears the QR and leaves its failure stage visible in `auth-status` and the daemon log. For a device-store failure, check that the configured WhatsApp database and its directory are writable by the daemon user. Preserve the database and existing linked sessions. After resolving a failure, restart the daemon to retry pairing with a fresh QR.
+
+### A message is missing
+
+Recent live capture and complete history are different guarantees. Before you conclude that something is broken:
+
+1. Check the running version with `switchboardd -version`.
+2. Run `switchboard observability` and look at the connector's state and newest message time. A daemon that answers does not prove every connector is ingesting.
+3. Compare one message from the same account and chat, allowing for time zones. Do not copy message text or credentials into logs or issue reports.
+4. Work out which stage failed: an expired login, a disconnected live session, an incomplete backfill, or a delayed projection. Fix that stage; `switchboard backfill --chat CHAT_ID --admin` asks the connector for older history where the platform still serves it.
+
+### The WhatsApp library is out of date
+
+WhatsApp changes its protocol often, and an old [whatsmeow](https://github.com/tulir/whatsmeow) stops pairing or syncing. Releases are built with a current version; `scripts/check-whatsmeow-current.sh` reports how far behind a source checkout is. Update to the latest release before you report a WhatsApp problem.

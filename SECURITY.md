@@ -2,6 +2,23 @@
 
 Switchboard handles private message content and account credentials. Keep the API bound to loopback, protect the state directory and token files, and do not expose the daemon directly to an untrusted network. Review connector permissions and platform terms before use.
 
+## What the defaults protect
+
+- The API listens only on a loopback address and rejects requests that carry a browser `Origin` header or a non-loopback `Host`.
+- Every request except `/healthz` needs a bearer credential. The read token can search and read. Only the administrator token can log connectors in, change the people graph, start a backfill or send.
+- The CLI and the MCP adapter present the read token unless asked for the administrator one, and never fall back to it.
+- Sending is refused unless the daemon runs with `-allow-outbound`. It can then be limited to listed recipients and is capped per minute and per day.
+- Secrets are read from private files or the environment. Credential files must have mode `600`.
+
+## What they do not protect
+
+- Any process running as your user can read both token files and the database. The read token is a guard against an agent doing more than you meant, not a boundary against other software on your account.
+- The read token can read every stored message, including through `query-sql`.
+- The allow list and rate caps bound a mistake. They do not decide whether a message should be sent; an agent with the administrator token should still ask you first.
+- Connecting WhatsApp or Telegram with an unofficial client can get the account banned. See the [warning](README.md#warning-your-whatsapp-or-telegram-account-can-be-banned).
+
+## Reporting
+
 Please report suspected vulnerabilities privately through the repository's Security tab when private vulnerability reporting is available. Otherwise contact the maintainers privately; do not file a public issue with exploit details. Include the affected version, impact, and a reproducible description. Do not include real message contents, credentials, or session exports in a report.
 
 Security fixes and releases are subject to the publication gates in [RELEASING.md](docs/RELEASING.md). A passing CI run alone does not establish release readiness.
