@@ -188,6 +188,36 @@ Recent live capture and complete history are different guarantees. Before you co
 3. Compare one message from the same account and chat, allowing for time zones. Do not copy message text or credentials into logs or issue reports.
 4. Work out which stage failed: an expired login, a disconnected live session, an incomplete backfill, or a delayed projection. Fix that stage; `switchboard backfill --chat CHAT_ID --admin` asks the connector for older history where the platform still serves it.
 
+### A Telegram message shows the text of a reply to it
+
+Older versions applied every edit of a Telegram reply to the message it replied to. The question took the answer's text, attachments and edit time, and the answer kept its first wording. A bot that streams its answer by editing a reply did this to every question it answered. New edits are stored correctly; rows written before the fix stay wrong until you repair them.
+
+The repair works from the archive's own log, which still holds each message's original payload and every edit with the number of the message it belongs to. It does not contact Telegram, sends nothing, and emits nothing to subscribers, webhooks or workers. Start with a dry run, which only reports:
+
+```sh
+switchboard repair-telegram-edits --admin
+switchboard repair-telegram-edits --admin --apply
+```
+
+The report counts the misdirected edits per chat and what happens to each message, with a few before and after samples (`--samples N`; `--redact` prints lengths instead of text; `--chat CHAT_ID` limits the run to one chat):
+
+| Outcome | Meaning |
+| --- | --- |
+| `restored` | A message that held a reply's edit gets its own content back. |
+| `edit_applied` | A reply gets the edit that was meant for it. |
+| `inserted` | A reply that had no row gets one, made from its edit. |
+| `replaced` | A row the bug made up under a message's id is replaced with that message's own content. |
+| `removed` | A row the bug made up for a message the archive never held is removed. A backfill of the chat can fetch the real message. |
+| `unchanged` | The row is already right. |
+| `deleted` | The message is deleted and stays blank. |
+| `unrecoverable` | The log holds nothing of the message's own to restore from. The row is left alone. |
+
+`--apply` writes in batches, one transaction each. If it stops part way, run it again; a second run after a complete one changes nothing. The log itself is never rewritten. Back up the database first (`sqlite3 switchboard.db ".backup backup.db"` works while the daemon runs).
+
+To work on a database file without the daemon, add `--db PATH`. A dry run opens the file read-only and is safe while the daemon runs. `--db PATH --apply` needs the daemon stopped, like `purge-chat`.
+
+Other stores that copied message text before the repair (an optional integration, an export, an agent's notes) keep what they copied.
+
 ### The WhatsApp library is out of date
 
 WhatsApp changes its protocol often, and an old [whatsmeow](https://github.com/tulir/whatsmeow) stops pairing or syncing. Releases are built with a current version; `scripts/check-whatsmeow-current.sh` reports how far behind a source checkout is. Update to the latest release before you report a WhatsApp problem.

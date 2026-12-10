@@ -70,6 +70,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /backfill", s.handleBackfill)
 	s.mux.HandleFunc("POST /reproject", s.handleReproject)
 	s.mux.HandleFunc("POST /reextract-lid-phones", s.handleReextractLIDPhones)
+	s.mux.HandleFunc("POST /repair/telegram-edits", s.handleRepairTelegramEdits)
 	s.mux.HandleFunc("POST /media/reextract-refs", s.handleReextractMediaRefs)
 	s.mux.HandleFunc("POST /media/revalidate", s.handleRevalidateMedia)
 	s.mux.HandleFunc("POST /social/ingest", s.handleSocialIngest)
@@ -814,6 +815,29 @@ func (s *Server) handleReextractLIDPhones(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, map[string]int{"updated": n})
+}
+
+// handleRepairTelegramEdits gives edits that an old Telegram connector applied to
+// the replied-to message back to their own messages (POST /repair/telegram-edits,
+// body: store.EditRepairOptions). A dry run unless apply is set. It works on the
+// store alone: nothing is ingested, emitted to subscribers or sent. The request
+// stays open for the whole run; if the client goes away the run stops after the
+// batch in hand and a later run finishes it.
+func (s *Server) handleRepairTelegramEdits(w http.ResponseWriter, r *http.Request) {
+	var opts store.EditRepairOptions
+	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	rep, err := s.be.Store().RepairTelegramEdits(r.Context(), opts)
+	if err != nil {
+		slog.Error("API telegram edit repair failed", "apply", opts.Apply, "changes_so_far", rep.Changes, "err", err)
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	slog.Info("telegram edit repair", "apply", opts.Apply, "misdirected_events", rep.MisdirectedEvents,
+		"messages", rep.Messages, "changes", rep.Changes, "elapsed_ms", rep.ElapsedMs)
+	writeJSON(w, rep)
 }
 
 // handleReextractMediaRefs (#48) re-derives downloadable media refs from stored Raw for

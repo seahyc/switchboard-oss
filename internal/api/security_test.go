@@ -31,6 +31,8 @@ func TestSecureHandlerCapabilities(t *testing.T) {
 		{name: "reader", method: "GET", path: "/read", token: "reader", want: 204},
 		{name: "read sql", method: "POST", path: "/query-sql", token: "reader", want: 204},
 		{name: "read cannot maintain", method: "POST", path: "/backfill", token: "reader", want: 403},
+		{name: "read cannot repair", method: "POST", path: "/repair/telegram-edits", token: "reader", want: 403},
+		{name: "admin can repair", method: "POST", path: "/repair/telegram-edits", token: "admin", want: 204},
 		{name: "read cannot see auth", method: "GET", path: "/auth/status", token: "reader", want: 403},
 		{name: "outbound disabled", method: "POST", path: "/send", token: "admin", want: 403},
 		{name: "outbound enabled", method: "POST", path: "/send", token: "admin", allow: true, want: 204},
