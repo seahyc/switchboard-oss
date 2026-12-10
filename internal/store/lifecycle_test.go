@@ -106,6 +106,41 @@ func TestDeleteBeforeBackfillDoesNotExposeText(t *testing.T) {
 	}
 }
 
+// A connector whose edit update is the edited message itself (Telegram) sends the
+// message again with EditedTS set and its real ReplyTo. The edit belongs to that
+// message; the message it replied to must stay exactly as it was.
+func TestEditOfAReplyLeavesTheParentAlone(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	base := time.Now().UTC().Truncate(time.Second)
+	parent := mkMsg(event.PlatformTelegram, "user:1:10", "telegram:user:1", "approval card", base)
+	reply := mkMsg(event.PlatformTelegram, "user:1:11", "telegram:user:1", "ok", base.Add(time.Second))
+	reply.ReplyTo = parent.ID
+	edited := reply
+	edited.Text = "ok go ahead"
+	editedAt := base.Add(2 * time.Second)
+	edited.EditedTS = &editedAt
+	for _, m := range []event.Message{parent, reply, edited} {
+		if _, err := s.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotParent, _, err := s.MessageByID(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotParent.Text != "approval card" || gotParent.EditedTS != nil {
+		t.Fatalf("parent changed by an edit of its reply: text=%q edited=%v", gotParent.Text, gotParent.EditedTS)
+	}
+	gotReply, _, err := s.MessageByID(ctx, reply.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReply.Text != "ok go ahead" || gotReply.EditedTS == nil || gotReply.ReplyTo != parent.ID {
+		t.Fatalf("reply after its edit: text=%q edited=%v reply_to=%q", gotReply.Text, gotReply.EditedTS, gotReply.ReplyTo)
+	}
+}
+
 func TestMutationLogReplayPreservesFinalState(t *testing.T) {
 	s := mustOpen(t)
 	ctx := context.Background()
