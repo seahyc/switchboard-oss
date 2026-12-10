@@ -130,4 +130,3 @@ type gbContext struct {
 	ChatIDs  []string
 	Snippets []string
 }
-

@@ -60,7 +60,7 @@ func TestRollUpMergesIdentitiesIntoCanonical(t *testing.T) {
 func TestRollUpFromProvider(t *testing.T) {
 	now := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
 	prov := mockStatsProvider{stats: []PersonStat{
-		{Platform: "gmail", SenderID: "x@y.com", MsgCount: 5, LastTS: now.AddDate(0, 0, -200)},
+		{Platform: "gmail", SenderID: "x@y.example.com", MsgCount: 5, LastTS: now.AddDate(0, 0, -200)},
 	}}
 	stats, err := prov.PersonStats(context.Background())
 	if err != nil {
@@ -68,7 +68,7 @@ func TestRollUpFromProvider(t *testing.T) {
 	}
 	got := RollUpSignals([]CanonicalMembership{{
 		CanonicalID: "canon-email-x", Name: "X", Identified: true,
-		Members: []IdentityRef{{"gmail", "x@y.com"}},
+		Members: []IdentityRef{{"gmail", "x@y.example.com"}},
 	}}, stats, now)
 	if got[0].RecencyDays != 200 {
 		t.Fatalf("RecencyDays=%d want 200", got[0].RecencyDays)

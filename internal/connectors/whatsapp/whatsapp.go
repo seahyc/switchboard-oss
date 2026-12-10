@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,8 +50,8 @@ import (
 const qrPNGSize = 512
 
 // deviceName is how switchboard's device appears in the user's WhatsApp Linked
-// Devices list — distinct from any other linked client (e.g. the old Baileys
-// "hermes agent" entry) so the user can identify and manage it unambiguously.
+// Devices list — distinct from any other linked client (e.g. another
+// agent's entry) so the user can identify and manage it unambiguously.
 const deviceName = "Switchboard"
 
 const (
@@ -58,10 +59,18 @@ const (
 	mediaRetryWaitTimeout = 20 * time.Second
 )
 
+// outboundClient isolates the network boundary for synthetic payload tests.
+type outboundClient interface {
+	SendMessage(context.Context, types.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	UploadReader(context.Context, io.Reader, io.ReadWriteSeeker, whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
+}
+
 // Connector is the WhatsApp implementation of connectors.Connector.
 type Connector struct {
+	db        *sql.DB // the session store's handle, for the WAL checkpoint on shutdown
 	container *sqlstore.Container
 	client    *whatsmeow.Client
+	outbound  outboundClient // network boundary; defaults to client
 	log       waLog.Logger
 
 	mu           sync.Mutex
@@ -81,6 +90,8 @@ type Connector struct {
 	chatLabels map[string]map[string]bool
 
 	mediaRetryWaiters map[types.MessageID][]chan *events.MediaRetry
+
+	problems *connectors.ProblemLog // trouble signals, read by Problems()
 }
 
 // compile-time interface checks.
@@ -90,6 +101,8 @@ var (
 	_ connectors.ChatMetadataProvider = (*Connector)(nil)
 	_ connectors.AnchoredBackfiller   = (*Connector)(nil)
 	_ connectors.MediaSender          = (*Connector)(nil)
+	_ connectors.Relinker             = (*Connector)(nil)
+	_ connectors.ProblemReporter      = (*Connector)(nil)
 )
 
 // New opens (or creates) the whatsmeow session store at dbPath and builds the
@@ -99,6 +112,8 @@ func New(ctx context.Context, dbPath string, logger waLog.Logger) (*Connector, e
 	if logger == nil {
 		logger = waLog.Noop
 	}
+	problems := &connectors.ProblemLog{}
+	logger = withProblemCounts(logger, problems)
 	versionOnce.Do(func() {
 		if err := prepareWAVersion(ctx); err != nil {
 			logger.Warnf("Could not fetch current WhatsApp client version; using bundled version: %v", err)
@@ -120,17 +135,30 @@ func New(ctx context.Context, dbPath string, logger waLog.Logger) (*Connector, e
 		}
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", dbPath)
-	container, err := sqlstore.New(ctx, "sqlite", dsn, logger.Sub("sqlstore"))
+	// WAL so readers don't block writers. In the old rollback-journal mode the
+	// burst of writes right after pairing (history sync, push names, prekeys) hit
+	// "database is locked": on 26 Nov the initial chat-state fetch failed that way
+	// and the new device then received no incoming messages. The longer timeout
+	// covers the rest of that burst.
+	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: open session store: %w", err)
 	}
+	container := sqlstore.NewWithDB(db, "sqlite", logger.Sub("sqlstore"))
+	if err := container.Upgrade(ctx); err != nil {
+		_ = container.Close()
+		return nil, fmt.Errorf("whatsapp: upgrade session store: %w", err)
+	}
+	// No post-open PrepareFile: closing a second fd on an open SQLite file drops
+	// this process's fcntl locks on it (see store.Open). Files were secured above.
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: load device: %w", err)
 	}
 
 	c := &Connector{
+		db:                db,
 		container:         container,
 		client:            whatsmeow.NewClient(device, logger.Sub("client")),
 		log:               logger,
@@ -138,6 +166,7 @@ func New(ctx context.Context, dbPath string, logger waLog.Logger) (*Connector, e
 		labelNames:        make(map[string]string),
 		chatLabels:        make(map[string]map[string]bool),
 		mediaRetryWaiters: make(map[types.MessageID][]chan *events.MediaRetry),
+		problems:          problems,
 	}
 	// DESKTOP is not mapped by whatsmeow's automatic QR client-type selection.
 	c.client.QRClientType = whatsmeow.PairClientElectron
@@ -350,12 +379,27 @@ func (c *Connector) Connect(ctx context.Context, out chan<- event.Message) error
 
 	<-ctx.Done()
 	c.client.Disconnect()
+	c.checkpoint()
 
 	c.mu.Lock()
 	c.out = nil
 	c.ctx = nil
 	c.mu.Unlock()
 	return ctx.Err()
+}
+
+// checkpoint folds the session store's WAL into the database file, so a stopped
+// daemon leaves the whole session in whatsapp.db and a file copy of it (a backup)
+// is current. The handle stays open; a checkpoint is safe while it is in use.
+func (c *Connector) checkpoint() {
+	if c.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := c.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		c.log.Warnf("Session store WAL checkpoint failed: %v", err)
+	}
 }
 
 // Backfill routes WhatsApp history into out (source=backfill) until ctx is
@@ -515,21 +559,20 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 		return "", errors.New("whatsapp: media send not implemented in v1")
 	}
 
+	ci, err := c.replyContext(req.ChatID, req.ReplyTo, req.ReplyTarget)
+	if err != nil {
+		return "", err
+	}
 	var msg *waE2E.Message
-	if req.ReplyTo != "" {
-		msg = &waE2E.Message{
-			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text: proto.String(req.Text),
-				ContextInfo: &waE2E.ContextInfo{
-					StanzaID: proto.String(stripPlatformPrefix(req.ReplyTo)),
-				},
-			},
-		}
+	if ci != nil {
+		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(req.Text), ContextInfo: ci,
+		}}
 	} else {
 		msg = &waE2E.Message{Conversation: proto.String(req.Text)}
 	}
 
-	resp, err := c.client.SendMessage(ctx, jid, msg)
+	resp, err := c.outboundClient().SendMessage(ctx, jid, msg)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp: send: %w", err)
 	}
@@ -547,7 +590,11 @@ func (c *Connector) SendMedia(ctx context.Context, req connectors.MediaSendReque
 	if req.Body == nil {
 		return "", errors.New("whatsapp: media body required")
 	}
-	resp, err := c.client.UploadReader(ctx, req.Body, nil, whatsmeow.MediaDocument)
+	ci, err := c.mediaSendContextInfo(req)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.outboundClient().UploadReader(ctx, req.Body, nil, whatsmeow.MediaDocument)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp: upload media: %w", err)
 	}
@@ -576,30 +623,35 @@ func (c *Connector) SendMedia(ctx context.Context, req connectors.MediaSendReque
 	if req.Text != "" {
 		doc.Caption = proto.String(req.Text)
 	}
-	if ci := mediaSendContextInfo(req); ci != nil {
-		doc.ContextInfo = ci
-	}
+	doc.ContextInfo = ci
 
-	sent, err := c.client.SendMessage(ctx, jid, &waE2E.Message{DocumentMessage: doc})
+	sent, err := c.outboundClient().SendMessage(ctx, jid, &waE2E.Message{DocumentMessage: doc})
 	if err != nil {
 		return "", fmt.Errorf("whatsapp: send media: %w", err)
 	}
 	return event.MakeID(event.PlatformWhatsApp, sent.ID), nil
 }
 
-func mediaSendContextInfo(req connectors.MediaSendRequest) *waE2E.ContextInfo {
-	if req.ReplyTo == "" && !req.MarkForwarded {
-		return nil
+func (c *Connector) outboundClient() outboundClient {
+	if c.outbound != nil {
+		return c.outbound
 	}
-	ci := &waE2E.ContextInfo{}
-	if req.ReplyTo != "" {
-		ci.StanzaID = proto.String(stripPlatformPrefix(req.ReplyTo))
+	return c.client
+}
+
+func (c *Connector) mediaSendContextInfo(req connectors.MediaSendRequest) (*waE2E.ContextInfo, error) {
+	ci, err := c.replyContext(req.ChatID, req.ReplyTo, req.ReplyTarget)
+	if err != nil {
+		return nil, err
 	}
 	if req.MarkForwarded {
+		if ci == nil {
+			ci = &waE2E.ContextInfo{}
+		}
 		ci.IsForwarded = proto.Bool(true)
 		ci.ForwardingScore = proto.Uint32(1)
 	}
-	return ci
+	return ci, nil
 }
 
 // React adds an emoji reaction to a message. Passing an empty emoji removes a
@@ -764,6 +816,9 @@ func (c *Connector) ReactAs(ctx context.Context, chatID, msgID, senderID, emoji 
 // the daemon always has a current PNG via Status(). On success it flips to
 // Connected so the daemon's driver proceeds to live ingest.
 func (c *Connector) Login(ctx context.Context) (connectors.LoginStatus, error) {
+	if c.client.Store.Deleted {
+		c.resetDevice()
+	}
 	if c.client.Store.ID != nil {
 		if !c.client.IsConnected() {
 			if err := c.client.Connect(); err != nil {
@@ -794,6 +849,29 @@ func (c *Connector) Login(ctx context.Context) (connectors.LoginStatus, error) {
 	case <-time.After(30 * time.Second):
 		return connectors.LoginStatus{NeedsAuth: true, Detail: "waiting for QR code"}, nil
 	}
+}
+
+// NeedsRelink implements connectors.Relinker. A "Log out" from the phone makes
+// whatsmeow delete the paired session; nothing restarts pairing on its own, so
+// the daemon calls Login again when this reports true.
+func (c *Connector) NeedsRelink() bool {
+	c.mu.Lock()
+	running := c.loginRunning
+	c.mu.Unlock()
+	return !running && c.client.Store.Deleted
+}
+
+// resetDevice replaces a client whose session whatsmeow deleted with a fresh,
+// unpaired device. After deletion the old device's stores are no-ops, so it can
+// never pair again; only a new device can show a usable QR code.
+func (c *Connector) resetDevice() {
+	c.client.Disconnect()
+	client := whatsmeow.NewClient(c.container.NewDevice(), c.log.Sub("client"))
+	client.AddEventHandler(c.handleEvent)
+	c.mu.Lock()
+	c.client = client
+	c.mu.Unlock()
+	c.log.Warnf("Paired session was deleted (logged out remotely); starting a new device for re-pairing")
 }
 
 // runQRLoop keeps generating QR codes until paired or ctx is cancelled. Each
@@ -863,6 +941,10 @@ func (c *Connector) runQRLoop(ctx context.Context, first chan<- connectors.Login
 // whether pairing succeeded and whether the caller should renew an expired QR.
 // Pairing failures remain visible until login is explicitly retried.
 func (c *Connector) consumeQR(qrChan <-chan whatsmeow.QRChannelItem, report func(connectors.LoginStatus)) (paired, retry bool) {
+	log := c.log
+	if log == nil {
+		log = waLog.Noop
+	}
 	for item := range qrChan {
 		switch item.Event {
 		case "code":
@@ -877,7 +959,7 @@ func (c *Connector) consumeQR(qrChan <-chan whatsmeow.QRChannelItem, report func
 				c.mu.Unlock()
 			} else {
 				c.setQRDetail("QR rendering failed")
-				c.log.Errorf("QR rendering failed: %v", err)
+				log.Errorf("QR rendering failed: %v", err)
 				report(connectors.LoginStatus{NeedsAuth: true, Detail: "QR rendering failed"})
 				return false, false
 			}
@@ -887,18 +969,22 @@ func (c *Connector) consumeQR(qrChan <-chan whatsmeow.QRChannelItem, report func
 			c.qrPNG = nil
 			c.qrDetail = "authenticated"
 			c.mu.Unlock()
+			log.Infof("QR pairing succeeded")
 			report(connectors.LoginStatus{Connected: true, Detail: "authenticated"})
 			return true, false
 		case "timeout":
+			log.Debugf("QR window expired without a scan")
 			c.setQRDetail("qr timeout")
 			return false, true
 		default:
+			// "err-*" and other failures. Log it as well as caching it: a failed
+			// scan would otherwise leave no trace once login is retried.
 			detail := "qr " + item.Event
 			if item.Error != nil {
 				detail += ": " + pairingErrorDetail(item.Error)
 			}
 			c.setQRDetail(detail)
-			c.log.Errorf("WhatsApp pairing failed: %s", detail)
+			log.Errorf("WhatsApp pairing failed: %s", detail)
 			report(connectors.LoginStatus{NeedsAuth: true, Detail: detail})
 			return false, false
 		}
@@ -960,9 +1046,20 @@ func (c *Connector) Status(_ context.Context) (connectors.LoginStatus, error) {
 // handleEvent is the single whatsmeow event handler. It normalizes messages and
 // history into canonical events and fans them out without blocking the socket.
 func (c *Connector) handleEvent(evt any) {
+	c.noteProblem(evt)
 	switch v := evt.(type) {
 	case *events.Message:
-		c.emit(mapMessage(v, c.accountID(), event.SourceLive, nowUTC()))
+		// A message whose first part only hands over encryption keys arrives
+		// again under the same id with its content. The store keeps the first
+		// event per id, so emitting the key-only part would drop the content.
+		if keyOnly(v.Message) {
+			return
+		}
+		m := mapMessage(v, c.accountID(), event.SourceLive, nowUTC())
+		if m.Kind == event.KindSystem {
+			c.log.Infof("Unclassified message %s: fields=%v raw=%v", v.Info.ID, messageFields(v.Message), messageFields(v.RawMessage))
+		}
+		c.emit(m)
 
 	case *events.HistorySync:
 		c.handleHistorySync(v)

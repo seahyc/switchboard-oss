@@ -223,7 +223,7 @@ func (c *Client) backfillRoom(ctx context.Context, network, roomID string, since
 		token = next
 	}
 	// Honest reporting: how much we actually got + the oldest ts reached. We never
-	// claim "complete" — IG lazy-loads/expires history (see docs/META_CONNECTOR.md).
+	// claim "complete" — IG lazy-loads/expires history.
 	if emitted > 0 {
 		c.log.Info("meta backfill done", "network", network, "room", roomID,
 			"emitted", emitted, "oldest_ts", time.UnixMilli(oldest).UTC())
@@ -418,7 +418,7 @@ func (c *Connector) status(ctx context.Context) (connectors.LoginStatus, error) 
 	if !ok {
 		return connectors.LoginStatus{
 			NeedsAuth: true,
-			Detail:    fmt.Sprintf("%s not logged in on the bridge — provide cookies once (see docs/META_CONNECTOR.md §4). %s", c.network, detail),
+			Detail:    fmt.Sprintf("%s not logged in on the bridge — log in to the bridge once with its login command (see the mautrix-meta documentation). %s", c.network, detail),
 		}, nil
 	}
 	return connectors.LoginStatus{Connected: true, Detail: detail}, nil

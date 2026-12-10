@@ -187,25 +187,28 @@ func TestProjection_StaleBeyondMaxAgeDropped(t *testing.T) {
 func TestProjection_ExcludesConfiguredBotChat(t *testing.T) {
 	t.Setenv("SWITCHBOARD_EXCLUDED_CHAT_IDS", "telegram:user:100000002")
 	r := testReader(t)
-	addChat(t, r, "telegram:user:100000002", "dm", "Mamba", "important")
-	addMsg(t, r, "b1", "telegram:user:100000002", "2026-06-12T06:59:00Z", "ACK-PREBRIEF", "Mamba", 0, 0)
+	addChat(t, r, "telegram:user:100000002", "dm", "Helper Bot", "important")
+	addMsg(t, r, "b1", "telegram:user:100000002", "2026-06-12T06:59:00Z", "ACK-PREBRIEF", "Helper Bot", 0, 0)
 	now := mustTime("2026-06-12T07:00:00Z")
 	p, _ := r.Project(context.Background(), ProjectionConfig{Now: now})
 	for _, c := range p.WaitingOnMe {
 		if c.ChatID == "telegram:user:100000002" {
-			t.Errorf("Mamba bot chat must be excluded from projections, got %+v", c)
+			t.Errorf("bot chat must be excluded from projections, got %+v", c)
 		}
 	}
 }
 
 func TestCandidateMessages_ExcludesBotAndTestProbes(t *testing.T) {
 	t.Setenv("SWITCHBOARD_EXCLUDED_CHAT_IDS", "telegram:user:100000002")
+	t.Setenv("SWITCHBOARD_EXCLUDED_TEXT_MARKERS", "[probe 100%]|[other_marker]")
 	r := testReader(t)
-	addChat(t, r, "telegram:user:100000002", "dm", "Mamba", "important")
+	addChat(t, r, "telegram:user:100000002", "dm", "Helper Bot", "important")
 	addChat(t, r, "telegram:user:100000001", "dm", "Self", "important")
-	addMsg(t, r, "b1", "telegram:user:100000002", "2026-06-12T06:00:00Z", "Open Olympus test surface", "Mamba", 0, 0)
-	addMsg(t, r, "t1", "telegram:user:100000001", "2026-06-12T06:01:00Z", "[olympus E2E test] probe ping", "Self", 1, 0)
+	addMsg(t, r, "b1", "telegram:user:100000002", "2026-06-12T06:00:00Z", "status surface opened", "Helper Bot", 0, 0)
+	addMsg(t, r, "t1", "telegram:user:100000001", "2026-06-12T06:01:00Z", "[probe 100%] probe ping", "Self", 1, 0)
 	addMsg(t, r, "real", "telegram:user:100000001", "2026-06-12T06:02:00Z", "I'll send Bob the deck by Friday", "Self", 1, 0)
+	// "%" and "_" in a marker are literal text, not LIKE wildcards.
+	addMsg(t, r, "lit", "telegram:user:100000001", "2026-06-12T06:03:00Z", "[probe 100x] I'll send Dana the notes by Friday", "Self", 1, 0)
 
 	cands, err := r.CandidateMessages(context.Background(), time.Time{}, 50)
 	if err != nil {
@@ -216,13 +219,24 @@ func TestCandidateMessages_ExcludesBotAndTestProbes(t *testing.T) {
 		ids[c.ID] = true
 	}
 	if ids["b1"] {
-		t.Error("Mamba bot chat message must be excluded from extraction candidates")
+		t.Error("bot chat message must be excluded from extraction candidates")
 	}
 	if ids["t1"] {
-		t.Error("[olympus E2E test] probe must be excluded from extraction candidates")
+		t.Error("a message carrying a configured marker must be excluded from extraction candidates")
 	}
 	if !ids["real"] {
 		t.Error("the genuine (unmarked) commitment message must still be a candidate")
+	}
+	if !ids["lit"] {
+		t.Error("a marker must match literally; a near miss must still be a candidate")
+	}
+}
+
+func TestNothingIsExcludedByDefault(t *testing.T) {
+	t.Setenv("SWITCHBOARD_EXCLUDED_CHAT_IDS", "")
+	t.Setenv("SWITCHBOARD_EXCLUDED_TEXT_MARKERS", "")
+	if len(excludedChats()) != 0 || len(excludedTextMarkers()) != 0 {
+		t.Fatal("exclusions must be empty unless the operator configures them")
 	}
 }
 

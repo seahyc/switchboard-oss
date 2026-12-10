@@ -39,7 +39,7 @@ type PersonSignals struct {
 
 	// IsSelf marks the account owner's own canonical (any member identity is self).
 	// Self is excluded from the core network — "who matters to ME" is never me/the
-	// agent's own bot identity (e.g. the Mamba telegram bot ranked into inner).
+	// agent's own bot identity (e.g. an assistant's own Telegram bot ranked into inner).
 	IsSelf bool `json:"is_self,omitempty"`
 }
 

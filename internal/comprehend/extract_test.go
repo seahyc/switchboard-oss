@@ -159,7 +159,7 @@ func TestBrief_DueTodayFromCommitments(t *testing.T) {
 	r := testReader(t)
 	st, _ := OpenStore(":memory:")
 	defer st.Close()
-	now := mustTime("2026-06-12T03:00:00Z") // 11:00 SGT on the 12th
+	now := mustTime("2026-06-12T03:00:00Z") // 11:00 in the fixture zone (UTC+8) on the 12th
 	_ = st.PutCommitment(context.Background(), Commitment{
 		Who: "me", ToWhom: "Bob", What: "send the deck", Due: "2026-06-12",
 		Status: CommitmentOpen, SourceMsgID: "telegram:x:1", SourceTS: now,
@@ -177,7 +177,7 @@ func TestBrief_DueTodayFromCommitments(t *testing.T) {
 	}
 }
 
-func TestExtractor_FallsBackToChatmockWhenLocalFails(t *testing.T) {
+func TestExtractor_FallsBackToSmartWhenLocalFails(t *testing.T) {
 	r := testReader(t)
 	st, _ := OpenStore(":memory:")
 	defer st.Close()

@@ -176,7 +176,20 @@ if ((install_systemd)); then
   db_unit="$(systemd_quote "$state_dir/switchboard.db")"
   state_unit="$(systemd_quote "$state_dir")"
   token_unit="$(systemd_quote "$state_dir/api.token")"
+  # EnvironmentFile= takes a bare path: no quoting, only "%" needs escaping.
+  env_file="$state_dir/switchboardd.env"
+  if [[ "$env_file" == *$'\n'* || "$env_file" == *$'\r'* ]]; then
+    echo "error: state directory path cannot contain a line break" >&2
+    exit 1
+  fi
+  if [[ ! -e "$env_file" ]]; then
+    (umask 077 && printf '%s\n' \
+      '# Private settings for switchboardd, one NAME=value per line.' \
+      '# Every flag can be set as SWITCHBOARD_<FLAG>; see .env.example.' > "$env_file")
+  fi
+  env_unit="${env_file//%/%%}"
   sed \
+    -e "s|@ENVFILE@|$(sed_escape "$env_unit")|g" \
     -e "s|@EXEC@|$(sed_escape "$exec_unit")|g" \
     -e "s|@DB@|$(sed_escape "$db_unit")|g" \
     -e "s|@STATE@|$(sed_escape "$state_unit")|g" \
@@ -184,6 +197,7 @@ if ((install_systemd)); then
     "$script_dir/switchboardd-standalone.service" > "$unit_path"
   chmod 600 "$unit_path"
   echo "Installed user unit at $unit_path (not enabled or started)."
+  echo "Private settings file: $env_file"
 fi
 
 echo "Installed binaries in $prefix/bin; private state directory: $state_dir"

@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
 // Optional capability interfaces. The base Connector stays minimal + frozen;
@@ -104,6 +106,7 @@ type MediaSendRequest struct {
 	ChatID          string
 	Text            string // optional caption
 	ReplyTo         string
+	ReplyTarget     *event.Message // daemon-resolved original for native quotes
 	Type            string
 	MIME            string
 	Name            string

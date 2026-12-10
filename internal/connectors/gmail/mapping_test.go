@@ -23,7 +23,7 @@ func sampleMessage() *gmailapi.Message {
 			MimeType: "multipart/mixed",
 			Headers: []*gmailapi.MessagePartHeader{
 				{Name: "From", Value: "Alice Smith <alice@example.com>"},
-				{Name: "To", Value: "owner@example.com, Bob <bob@other.com>"},
+				{Name: "To", Value: "owner@example.com, Bob <bob@other.example.com>"},
 				{Name: "Cc", Value: "carol@example.org"},
 				{Name: "Subject", Value: "Lunch Friday?"},
 				{Name: "Message-ID", Value: "<msg-abc-123@example.com>"},
@@ -93,9 +93,9 @@ func TestMapMessage(t *testing.T) {
 
 	// mentions = To + Cc; the user's own address is among them (=> addressed to me).
 	wantMentions := map[string]bool{
-		"owner@example.com": true,
-		"bob@other.com":     true,
-		"carol@example.org": true,
+		"owner@example.com":     true,
+		"bob@other.example.com": true,
+		"carol@example.org":     true,
 	}
 	if len(m.Mentions) != len(wantMentions) {
 		t.Errorf("mentions = %v, want %d entries", m.Mentions, len(wantMentions))

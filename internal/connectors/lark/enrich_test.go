@@ -17,12 +17,12 @@ func TestProfilesFromUsers(t *testing.T) {
 	users := []*larkcontact.User{
 		{
 			OpenId: ptr("ou_a"), UserId: ptr("u_a"), Name: ptr("Alice"),
-			Email: ptr("alice@personal.com"), Mobile: ptr("+6591234567"),
+			Email: ptr("alice@personal.example.com"), Mobile: ptr("+6591234567"),
 		},
 		{
 			// no personal email → fall back to enterprise_email
 			OpenId: ptr("ou_b"), Name: ptr("Bob"),
-			EnterpriseEmail: ptr("bob@corp.com"),
+			EnterpriseEmail: ptr("bob@corp.example.com"),
 		},
 		nil, // nil entries skipped
 	}
@@ -30,10 +30,10 @@ func TestProfilesFromUsers(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("want 2 profiles, got %d", len(got))
 	}
-	if got[0] != (Profile{OpenID: "ou_a", UserID: "u_a", DisplayName: "Alice", Email: "alice@personal.com", Phone: "+6591234567"}) {
+	if got[0] != (Profile{OpenID: "ou_a", UserID: "u_a", DisplayName: "Alice", Email: "alice@personal.example.com", Phone: "+6591234567"}) {
 		t.Errorf("profile A = %+v", got[0])
 	}
-	if got[1].Email != "bob@corp.com" {
+	if got[1].Email != "bob@corp.example.com" {
 		t.Errorf("enterprise_email fallback failed: %+v", got[1])
 	}
 }
@@ -103,7 +103,7 @@ func TestEnrichSkipsNonUserIDs(t *testing.T) {
 	}
 	e := newEnricherWithFetch(fetch)
 
-	got, err := e.Enrich(context.Background(), []string{"ou_real", "cli_a961b7c1a8785eef", "cli_bot", "ou_other"})
+	got, err := e.Enrich(context.Background(), []string{"ou_real", "cli_0000000000000001", "cli_bot", "ou_other"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,8 +191,8 @@ func TestContactBatchFetchMockedAPI(t *testing.T) {
 	  "msg": "success",
 	  "data": {
 	    "items": [
-	      {"open_id":"ou_a","user_id":"u_a","name":"Alice","email":"alice@personal.com","mobile":"+6591234567"},
-	      {"open_id":"ou_b","name":"Bob","enterprise_email":"bob@corp.com"}
+	      {"open_id":"ou_a","user_id":"u_a","name":"Alice","email":"alice@personal.example.com","mobile":"+6591234567"},
+	      {"open_id":"ou_b","name":"Bob","enterprise_email":"bob@corp.example.com"}
 	    ]
 	  }
 	}`
@@ -221,10 +221,10 @@ func TestContactBatchFetchMockedAPI(t *testing.T) {
 	for _, p := range profiles {
 		byID[p.OpenID] = p
 	}
-	if byID["ou_a"].Email != "alice@personal.com" || byID["ou_a"].Phone != "+6591234567" {
+	if byID["ou_a"].Email != "alice@personal.example.com" || byID["ou_a"].Phone != "+6591234567" {
 		t.Errorf("ou_a = %+v", byID["ou_a"])
 	}
-	if byID["ou_b"].Email != "bob@corp.com" {
+	if byID["ou_b"].Email != "bob@corp.example.com" {
 		t.Errorf("ou_b enterprise_email fallback = %+v", byID["ou_b"])
 	}
 	if gotAuth != "Bearer u-test-token" {

@@ -2,8 +2,8 @@
 // switchboard. Every connector (WhatsApp, Telegram, Lark) MUST emit exactly
 // this Message shape. Schema changes go through the lead (core) only.
 //
-// The JSON contract mirrors docs/SPEC.md verbatim — field names, nesting, and
-// semantics are part of the frozen interface. Do not rename or drop fields.
+// This file is the JSON contract: field names, nesting, and semantics are part
+// of the frozen interface. Do not rename or drop fields.
 package event
 
 import (
@@ -18,6 +18,7 @@ const (
 	PlatformTelegram  = "telegram"
 	PlatformLark      = "lark"
 	PlatformGmail     = "gmail"
+	PlatformLarkMail  = "larkmail"
 	PlatformInstagram = "instagram"
 	PlatformX         = "x"
 	PlatformSlack     = "slack"

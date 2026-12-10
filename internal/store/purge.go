@@ -60,6 +60,11 @@ func (s *Store) PurgeChat(ctx context.Context, chatID string) (PurgeResult, erro
 	if err := deleteCount(ctx, tx, nil, `DELETE FROM messages_fts WHERE chat_id=?`, chatID); err != nil {
 		return PurgeResult{}, fmt.Errorf("purge chat: delete full-text rows: %w", err)
 	}
+	if len(messageIDs) > 0 {
+		if err := deleteIDs(ctx, tx, "fts_meta", messageIDs); err != nil {
+			return PurgeResult{}, fmt.Errorf("purge chat: delete full-text map: %w", err)
+		}
+	}
 	if exists, err := tableExists(ctx, tx, "message_versions"); err != nil {
 		return PurgeResult{}, fmt.Errorf("purge chat: inspect message versions: %w", err)
 	} else if exists && len(messageIDs) > 0 {

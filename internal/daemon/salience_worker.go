@@ -15,7 +15,7 @@ import (
 // reproject, so a contact going quiet/active doesn't re-tier; the tick keeps membership
 // current against the default inner≥10 threshold. Tunable via
 // SWITCHBOARD_SALIENCE_TICK_MIN (minutes).
-const salienceTickDefault = 15 * time.Minute
+const salienceTickDefault = time.Hour
 
 // runSalienceWorker periodically recomputes salience so tiers self-heal + stay fresh.
 // It exists because the ONLY other periodic RecomputeSalience lives in runMatcherWorker,

@@ -14,10 +14,10 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
-// Honcho user-model ingestion (narrow v1, flagged off by default via
-// HONCHO_INGEST_ENABLED). Switchboard feeds its canonical firehose into the SAME
-// "hermes" Honcho workspace Hermes uses, so the user-model sees the user's REAL
-// relationships, not just chats with Hermes. NARROW SCOPE: WhatsApp DMs with INNER-tier
+// Honcho user-model ingestion (narrow v1, off unless HONCHO_INGEST_ENABLED is set).
+// Switchboard feeds its canonical firehose into a Honcho workspace (HONCHO_WORKSPACE;
+// point it at the one your agent uses), so the user model sees the user's REAL
+// relationships, not just chats with the agent. NARROW SCOPE: WhatsApp DMs with INNER-tier
 // people only, message bodies. Importance/judgment lives in Honcho's deriver — switchboard
 // only POSTs text + ids.
 //
@@ -25,12 +25,21 @@ import (
 // queue and POSTs to Honcho OFF the live-ingest hot path, so Honcho/deriver load can never
 // back up message ingestion.
 const (
-	honchoWorkspace     = "hermes"
 	honchoSessionPrefix = "switchboard:whatsapp:dm:"
 	honchoQueueSize     = 2048
 )
 
 type personRef struct{ id, name, handle string }
+
+// envEnabled reports whether an opt-in variable is switched on: any value
+// except empty, 0, false, no and off.
+func envEnabled(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
 
 // honchoSink is a pipeline.Sink that feeds inner-tier WhatsApp DMs into Honcho. It holds
 // its deps directly (proj/store/log) rather than *Daemon so it can be constructed before

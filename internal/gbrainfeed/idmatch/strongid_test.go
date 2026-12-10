@@ -30,20 +30,20 @@ func TestSharedStrongIdentifier(t *testing.T) {
 		},
 		{
 			"DIFFERENT emails (the google-noreply false-merge class) → never merge",
-			PersonRecord{CanonicalID: "g1", PrimaryName: "Google", Emails: []string{"google-noreply@google.com"}},
-			PersonRecord{CanonicalID: "g2", PrimaryName: "Google", Emails: []string{"no-reply@accounts.google.com"}},
+			PersonRecord{CanonicalID: "g1", PrimaryName: "Google", Emails: []string{"google-noreply@mail.example.com"}},
+			PersonRecord{CanonicalID: "g2", PrimaryName: "Google", Emails: []string{"no-reply@accounts.mail.example.com"}},
 			"",
 		},
 		{
 			"exactly-shared ROLE address (noreply@) → never merge (a service, not a person)",
-			PersonRecord{CanonicalID: "n1", PrimaryName: "Acme A", Emails: []string{"noreply@acme.com"}},
-			PersonRecord{CanonicalID: "n2", PrimaryName: "Acme B", Emails: []string{"noreply@acme.com"}},
+			PersonRecord{CanonicalID: "n1", PrimaryName: "Acme A", Emails: []string{"noreply@acme.example.com"}},
+			PersonRecord{CanonicalID: "n2", PrimaryName: "Acme B", Emails: []string{"noreply@acme.example.com"}},
 			"",
 		},
 		{
 			"exactly-shared generic local-part (info@) on different domains → never merge",
-			PersonRecord{CanonicalID: "i1", Emails: []string{"info@a.com"}},
-			PersonRecord{CanonicalID: "i2", Emails: []string{"info@a.com"}},
+			PersonRecord{CanonicalID: "i1", Emails: []string{"info@a.example.com"}},
+			PersonRecord{CanonicalID: "i2", Emails: []string{"info@a.example.com"}},
 			"",
 		},
 		{
@@ -93,8 +93,8 @@ func TestCandidateGenSurfacesStrongIDPairs(t *testing.T) {
 	people := []PersonRecord{
 		{CanonicalID: "lid", PrimaryName: "", Phones: []string{"15555550102"}},
 		{CanonicalID: "wa", PrimaryName: "Totally Different Name", Phones: []string{"15555550102"}},
-		{CanonicalID: "e1", PrimaryName: "A", Emails: []string{"jane.doe@corp.com"}},
-		{CanonicalID: "e2", PrimaryName: "B", Emails: []string{"jane.doe@corp.com"}},
+		{CanonicalID: "e1", PrimaryName: "A", Emails: []string{"jane.doe@corp.example.com"}},
+		{CanonicalID: "e2", PrimaryName: "B", Emails: []string{"jane.doe@corp.example.com"}},
 	}
 	g := NewCandidateGenerator(DefaultCandidateConfig, nil)
 	var phonePair, emailPair bool
@@ -144,7 +144,7 @@ func TestCandidateGenCrossTypeHandleEmail(t *testing.T) {
 		{CanonicalID: "tg", PrimaryName: "Morgan", Handles: []string{"morganexample"}},
 		{CanonicalID: "gm", PrimaryName: "M. Example", Emails: []string{"morganexample@example.org"}},
 		// generic local-part must NOT bridge strangers
-		{CanonicalID: "s1", PrimaryName: "A", Emails: []string{"info@a.com"}},
+		{CanonicalID: "s1", PrimaryName: "A", Emails: []string{"info@a.example.com"}},
 		{CanonicalID: "s2", PrimaryName: "B", Handles: []string{"info"}},
 	}
 	g := NewCandidateGenerator(DefaultCandidateConfig, nil)

@@ -19,7 +19,7 @@ type Drafter struct {
 	Reader *Reader
 	Store  *Store
 	Local  ChatModel // ollama 3b — bulk
-	Smart  ChatModel // chatmock — top items (optional)
+	Smart  ChatModel // stronger model for the top items (optional)
 
 	LocalModel string
 	SmartModel string
@@ -53,9 +53,6 @@ func (d *Drafter) logger() *slog.Logger {
 func (d *Drafter) withDefaults() {
 	if d.LocalModel == "" {
 		d.LocalModel = "qwen2.5:3b-instruct"
-	}
-	if d.SmartModel == "" {
-		d.SmartModel = "gpt-5.4-mini"
 	}
 	if d.TopN == 0 {
 		d.TopN = 4
@@ -191,7 +188,7 @@ func renderDraftUser(c WaitingCard, thread []ThreadMsg) string {
 // cleanDraft strips reasoning blocks, wrapping quotes/labels/fences a model
 // sometimes adds, and clips to a sane chat length.
 func cleanDraft(s string) string {
-	// Reasoning models (chatmock gpt-5*) emit <think>...</think> before the reply.
+	// Reasoning models can emit <think>...</think> before the reply.
 	s = reThink.ReplaceAllString(s, "")
 	// If an unterminated <think> remains (truncation), drop everything up to the
 	// last </think>, else from the tag onward.

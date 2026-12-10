@@ -123,7 +123,7 @@ type Backend interface {
 	AuthSubmit(ctx context.Context, platform, field, value string) error
 	// ConnectorHealth is a read-only health snapshot for one connector (#37): connected
 	// + last_error (surfaces auth failures) + newest ingested ts + account. Backs GET
-	// /connectors/{name}/health for olympus's re-auth auto-ack. No mutation.
+	// /connectors/{name}/health, which a monitor can poll after a re-auth. No mutation.
 	ConnectorHealth(ctx context.Context, name string) (ConnectorHealth, error)
 	// Observability is the phase-2 read-only health snapshot: per-platform coverage,
 	// ingestion lag, connector health, and last backfill-sweep convergence delta.
@@ -269,8 +269,8 @@ type GrepResult struct {
 	Hint      string          `json:"hint,omitempty"`
 }
 
-// ConnectorHealth is the read-only health snapshot for one connector (#37) — used by
-// olympus to auto-ack "inbox sync live" after a re-auth restart. connected: authed +
+// ConnectorHealth is the read-only health snapshot for one connector (#37) — for a
+// monitor to confirm "inbox sync live" after a re-auth restart. connected: authed +
 // running (no auth/conn error). last_error: the connector's last error ("" when
 // healthy — surfaces invalid_grant / auth failures). newest_ts: newest ingested
 // message ts for the platform (RFC3339; "" if none) → "caught up through <time>".
@@ -280,6 +280,10 @@ type ConnectorHealth struct {
 	LastError string `json:"last_error"`
 	NewestTS  string `json:"newest_ts,omitempty"`
 	Account   string `json:"account,omitempty"`
+	// Problems counts the connector's trouble signals (undecryptable messages, failed
+	// state syncs, disconnects) over the last hour and day. A connector can be
+	// connected and still be missing messages; this is how that shows.
+	Problems map[string]ProblemCount `json:"problems,omitempty"`
 }
 
 // QuerySQLBody is the POST /query-sql request (#36): the read-only SELECT to run.
@@ -318,9 +322,11 @@ type PlatformObservability struct {
 	// IngestionLagSeconds is now − newest message ts; large/growing → ingestion stalled.
 	IngestionLagSeconds int64 `json:"ingestion_lag_seconds"`
 	// ConnectorConnected is nil when no live connector is registered for the platform.
-	ConnectorConnected *bool           `json:"connector_connected,omitempty"`
-	ConnectorLastError string          `json:"connector_last_error,omitempty"`
-	LastSweep          *BackfillRunDTO `json:"last_sweep,omitempty"`
+	ConnectorConnected *bool  `json:"connector_connected,omitempty"`
+	ConnectorLastError string `json:"connector_last_error,omitempty"`
+	// ConnectorProblems: see ConnectorHealth.Problems.
+	ConnectorProblems map[string]ProblemCount `json:"connector_problems,omitempty"`
+	LastSweep         *BackfillRunDTO         `json:"last_sweep,omitempty"`
 }
 
 // BackfillRunDTO is the last recorded sweep run for a platform (convergence delta).
@@ -331,6 +337,13 @@ type BackfillRunDTO struct {
 	Flooded        bool   `json:"flooded"`
 	IngestedBefore int    `json:"ingested_before"`
 	IngestedAfter  int    `json:"ingested_after"`
+}
+
+// ProblemCount is how often one kind of connector problem happened recently.
+type ProblemCount struct {
+	LastHour int    `json:"last_hour"`
+	LastDay  int    `json:"last_day"`
+	LastAt   string `json:"last_at"`
 }
 
 // CardIdentity is one platform identity attached to a canonical person.
@@ -424,6 +437,15 @@ type VoteBody struct {
 type BackfillBody struct {
 	ChatID string    `json:"chat_id"`
 	Since  time.Time `json:"since,omitempty"`
+	// Before, when set, pages history back from the newest stored message at
+	// or before this time instead of from the chat's oldest message.
+	Before time.Time `json:"before,omitempty"`
+}
+
+// BeforeBackfiller is implemented by backends that can page a chat's history
+// back from a chosen point.
+type BeforeBackfiller interface {
+	BackfillBefore(ctx context.Context, chatID string, before time.Time) error
 }
 
 // OKResult is a generic acknowledgement.

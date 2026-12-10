@@ -30,9 +30,9 @@ func TestParseSearchHits(t *testing.T) {
 	}
 
 	// Multiple results.
-	multi := "Search results:\n\n* `111` / Alpha Co\n* `222` / Beta Bridal\n* `333` / Gamma"
+	multi := "Search results:\n\n* `111` / Alpha Co\n* `222` / Beta Co\n* `333` / Gamma"
 	hits = parseSearchHits(multi)
-	if len(hits) != 3 || hits[1].ID != "222" || hits[1].Name != "Beta Bridal" {
+	if len(hits) != 3 || hits[1].ID != "222" || hits[1].Name != "Beta Co" {
 		t.Errorf("multi hits = %+v", hits)
 	}
 

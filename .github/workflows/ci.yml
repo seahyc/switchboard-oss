@@ -23,3 +23,9 @@ jobs:
       - run: go vet ./...
       - run: python3 scripts/test_package_licenses.py
       - run: bash -n scripts/install-standalone.sh
+      - run: bash -n scripts/check-whatsmeow-current.sh
+      - name: Warn when whatsmeow is stale
+        run: scripts/check-whatsmeow-current.sh --max-age-days 21 --warn-only
+      - name: Privacy scan of the tree
+        run: python3 scripts/privacy-scan.py --tree
+      - run: python3 scripts/test_privacy_scan.py

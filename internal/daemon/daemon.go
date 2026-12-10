@@ -55,7 +55,9 @@ type Daemon struct {
 	log   *slog.Logger
 
 	qrDir      string
-	addr       string // bound API address (for building media http_url); set in Run
+	relinkMu   sync.Mutex
+	relinking  map[string]bool // connectors with a re-pairing driveLogin in flight
+	addr       string          // bound API address (for building media http_url); set in Run
 	events     chan event.Message
 	connectors map[string]connectors.Connector
 	ig         *igweb.Client // read-only Instagram private-web browser (#25); nil = disabled
@@ -105,7 +107,10 @@ type Config struct {
 	MediaCapBytes   int64
 	MediaPerFileMax int64
 	MediaTypes      []string // if set, only these attachment types are downloaded
-	MediaRatePerMin int      // throttle: max downloads/min (0 = unlimited)
+	// MediaEagerPlatforms also download media from normal-importance chats
+	// (platforms whose servers expire media, e.g. whatsapp).
+	MediaEagerPlatforms []string
+	MediaRatePerMin     int // throttle: max downloads/min (0 = unlimited)
 
 	// Identity matcher (#19) — the off-ingest LLM adjudication worker. The two
 	// store feeds (IdentityContext + PersonStats) are ALWAYS wired (cheap,
@@ -115,7 +120,7 @@ type Config struct {
 	// off until the lead gates the eval scorecard).
 	EnableMatcher    bool
 	OllamaURL        string        // explicit base URL; empty → OLLAMA_URL / optional OLLAMA_CONTAINER / localhost
-	OllamaModel      string        // adjudication model (default qwen2.5:3b-instruct; 7b removed by vm-gov OOM fix)
+	OllamaModel      string        // adjudication model (default qwen2.5:3b-instruct, small enough for a modest machine)
 	MatchInterval    time.Duration // gap between adjudication sweeps (default 6h)
 	MatchPaceSeconds int           // per-call CPU breathing gap in seconds (default 3) so the sweep never starves live ingest
 }
@@ -163,9 +168,11 @@ func New(cfg Config) (*Daemon, error) {
 	}
 
 	// Identity feeds (#15 salience + #19 matcher context): store-backed, read-only,
-	// pulled off-ingest by the projector. Always wired — they're cheap and the
-	// salience feed powers the people-graph ranking independent of the LLM matcher.
-	feeds := idfeeds.NewIdentityFeeds(st.DB())
+	// pulled off-ingest by the projector. Always wired — the salience feed powers the
+	// people-graph ranking independent of the LLM matcher. They read from the
+	// read-only pool: PersonStats aggregates the whole messages table, and on the
+	// one-connection writer pool that stalled every ingest Append for minutes.
+	feeds := idfeeds.NewIdentityFeeds(st.ReadDB())
 	proj.SetIdentityContextProvider(feeds)
 	proj.SetPersonStatsProvider(feeds)
 
@@ -213,12 +220,17 @@ func New(cfg Config) (*Daemon, error) {
 				types[t] = true
 			}
 		}
+		eager := map[string]bool{}
+		for _, p := range cfg.MediaEagerPlatforms {
+			eager[p] = true
+		}
 		mm, err := media.NewManager(st, media.Config{
-			Root:          cfg.MediaRoot,
-			CapBytes:      cfg.MediaCapBytes,
-			PerFileMax:    cfg.MediaPerFileMax,
-			IncludedTypes: types,
-			RatePerMin:    cfg.MediaRatePerMin,
+			EagerPlatforms: eager,
+			Root:           cfg.MediaRoot,
+			CapBytes:       cfg.MediaCapBytes,
+			PerFileMax:     cfg.MediaPerFileMax,
+			IncludedTypes:  types,
+			RatePerMin:     cfg.MediaRatePerMin,
 		}, logger)
 		if err != nil {
 			return nil, fmt.Errorf("media store: %w", err)
@@ -239,12 +251,19 @@ func New(cfg Config) (*Daemon, error) {
 	// set, so the binary deploys dormant (go-live is a deliberate flip after sink verify).
 	// The sink is non-blocking + its worker POSTs off the ingest hot path (see honcho.go).
 	var honchoHS *honchoSink
-	if os.Getenv("HONCHO_INGEST_ENABLED") != "" {
-		honchoHS = newHonchoSink(proj, st, logger, honcho.New(os.Getenv("HONCHO_BASE_URL"), honchoWorkspace))
+	if envEnabled("HONCHO_INGEST_ENABLED") {
+		honchoHS = newHonchoSink(proj, st, logger, honcho.New(os.Getenv("HONCHO_BASE_URL"), os.Getenv("HONCHO_WORKSPACE")))
 		sinks = append(sinks, pipeline.WithSink(honchoHS))
 		logger.Info("honcho user-model ingestion ENABLED (narrow: WA DMs + inner-tier)")
 	}
 	pipe := pipeline.New(st, sinks...)
+	go func() {
+		// Learn the user's ids from their past messages and repair mentions_self
+		// on rows stored before those ids were known.
+		if err := pipe.SeedSelf(context.Background()); err != nil {
+			logger.Warn("seeding self ids failed", "err", err)
+		}
+	}()
 
 	return &Daemon{
 		store:         st,
@@ -320,6 +339,12 @@ func (d *Daemon) Send(ctx context.Context, req connectors.SendRequest) (string, 
 	if err != nil {
 		return "", err
 	}
+	if platformOf(req.ChatID) == event.PlatformWhatsApp && req.ReplyTo != "" {
+		req.ReplyTarget, err = d.whatsAppReplyTarget(ctx, req.ChatID, req.ReplyTo)
+		if err != nil {
+			return "", err
+		}
+	}
 	sentID, err := c.Send(ctx, req)
 	if err != nil {
 		return "", err
@@ -390,6 +415,13 @@ func (d *Daemon) SendMedia(ctx context.Context, req api.SendMediaBody) (string, 
 	if !ok {
 		return "", fmt.Errorf("send_media unsupported on %q", c.Name())
 	}
+	var replyTarget *event.Message
+	if platformOf(req.ChatID) == event.PlatformWhatsApp && req.ReplyTo != "" {
+		replyTarget, err = d.whatsAppReplyTarget(ctx, req.ChatID, req.ReplyTo)
+		if err != nil {
+			return "", err
+		}
+	}
 
 	row, rc, err := d.media.Get(ctx, req.MediaID)
 	if err != nil {
@@ -416,6 +448,7 @@ func (d *Daemon) SendMedia(ctx context.Context, req api.SendMediaBody) (string, 
 		ChatID:          req.ChatID,
 		Text:            req.Text,
 		ReplyTo:         req.ReplyTo,
+		ReplyTarget:     replyTarget,
 		Type:            row.Type,
 		MIME:            mime,
 		Name:            name,
@@ -426,6 +459,20 @@ func (d *Daemon) SendMedia(ctx context.Context, req api.SendMediaBody) (string, 
 		AsDocument:      req.AsDocument,
 		Body:            rc,
 	})
+}
+
+// whatsAppReplyTarget resolves only in the requested chat. PN and LID chats are
+// not interchangeable without authoritative alias evidence; never guess.
+func (d *Daemon) whatsAppReplyTarget(ctx context.Context, chatID, replyTo string) (*event.Message, error) {
+	id := event.MakeID(event.PlatformWhatsApp, strings.TrimPrefix(replyTo, event.PlatformWhatsApp+":"))
+	m, found, err := d.store.MessageByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("whatsapp: resolve reply target: %w", err)
+	}
+	if !found || m.Platform != event.PlatformWhatsApp || m.ChatID != chatID {
+		return nil, fmt.Errorf("whatsapp: reply target %q not found in chat %q", replyTo, chatID)
+	}
+	return &m, nil
 }
 
 // React implements api.Backend. For platforms whose reaction key needs the
@@ -628,6 +675,29 @@ func (d *Daemon) Backfill(ctx context.Context, chatID string, since time.Time) e
 	return d.safeBackfill(ctx, c.Name(), c, chatID, since)
 }
 
+// BackfillBefore pages a chat's history back from its newest stored message
+// at or before before.
+func (d *Daemon) BackfillBefore(ctx context.Context, chatID string, before time.Time) error {
+	c, err := d.connectorFor(chatID)
+	if err != nil {
+		return err
+	}
+	ab, ok := c.(connectors.AnchoredBackfiller)
+	if !ok {
+		return fmt.Errorf("backfill before: %s cannot page history from a message", c.Name())
+	}
+	id, fromMe, ts, found, err := d.store.NewestMessageAtOrBefore(ctx, chatID, before)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("backfill before: no stored message in %s at or before %s", chatID, before.Format(time.RFC3339))
+	}
+	bctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return d.safeAnchoredBackfill(bctx, c.Name(), ab, chatID, id, fromMe, ts, 200)
+}
+
 // safeAnchoredBackfill runs a connector's anchored backfill under recover().
 func (d *Daemon) safeAnchoredBackfill(ctx context.Context, name string, ab connectors.AnchoredBackfiller, chatID, oldestID string, fromMe bool, oldestTS time.Time, count int) (err error) {
 	defer func() {
@@ -663,7 +733,7 @@ func (d *Daemon) AuthStatus(ctx context.Context, platform string) (connectors.Lo
 }
 
 // ConnectorHealth returns a read-only health snapshot for one connector (#37) — for
-// olympus's re-auth auto-ack. connected/last_error come from the connector's Status();
+// a monitor's re-auth check. connected/last_error come from the connector's Status();
 // newest_ts + account come from the store (newest ingested message for the platform).
 func (d *Daemon) ConnectorHealth(ctx context.Context, name string) (api.ConnectorHealth, error) {
 	c, ok := d.connectors[name]
@@ -678,6 +748,14 @@ func (d *Daemon) ConnectorHealth(ctx context.Context, name string) (api.Connecto
 		h.Connected = st.Connected
 		if !st.Connected {
 			h.LastError = st.Detail // carries invalid_grant / auth-failure / next-step when unhealthy
+		}
+	}
+	if pr, ok := c.(connectors.ProblemReporter); ok {
+		for kind, n := range pr.Problems() {
+			if h.Problems == nil {
+				h.Problems = map[string]api.ProblemCount{}
+			}
+			h.Problems[kind] = api.ProblemCount{LastHour: n.LastHour, LastDay: n.LastDay, LastAt: n.LastAt.UTC().Format(time.RFC3339)}
 		}
 	}
 	if newest, account, err := d.store.PlatformNewestAndAccount(ctx, name); err == nil {
@@ -735,6 +813,7 @@ func (d *Daemon) Observability(ctx context.Context) (api.Observability, error) {
 			if h, herr := d.ConnectorHealth(ctx, c.Platform); herr == nil {
 				p.ConnectorConnected = &h.Connected
 				p.ConnectorLastError = h.LastError
+				p.ConnectorProblems = h.Problems
 			}
 		}
 		// Last recorded sweep run (convergence delta).
@@ -1493,11 +1572,11 @@ func (d *Daemon) refreshChatMetadata(ctx context.Context) {
 
 // reapOrphanServes kills ABANDONED `gbrain serve` processes — ones whose parent
 // has died (ppid==1) and that have lingered past a grace period. gbrain is
-// PGLite (single-writer file lock); each Hermes session + our MCP client spawns
+// PGLite (single-writer file lock); every other gbrain user and our MCP client spawns
 // a serve, and crashed/abandoned ones hold the lock forever → "Timed out
 // waiting for PGLite lock" for everyone. This self-heals that without touching
 // any live serve. CONSERVATIVE: only ppid==1 (truly orphaned — never a serve
-// with a live parent, so our own and Hermes's live serves are never touched).
+// with a live parent, so our own and other live serves are never touched).
 func (d *Daemon) reapOrphanServes() {
 	out, err := exec.Command("ps", "-eo", "pid=,ppid=,etimes=,args=").Output()
 	if err != nil {
@@ -1688,6 +1767,22 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 		}()
 	}
 
+	// Re-pair connectors whose session is revoked while running (e.g. WhatsApp
+	// logged out from the phone). Without this the connector sits idle with no
+	// QR code until the daemon restarts.
+	go func() {
+		t := time.NewTicker(relinkInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				d.relinkRevoked(ctx)
+			}
+		}
+	}()
+
 	// Periodically refresh chat metadata (names + org signals) from connectors
 	// that provide it. First pass shortly after startup (let connectors auth),
 	// then on an interval. Cheap + best-effort.
@@ -1777,6 +1872,45 @@ func drainWithTimeout(wait func(), d time.Duration, log *slog.Logger, what strin
 	case <-done:
 	case <-time.After(d):
 		log.Warn("shutdown: drain timed out", "what", what)
+	}
+}
+
+// relinkInterval is how often the daemon checks for revoked connector sessions.
+const relinkInterval = 30 * time.Second
+
+// relinkRevoked starts a re-pairing driveLogin for each Relinker connector that
+// reports a revoked session, at most one in flight per connector.
+func (d *Daemon) relinkRevoked(ctx context.Context) {
+	for name, c := range d.connectors {
+		r, ok := c.(connectors.Relinker)
+		if !ok || !r.NeedsRelink() {
+			continue
+		}
+		d.relinkMu.Lock()
+		if d.relinking == nil {
+			d.relinking = make(map[string]bool)
+		}
+		busy := d.relinking[name]
+		d.relinking[name] = true
+		d.relinkMu.Unlock()
+		if busy {
+			continue
+		}
+		d.log.Warn("connector session revoked; restarting QR login", "platform", name)
+		go func(name string, c connectors.Connector) {
+			defer func() {
+				d.relinkMu.Lock()
+				delete(d.relinking, name)
+				d.relinkMu.Unlock()
+			}()
+			if err := d.driveLogin(ctx, c); err != nil {
+				if ctx.Err() == nil {
+					d.log.Error("connector relink failed", "platform", name, "err", err)
+				}
+				return
+			}
+			d.log.Info("connector relinked", "platform", name)
+		}(name, c)
 	}
 }
 

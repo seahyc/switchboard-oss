@@ -37,7 +37,7 @@ func main() {
 	peoplePath := flag.String("people", "", "JSON []idmatch.PersonRecord (required)")
 	labeledPath := flag.String("labeled", "", "JSON []idmatch.LabeledPair (required)")
 	ollamaURL := flag.String("ollama-url", "", "ollama base URL; empty → heuristic baseline (no model)")
-	codexURL := flag.String("codex-url", "", "OpenAI-compatible base URL (chatmock/Codex ChatGPT-OAuth, subscription, NO pay-per-token); takes precedence over -ollama-url")
+	codexURL := flag.String("codex-url", "", "OpenAI-compatible base URL of a stronger model to evaluate; takes precedence over -ollama-url")
 	model := flag.String("model", "qwen2.5:7b-instruct", "adjudication model")
 	bar := flag.Float64("bar", 0.99, "auto-merge precision gate")
 	out := flag.String("out", "", "write the scorecard markdown here (default stdout)")
@@ -59,10 +59,10 @@ func main() {
 
 	var adj idmatch.LLMAdjudicator
 	if *codexURL != "" {
-		// Codex (chatmock / ChatGPT-OAuth) adjudicator — subscription, no pay-per-token.
+		// OpenAI-compatible adjudicator.
 		// Used after the local 3B failed the gate (precision 0%) and 7B OOM-dies here.
 		adj = newOpenAIAdjudicator(*codexURL, *model, *timeout, 3)
-		fmt.Fprintf(os.Stderr, "gate-eval: Codex model %s @ %s over %d pairs (subscription path; timeout=%s)\n",
+		fmt.Fprintf(os.Stderr, "gate-eval: OpenAI-compatible model %s @ %s over %d pairs (timeout=%s)\n",
 			*model, *codexURL, len(labeled), *timeout)
 	} else if *ollamaURL != "" {
 		adj = llm.New(llm.Config{BaseURL: *ollamaURL, AdjModel: *model, KeepAlive: *keepAlive, Timeout: *timeout, Retries: 3})

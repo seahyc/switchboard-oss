@@ -1,6 +1,6 @@
 // Package llm is the local-only inference client for switchboard's intelligence
-// layer. It talks to the on-VM ollama server (the honcho-ollama-1 container) over
-// plain HTTP — NO pay-per-token API, ever (the ecosystem-wide hard rule).
+// layer. It talks to an ollama server on the same machine over plain HTTP; it
+// never calls a hosted, pay-per-token API.
 //
 // It provides the real idmatch.LLMAdjudicator (qwen2.5:7b-instruct) and a
 // nomic-embed-text Embedder, both DEPENDENCY-INJECTED into the pure idmatch
@@ -32,14 +32,14 @@ import (
 // Local inference defaults; explicit URLs and container lookup are optional.
 const (
 	DefaultBaseURL = "http://127.0.0.1:11434"
-	// DefaultAdjModel is the 3B (not 7B): vm-gov removed qwen2.5:7b-instruct in the OOM
-	// fix, and re-pulling it reintroduces the storm. The 3B is resident + OOM-safe; the
-	// matcher is eval-gated + PROPOSE-ONLY, so a smaller model just means more conservative
-	// proposals (safe). Override via -ollama-model / cfg.OllamaModel.
+	// DefaultAdjModel is a 3B model on purpose: it fits beside the daemon on a small
+	// machine, where a 7B model can exhaust memory. The matcher is eval-gated and
+	// PROPOSE-ONLY, so a smaller model just means more conservative proposals (safe).
+	// Override via -ollama-model / cfg.OllamaModel.
 	DefaultAdjModel   = "qwen2.5:3b-instruct"
 	DefaultEmbedModel = "nomic-embed-text"
 	// DefaultKeepAlive is intentionally SHORT: the model unloads soon after a batch
-	// finishes so steady-state RAM on the shared box is unchanged.
+	// finishes so steady-state RAM on a shared machine is unchanged.
 	DefaultKeepAlive = "5m"
 )
 
@@ -60,8 +60,8 @@ type Config struct {
 	// (multi-second) 7B inferences so the background matcher never starves live
 	// ingest on the shared box. Zero = no pacing (the offline eval runs flat-out).
 	MinInterval time.Duration
-	// Container is the ollama container name (e.g. honcho-ollama-1) used to
-	// RE-RESOLVE its docker-network IP on a dial failure (#23). The honcho stack
+	// Container is the ollama container name (e.g. ollama) used to
+	// RE-RESOLVE its docker-network IP on a dial failure (#23). The container
 	// gets recreated by co-tenant compose churn, changing ollama's IP; without
 	// this a long-lived client keeps dialing the stale address. Empty → no
 	// re-resolution (the BaseURL is used as-is).

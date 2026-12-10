@@ -6,8 +6,9 @@
 //     webhook): im.message.receive, recalled, reaction.created, and
 //     card.action.trigger (interactive card / button taps).
 //   - The websocket authenticates as the app/bot, so it only sees chats the bot
-//     is in. To capture the user's own chats we ALSO run a poll loop that lists
-//     the user's chats + messages with the USER access token (full read).
+//     is in. To capture the user's own chats we ALSO poll with the USER access
+//     token: a change check on the chat list ordered by activity, plus a slow
+//     reconcile sweep over every chat (see poll.go).
 //   - Backfill pages im/v1/messages per chat with the user token.
 //   - Send delivers text as the user (send_as_user) and interactive cards as the
 //     bot (Lark's rich-UI equivalent of inline buttons). React adds an emoji.
@@ -19,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,10 +37,6 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
-// pollInterval is how often the user-token poll loop checks for new messages in
-// chats the bot cannot see over the websocket.
-const pollInterval = 30 * time.Second
-
 // listMsgInterPageDelay paces successive message-list pages within one chat's backfill,
 // mirroring the Telegram fix (#42): a deep from-scratch backfill pages Im.Message.List
 // back-to-back (50 msgs/page), and across the breadth sweep's 25 chats/fire that burst
@@ -53,12 +51,24 @@ type Connector struct {
 	client *lark.Client
 	tokens *tokenStore
 	now    func() time.Time // injectable clock (tests)
+	log    *slog.Logger
 
 	mu        sync.Mutex
 	connected bool
 	// watermarks tracks the last seen message create-time per raw chat id for the
 	// poll loop, so overlapping live/poll/backfill stays idempotent on id anyway.
 	watermarks map[string]time.Time
+	// pollFloor is when the poller started; a chat with no watermark is polled
+	// from here so messages sent while switchboard runs are never skipped.
+	pollFloor time.Time
+	// heads holds the previous change-check page (chat ids, most recently active
+	// first) per Lark chat type; see poll.go.
+	heads map[string][]string
+	// pending holds chats whose poll failed, retried on the next change check.
+	pending map[string]chatRef
+	// chatTypes caches each raw chat id's canonical type from chat listings, so a
+	// single-chat backfill doesn't list every chat to look it up.
+	chatTypes map[string]string
 	// discovered holds p2p (DM) chats found via message-search (#31). Im.Chat.List
 	// returns ONLY group chats, so the user's DMs are otherwise invisible to backfill
 	// and the poll loop; discovery seeds them in. Keyed by raw chat id.
@@ -89,7 +99,11 @@ func New(configDir string) (*Connector, error) {
 		client:     client,
 		tokens:     tokens,
 		now:        time.Now,
+		log:        slog.Default(),
 		watermarks: map[string]time.Time{},
+		heads:      map[string][]string{},
+		pending:    map[string]chatRef{},
+		chatTypes:  map[string]string{},
 		discovered: map[string]chatRef{},
 	}, nil
 }
@@ -123,6 +137,9 @@ func (c *Connector) Connect(ctx context.Context, out chan<- event.Message) error
 
 	c.mu.Lock()
 	c.connected = true
+	if c.pollFloor.IsZero() {
+		c.pollFloor = c.now().Add(-pollInterval)
+	}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -216,61 +233,6 @@ func (c *Connector) emit(ctx context.Context, out chan<- event.Message, m event.
 	}
 }
 
-// pollLoop periodically lists the user's chats and any new messages since the
-// per-chat watermark, emitting them as live events. This covers chats the bot
-// (websocket identity) is not a member of. Idempotency is by event id.
-func (c *Connector) pollLoop(ctx context.Context, out chan<- event.Message) {
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := c.pollOnce(ctx, out); err != nil {
-				// Transient (e.g. token blip); next tick retries.
-				continue
-			}
-		}
-	}
-}
-
-func (c *Connector) pollOnce(ctx context.Context, out chan<- event.Message) error {
-	opt, err := c.userOpt(ctx)
-	if err != nil {
-		return err
-	}
-	chats, err := c.allChats(ctx, opt)
-	if err != nil {
-		return err
-	}
-	self := c.tokens.selfOpenID()
-	for _, ch := range chats {
-		c.mu.Lock()
-		since := c.watermarks[ch.id]
-		c.mu.Unlock()
-		// On first sight of a chat, start from now-ish to avoid a full re-pull
-		// (Backfill is the explicit history path).
-		if since.IsZero() {
-			since = c.now().Add(-pollInterval)
-		}
-		latest := since
-		emitFn := func(m event.Message) {
-			c.emit(ctx, out, m)
-			if m.TS.After(latest) {
-				latest = m.TS
-			}
-		}
-		if err := c.listMessages(ctx, opt, ch.id, ch.chatType, since, event.SourceLive, self, emitFn); err != nil {
-			continue
-		}
-		c.mu.Lock()
-		c.watermarks[ch.id] = latest
-		c.mu.Unlock()
-	}
-	return nil
-}
-
 // chatRef is a chat descriptor from the chat list. id + chatType drive the poll
 // loop / backfill; name/labels/p2pTargetID feed ChatMetadata.
 type chatRef struct {
@@ -281,11 +243,13 @@ type chatRef struct {
 	p2pTargetID string // counterpart open_id for p2p chats (for display-name enrich)
 }
 
+// listChats lists every group and p2p chat the user is in. Listing p2p chats
+// needs the user access token, which every caller passes.
 func (c *Connector) listChats(ctx context.Context, opt larkcore.RequestOptionFunc) ([]chatRef, error) {
 	var out []chatRef
 	pageToken := ""
 	for {
-		b := larkim.NewListChatReqBuilder().PageSize(100)
+		b := larkim.NewListChatReqBuilder().Types("group,p2p").PageSize(100)
 		if pageToken != "" {
 			b = b.PageToken(pageToken)
 		}
@@ -297,20 +261,40 @@ func (c *Connector) listChats(ctx context.Context, opt larkcore.RequestOptionFun
 			return nil, fmt.Errorf("lark list chats: code=%d msg=%s", resp.Code, resp.Msg)
 		}
 		for _, ch := range resp.Data.Items {
-			out = append(out, chatRef{
-				id:          deref(ch.ChatId),
-				chatType:    chatTypeFor(deref(ch.ChatMode)),
-				name:        deref(ch.Name),
-				labels:      ch.Labels,
-				p2pTargetID: deref(ch.P2pTargetId),
-			})
+			out = append(out, chatRefFrom(ch))
 		}
 		if resp.Data.HasMore == nil || !*resp.Data.HasMore || resp.Data.PageToken == nil {
 			break
 		}
 		pageToken = *resp.Data.PageToken
 	}
+	c.rememberChatTypes(out)
 	return out, nil
+}
+
+// chatRefFrom maps a chat-list item to a chatRef.
+func chatRefFrom(ch *larkim.ListChat) chatRef {
+	return chatRef{
+		id:          deref(ch.ChatId),
+		chatType:    chatTypeFor(deref(ch.ChatMode)),
+		name:        deref(ch.Name),
+		labels:      ch.Labels,
+		p2pTargetID: deref(ch.P2pTargetId),
+	}
+}
+
+// rememberChatTypes records the canonical type of each listed chat.
+func (c *Connector) rememberChatTypes(chats []chatRef) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.chatTypes == nil {
+		c.chatTypes = map[string]string{}
+	}
+	for _, ch := range chats {
+		if ch.id != "" {
+			c.chatTypes[ch.id] = ch.chatType
+		}
+	}
 }
 
 // ChatMetadata enumerates the user's chats with human-legible titles + the org
@@ -447,9 +431,15 @@ func (c *Connector) Backfill(ctx context.Context, chatID string, since time.Time
 	return c.listMessages(ctx, opt, raw, chatType, since, event.SourceBackfill, self, emitFn)
 }
 
-// chatTypeForChat resolves a chat's canonical type by scanning the chat list;
-// defaults to group if unknown.
+// chatTypeForChat resolves a chat's canonical type from the cache of earlier chat
+// listings, else by scanning the chat list; defaults to group if unknown.
 func (c *Connector) chatTypeForChat(ctx context.Context, opt larkcore.RequestOptionFunc, rawChatID string) string {
+	c.mu.Lock()
+	typ, ok := c.chatTypes[rawChatID]
+	c.mu.Unlock()
+	if ok {
+		return typ
+	}
 	chats, err := c.listChats(ctx, opt)
 	if err != nil {
 		return event.ChatGroup
@@ -636,3 +626,10 @@ var (
 	_ connectors.Connector            = (*Connector)(nil)
 	_ connectors.ChatMetadataProvider = (*Connector)(nil)
 )
+
+// UserAccessToken returns a valid Lark user access token, refreshing it when
+// needed. The Lark Mail connector shares this session (the token carries the
+// mail scopes) rather than holding a second refresh token.
+func (c *Connector) UserAccessToken(ctx context.Context) (string, error) {
+	return c.tokens.AccessToken(ctx, c.client, time.Now())
+}

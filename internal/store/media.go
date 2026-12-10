@@ -214,7 +214,7 @@ func (s *Store) NextPendingMedia(ctx context.Context, limit int) ([]MediaRow, er
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.roDB.QueryContext(ctx,
 		`SELECT id, event_id, chat_id, platform, idx, type, mime, name, fetch_ref, msg_ts, hash, size, stored, status
 		   FROM media WHERE status = ? ORDER BY msg_ts DESC LIMIT ?`, MediaPending, limit)
 	if err != nil {
@@ -245,7 +245,7 @@ func scanMediaRows(rows *sql.Rows) ([]MediaRow, error) {
 // candidate set for the #48 ciphertext re-validation sweep (re-check the bytes on disk
 // against their declared type).
 func (s *Store) StoredImageMedia(ctx context.Context, platform string) ([]MediaRow, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.roDB.QueryContext(ctx,
 		`SELECT id, event_id, chat_id, platform, idx, type, mime, name, fetch_ref, msg_ts, hash, size, stored, status
 		   FROM media WHERE status=? AND platform=? AND type IN ('image','sticker')`, MediaStored, platform)
 	if err != nil {
@@ -298,7 +298,7 @@ func (s *Store) MarkMediaFailed(ctx context.Context, id, reason string) error {
 // burning a download. ok=false when nothing is stored yet.
 func (s *Store) OldestStoredMediaTS(ctx context.Context) (time.Time, bool, error) {
 	var tsStr sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.roDB.QueryRowContext(ctx,
 		`SELECT MIN(msg_ts) FROM media WHERE stored=1`).Scan(&tsStr)
 	if err != nil {
 		return time.Time{}, false, err
@@ -314,7 +314,7 @@ func (s *Store) OldestStoredMediaTS(ctx context.Context) (time.Time, bool, error
 // ONCE (dedup-aware) — this is what the 40GB cap is measured against.
 func (s *Store) StoredBytes(ctx context.Context) (int64, error) {
 	var total sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
+	err := s.roDB.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(size),0) FROM (SELECT DISTINCT hash, size FROM media WHERE stored=1 AND hash != '')`).Scan(&total)
 	if err != nil {
 		return 0, err

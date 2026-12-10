@@ -79,7 +79,7 @@ func entityCategory(s FollowSignals) string {
 
 // looksPersonalName is a light heuristic: a 1–3 word name with no brand/company
 // punctuation reads as a person (so a business-flagged personal creator account —
-// e.g. "James Clear" — is a creator, not a brand).
+// e.g. "Jordan Example" — is a creator, not a brand).
 func looksPersonalName(name string) bool {
 	n := strings.TrimSpace(name)
 	if n == "" {

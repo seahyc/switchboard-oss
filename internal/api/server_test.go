@@ -86,7 +86,7 @@ func (f *fakeBackend) IGFollowing(_ context.Context) (igweb.FollowingList, error
 	return igweb.FollowingList{Count: 1, Follows: []igweb.FollowEntry{{Handle: "creator1", Followers: 50000, IsBusiness: true}}}, nil
 }
 func (f *fakeBackend) XFollowingFeed(_ context.Context, limit int) (xweb.FeedResult, error) {
-	return xweb.FeedResult{Count: 1, Posts: []xweb.Post{{Platform: "x", Author: "levelsio"}}}, nil
+	return xweb.FeedResult{Count: 1, Posts: []xweb.Post{{Platform: "x", Author: "exampledev"}}}, nil
 }
 func (f *fakeBackend) XProfile(_ context.Context, handle string, limit int) (xweb.ProfileCard, error) {
 	return xweb.ProfileCard{Handle: handle, Followers: 5}, nil
@@ -307,7 +307,7 @@ func TestAPIGrep(t *testing.T) {
 func TestAPIConnectorHealth(t *testing.T) {
 	c, _, done := setup(t)
 	defer done()
-	// Direct GET (no Client method — olympus polls the endpoint); use the raw http client.
+	// Direct GET (no Client method; a monitor polls the endpoint); use the raw http client.
 	resp, err := c.http.Get(c.base + "/connectors/gmail/health")
 	if err != nil {
 		t.Fatalf("get: %v", err)

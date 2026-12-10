@@ -2,6 +2,8 @@
 
 Switchboard stores raw platform payloads and derived records in local state. Raw payload storage is append-only in the current design. Platform-side deletion does not erase every copy already captured by Switchboard, backups, exports, or derived indexes.
 
+By default this data stays on the machine: the daemon talks only to the platforms you connect. Each [optional integration](INTEGRATIONS.md) that you switch on copies some of it elsewhere (a gbrain store, a Honcho server, an ollama server, or the endpoint you name for the `comprehend` smart pass). Check where each one runs before you enable it.
+
 Keep the state directory and backups access-controlled. Avoid exporting real message content into issues, logs, or test fixtures. Connector credentials and sessions are sensitive and should be revoked at their source when no longer needed.
 
 Stop the daemon before running the offline local purge command. The database

@@ -14,10 +14,10 @@ import (
 )
 
 // openAIAdjudicator implements idmatch.LLMAdjudicator against an OpenAI-compatible
-// /v1/chat/completions endpoint — the VM's chatmock / Codex ChatGPT-OAuth proxy
-// (subscription, NO pay-per-token; the same path hermes/kratos use). This is the #19
-// adjudicator after the local 3B failed the gate (precision 0%, 1 false noreply merge)
-// and 7B OOM-dies on the free-tier box.
+// /v1/chat/completions endpoint. It exists because a local 3B model failed the
+// gate in the #19 evaluation (precision 0%, 1 false noreply merge) and a 7B model
+// does not fit on a small machine, so a stronger remote model can be evaluated
+// against the same labelled pairs.
 //
 // Same conservative contract as the ollama client: a TRANSPORT/upstream error is
 // returned (so the worker backs off + the resumable cache replays completed pairs),
@@ -89,7 +89,7 @@ func (o *openAIAdjudicator) Adjudicate(ctx context.Context, req idmatch.Adjudica
 			return conservativeNotSame("unparseable chat envelope: " + err.Error()), nil
 		}
 		if r.Error != nil {
-			lastErr = fmt.Errorf("codex upstream: %s", r.Error.Message)
+			lastErr = fmt.Errorf("model endpoint: %s", r.Error.Message)
 			continue // upstream/rate error → retry
 		}
 		if len(r.Choices) == 0 {
@@ -121,7 +121,7 @@ func (o *openAIAdjudicator) post(ctx context.Context, body []byte) ([]byte, erro
 		if len(snippet) > 200 {
 			snippet = snippet[:200]
 		}
-		return nil, fmt.Errorf("codex http %d: %s", resp.StatusCode, snippet)
+		return nil, fmt.Errorf("model endpoint http %d: %s", resp.StatusCode, snippet)
 	}
 	return raw, nil
 }

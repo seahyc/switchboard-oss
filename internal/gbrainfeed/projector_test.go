@@ -368,7 +368,7 @@ func (f *fakeEnricher) Enrich(_ context.Context, ids []string) (map[string]Alias
 
 func TestProjectorLazyEnrichment(t *testing.T) {
 	f := newFake()
-	enr := &fakeEnricher{email: map[string]string{"oc_dave": "dave@corp.com"}}
+	enr := &fakeEnricher{email: map[string]string{"oc_dave": "dave@corp.example.com"}}
 	p := NewProjector(f, nil)
 	p.RegisterEnricher(event.PlatformLark, enr)
 	ctx := context.Background()
@@ -382,7 +382,7 @@ func TestProjectorLazyEnrichment(t *testing.T) {
 	f.mu.Lock()
 	content := f.pages[slug]
 	f.mu.Unlock()
-	if !strings.Contains(content, "dave@corp.com") {
+	if !strings.Contains(content, "dave@corp.example.com") {
 		t.Fatalf("enriched email missing from page:\n%s", content)
 	}
 	if enr.calls == 0 {
@@ -459,7 +459,7 @@ func TestProjectorBatchPrewarmsEnricher(t *testing.T) {
 
 func TestProjectorNoEnrichWhenSignalPresent(t *testing.T) {
 	f := newFake()
-	enr := &fakeEnricher{email: map[string]string{"oc_x": "should-not@used.com"}}
+	enr := &fakeEnricher{email: map[string]string{"oc_x": "should-not@used.example.com"}}
 	p := NewProjector(f, nil)
 	p.RegisterEnricher(event.PlatformLark, enr)
 	ctx := context.Background()

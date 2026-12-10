@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
@@ -18,28 +20,72 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/xweb"
 )
 
-// Client talks to the daemon's local API. Used by the MCP server.
+// Client talks to the daemon's local API. Used by the CLI and the MCP adapter.
 type Client struct {
-	base     string
-	http     *http.Client
+	base  string
+	http  *http.Client
+	admin bool
+
+	credMu   sync.Mutex
 	token    string
 	tokenErr error
+	addrErr  error
+
+	// OmitRaw asks the daemon to drop each message's bulky `raw` platform payload
+	// (raw=0). The zero value keeps the historical full responses, so existing
+	// library callers (e.g. the MCP server) are unchanged.
+	OmitRaw bool
+}
+
+// ClientOptions selects which credential a Client presents.
+type ClientOptions struct {
+	// Admin presents the administrator token instead of the read-only one.
+	// Leave it false for anything that only searches and reads.
+	Admin bool
+}
+
+// rawParam sets raw=0 on q when the client opted out via OmitRaw.
+func (c *Client) rawParam(q url.Values) {
+	if c.OmitRaw {
+		q.Set("raw", "0")
+	}
 }
 
 // NewClient dials the daemon at addr (host:port). If addr is empty, DefaultAddr.
+// It presents the read-only token unless SWITCHBOARD_ADMIN is set or an explicit
+// token is given through SWITCHBOARD_TOKEN or SWITCHBOARD_TOKEN_FILE.
 func NewClient(addr string) *Client {
+	return NewClientWithOptions(addr, ClientOptions{Admin: AdminRequested()})
+}
+
+// NewClientWithOptions is NewClient with an explicit credential choice.
+func NewClientWithOptions(addr string, opts ClientOptions) *Client {
 	if addr == "" {
 		addr = DefaultAddr
 	}
-	token, tokenErr := clientCredential()
-	if err := ValidateListenAddr(addr); err != nil {
-		tokenErr = err
+	c := &Client{
+		admin:   opts.Admin,
+		addrErr: ValidateListenAddr(addr),
+		base:    "http://" + addr,
+		http:    &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
-	return &Client{
-		token: token, tokenErr: tokenErr,
-		base: "http://" + addr,
-		http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	c.token, c.tokenErr = clientCredential(opts.Admin)
+	return c
+}
+
+// Admin reports whether the client presents the administrator token.
+func (c *Client) Admin() bool { return c.admin }
+
+// credential returns the token to present. A read token that did not exist when
+// the client was built is looked up again, so a long-running client (the MCP
+// adapter) started before the daemon's first run recovers by itself.
+func (c *Client) credential() (string, error) {
+	c.credMu.Lock()
+	defer c.credMu.Unlock()
+	if errors.Is(c.tokenErr, errNoReadToken) {
+		c.token, c.tokenErr = clientCredential(c.admin)
 	}
+	return c.token, c.tokenErr
 }
 
 func (c *Client) get(ctx context.Context, path string, q url.Values, out any) error {
@@ -68,17 +114,28 @@ func (c *Client) post(ctx context.Context, path string, body, out any) error {
 }
 
 func (c *Client) do(req *http.Request, out any) error {
-	if c.tokenErr != nil {
-		return fmt.Errorf("API credential: %w", c.tokenErr)
+	if c.addrErr != nil {
+		return fmt.Errorf("API credential: %w", c.addrErr)
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	// With no read token yet the request still goes out without a credential:
+	// a daemon that is not running then reports the real problem (connection
+	// refused), and one that is running answers 401, which is explained below.
+	token, err := c.credential()
+	noToken := errors.Is(err, errNoReadToken)
+	if err != nil && !noToken {
+		return fmt.Errorf("API credential: %w", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if noToken && resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("API credential: %w", errNoReadToken)
+	}
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("api %s: %s", resp.Status, bytes.TrimSpace(b))
@@ -87,6 +144,13 @@ func (c *Client) do(req *http.Request, out any) error {
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// Capabilities → GET /capabilities: the role of the presented credential and
+// whether the daemon accepts outbound actions from it.
+func (c *Client) Capabilities(ctx context.Context) (Capabilities, error) {
+	var out Capabilities
+	return out, c.get(ctx, "/capabilities", nil, &out)
 }
 
 func tsParam(q url.Values, key string, t time.Time) {
@@ -112,7 +176,9 @@ func (c *Client) ListChats(ctx context.Context, platform string, since time.Time
 // Message → GET /message?id= (#53): single-message point lookup by canonical id (PK).
 func (c *Client) Message(ctx context.Context, id string) (event.Message, error) {
 	var out event.Message
-	return out, c.get(ctx, "/message", url.Values{"id": {id}}, &out)
+	q := url.Values{"id": {id}}
+	c.rawParam(q)
+	return out, c.get(ctx, "/message", q, &out)
 }
 
 // Read → GET /read
@@ -133,6 +199,7 @@ func (c *Client) ReadWindow(ctx context.Context, chatID string, since, before ti
 	if desc {
 		q.Set("desc", "true")
 	}
+	c.rawParam(q)
 	var out []event.Message
 	return out, c.get(ctx, "/read", q, &out)
 }
@@ -150,6 +217,7 @@ func (c *Client) Search(ctx context.Context, query, platform, person string, sin
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
+	c.rawParam(q)
 	var out []event.Message
 	return out, c.get(ctx, "/search", q, &out)
 }
@@ -167,6 +235,7 @@ func (c *Client) Grep(ctx context.Context, pattern, platform, person string, sin
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
+	c.rawParam(q)
 	var out GrepResult
 	return out, c.get(ctx, "/grep", q, &out)
 }
@@ -184,6 +253,7 @@ func (c *Client) Mentions(ctx context.Context, since time.Time, limit int) ([]ev
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
+	c.rawParam(q)
 	var out []event.Message
 	return out, c.get(ctx, "/mentions", q, &out)
 }
@@ -202,6 +272,7 @@ func (c *Client) SocialActivity(ctx context.Context, platform string, since time
 	if len(subs) > 0 {
 		q.Set("sub", strings.Join(subs, ","))
 	}
+	c.rawParam(q)
 	var out []event.Message
 	return out, c.get(ctx, "/social/activity", q, &out)
 }

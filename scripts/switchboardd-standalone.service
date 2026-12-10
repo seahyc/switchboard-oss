@@ -4,6 +4,10 @@ After=default.target
 
 [Service]
 Type=simple
+# Optional private settings, one NAME=value per line (see .env.example). Put
+# secrets here or in private files, never on the ExecStart line: arguments are
+# visible to every user on the machine through the process list.
+EnvironmentFile=-@ENVFILE@
 ExecStart=@EXEC@ -db @DB@ -qr-dir @STATE@ -api-token-file @TOKEN@
 Restart=on-failure
 RestartSec=5

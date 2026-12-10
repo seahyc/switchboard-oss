@@ -114,6 +114,11 @@ func classify(m *event.Message, msg *waE2E.Message, mediaKey mediaRefMessageKey)
 		m.Kind = event.KindSystem
 		return
 	}
+	// Each photo or video in an album arrives wrapped as an associated child.
+	if child := msg.GetAssociatedChildMessage().GetMessage(); child != nil {
+		classify(m, child, mediaKey)
+		return
+	}
 
 	switch {
 	case msg.GetReactionMessage() != nil:

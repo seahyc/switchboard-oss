@@ -7,8 +7,8 @@ import (
 )
 
 func TestParseDueFromText(t *testing.T) {
-	// Anchor: Friday 2026-06-12 (SGT).
-	anchor := time.Date(2026, 6, 12, 9, 0, 0, 0, SGT)
+	// Anchor: Friday 2026-06-12 in the fixture zone (UTC+8).
+	anchor := time.Date(2026, 6, 12, 9, 0, 0, 0, testZone)
 	cases := []struct {
 		text string
 		want string
@@ -36,7 +36,7 @@ func TestParseDueFromText(t *testing.T) {
 		{"thanks!", ""},
 	}
 	for _, c := range cases {
-		got := parseDueFromText(c.text, anchor, SGT)
+		got := parseDueFromText(c.text, anchor, testZone)
 		if got != c.want {
 			t.Errorf("parseDueFromText(%q) = %q, want %q", c.text, got, c.want)
 		}
@@ -45,8 +45,8 @@ func TestParseDueFromText(t *testing.T) {
 
 func TestParseDueFromText_PastMonthRollsToNextYear(t *testing.T) {
 	// Anchor late December; "January 5" with no year means next year.
-	anchor := time.Date(2026, 12, 20, 9, 0, 0, 0, SGT)
-	if got := parseDueFromText("let's aim for January 5", anchor, SGT); got != "2027-01-05" {
+	anchor := time.Date(2026, 12, 20, 9, 0, 0, 0, testZone)
+	if got := parseDueFromText("let's aim for January 5", anchor, testZone); got != "2027-01-05" {
 		t.Errorf("got %q, want 2027-01-05", got)
 	}
 }

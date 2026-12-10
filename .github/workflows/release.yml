@@ -24,6 +24,15 @@ jobs:
           cache: true
       - run: go test ./...
       - run: go vet ./...
+      # A release built on a stale whatsmeow is broken on arrival: tags refuse to
+      # build past the limit; other runs only warn.
+      - name: Check that whatsmeow is current
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            scripts/check-whatsmeow-current.sh --max-age-days 21
+          else
+            scripts/check-whatsmeow-current.sh --max-age-days 21 --warn-only
+          fi
 
   source:
     runs-on: ubuntu-latest
@@ -46,6 +55,7 @@ jobs:
           git archive HEAD | tar -x -C "$source_dir"
           cd "$source_dir"
           go mod vendor
+          libsignal_version="$(go list -m -f '{{.Version}}' go.mau.fi/libsignal)"
           cat > SOURCE_BUILD.md <<EOF
           # Corresponding source and build instructions
 
@@ -54,7 +64,7 @@ jobs:
           This archive contains the Switchboard source and the vendored Go
           dependency source used to build the matching standalone binaries.
           The project is licensed under MIT. The bundled executable also
-          builds switchboardd with go.mau.fi/libsignal v0.2.2, licensed under GPL-3.0; see
+          builds switchboardd with go.mau.fi/libsignal ${libsignal_version}, licensed under GPL-3.0; see
           THIRD_PARTY_NOTICES.md and the vendored license files.
 
           With Go matching the version in go.mod, build for the current host:
@@ -123,7 +133,7 @@ jobs:
               -ldflags "-X main.Version=${VERSION}" \
               -o "dist/package/${name}" "./cmd/${name}"
           done
-          cp README.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md dist/package/
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md .env.example dist/package/
           cp -R docs assets dist/package/
           mkdir -p dist/package/scripts
           cp scripts/install-standalone.sh scripts/switchboardd-standalone.service dist/package/scripts/
