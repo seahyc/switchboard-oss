@@ -324,11 +324,29 @@ func (c *Connector) handleMessage(ctx context.Context, e tg.Entities, mc tg.Mess
 	// Also cache the message's own peer so replies/sends can target it.
 	c.learnMessagePeer(ix, msg.PeerID)
 
-	ev := mapMessage(msg, ix, source, time.Now())
+	now := time.Now()
+	ev := mapMessage(msg, ix, source, now)
 	if isEdit {
-		ev.Kind = event.KindEdit
+		ev = asEdit(ev, now)
 	}
 	c.emit(ctx, ev)
+}
+
+// asEdit marks a mapped message as an edit of itself.
+//
+// Telegram's edit update carries the whole edited message, and its ReplyTo is
+// that message's real reply parent. event.NormalizeMutation reads ReplyTo as the
+// target of a KindEdit event (WhatsApp and others send an edit envelope that
+// points at the original that way), so marking the event KindEdit here would
+// apply the edit to the parent: a bot that streams its answer by editing a reply
+// would overwrite the question it answers. Leaving the kind as mapped and
+// setting EditedTS makes NormalizeMutation treat it as an edit of its own id.
+func asEdit(ev event.Message, now time.Time) event.Message {
+	if ev.EditedTS == nil {
+		t := now.UTC()
+		ev.EditedTS = &t
+	}
+	return ev
 }
 
 // learnMessagePeer ensures the message's dialog peer is resolvable for outbound
