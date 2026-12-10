@@ -94,6 +94,8 @@ func main() {
 		err = cmdBackfill(ctx, args)
 	case "reproject":
 		err = cmdReproject(ctx, args)
+	case "repair-telegram-edits":
+		err = cmdRepairTelegramEdits(ctx, args)
 	case "resolve-proposal":
 		err = cmdResolveProposal(ctx, args)
 	case "merge-canonicals":
@@ -156,6 +158,10 @@ read/browse:
 
 mutations (not outbound to people; need --admin):
   backfill --chat CHAT_ID [--since T] [--before T] | reproject
+  repair-telegram-edits [--chat CHAT_ID] [--samples N] [--redact] [--apply] [--db PATH]
+      # give edits that an old Telegram connector applied to the replied-to message
+      # back to their own messages; a dry run unless --apply. --db works on a file
+      # directly (read-only for a dry run; --apply then needs the daemon stopped)
   resolve-proposal ID --decision approve|reject
   merge-canonicals --a ID --b ID | rename-canonical ID --name NAME
   auth-submit --platform P --field phone|code|password (--value-file PATH | --value -)

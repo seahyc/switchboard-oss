@@ -114,6 +114,11 @@ func (c *Client) post(ctx context.Context, path string, body, out any) error {
 }
 
 func (c *Client) do(req *http.Request, out any) error {
+	return c.doWith(c.http, req, out)
+}
+
+// doWith is do with a chosen HTTP client, for calls that need another timeout.
+func (c *Client) doWith(hc *http.Client, req *http.Request, out any) error {
 	if c.addrErr != nil {
 		return fmt.Errorf("API credential: %w", c.addrErr)
 	}
@@ -128,7 +133,7 @@ func (c *Client) do(req *http.Request, out any) error {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -470,6 +475,27 @@ func (c *Client) VotePoll(ctx context.Context, body VoteBody) error {
 // Backfill → POST /backfill
 func (c *Client) Backfill(ctx context.Context, body BackfillBody) error {
 	return c.post(ctx, "/backfill", body, nil)
+}
+
+// repairTimeout bounds a repair request. A repair reads every logged Telegram
+// edit and can run for minutes on a large archive, far past the default timeout.
+const repairTimeout = 30 * time.Minute
+
+// RepairTelegramEdits → POST /repair/telegram-edits. A dry run unless opts.Apply.
+func (c *Client) RepairTelegramEdits(ctx context.Context, opts store.EditRepairOptions) (store.EditRepairReport, error) {
+	var out store.EditRepairReport
+	slow := *c.http
+	slow.Timeout = repairTimeout
+	b, err := json.Marshal(opts)
+	if err != nil {
+		return out, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/repair/telegram-edits", bytes.NewReader(b))
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return out, c.doWith(&slow, req, &out)
 }
 
 // Reproject → POST /reproject

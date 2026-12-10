@@ -44,6 +44,9 @@ type Store struct {
 	// DB); the parse-guard still blocks writes there, and the mode=ro hard layer is
 	// exercised by a file-backed test.
 	roDB *sql.DB
+	// readOnly is set by OpenReadOnly: db is the read-only pool too and no write
+	// may be attempted.
+	readOnly bool
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies the
