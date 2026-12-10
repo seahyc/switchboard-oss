@@ -1,7 +1,17 @@
-// Command switchboard-mcp is the stdio MCP server the agent (Hermes) talks to.
-// It is a thin translation layer: each MCP tool call becomes an HTTP request to
-// the local switchboardd daemon, which owns the store + connectors. No state,
-// no LLM — pure capture+index surface.
+// Command switchboard-mcp is a stdio MCP server for an agent. It is a thin
+// translation layer: each MCP tool call becomes an HTTP request to the local
+// switchboardd daemon, which owns the store and the connectors. No state, no
+// model calls.
+//
+// What it offers depends on the credential it presents:
+//
+//   - By default it presents the read-only token and lists only tools that
+//     search and read.
+//   - With SWITCHBOARD_ADMIN=1 it presents the administrator token and also
+//     lists maintenance tools (backfill, people-graph review).
+//   - Tools that write to other people (send, react, start_chat, …) are listed
+//     only when the adapter is an administrator AND the daemon was started
+//     with -allow-outbound. An agent is never shown a send tool it cannot use.
 package main
 
 import (
@@ -18,14 +28,44 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/api"
 )
 
+// Version is the build version, set at build time via -ldflags.
+var Version = "dev"
+
+const usageText = `switchboard-mcp: stdio MCP server for a local switchboardd daemon
+
+It takes no arguments; an MCP client starts it and talks to it over standard
+input and output. Configure it through the environment:
+
+  SWITCHBOARD_ADDR              daemon address, host:port (default 127.0.0.1:8717)
+  SWITCHBOARD_TOKEN_FILE        credential file to present
+                                (default ~/.switchboard/read.token, read-only)
+  SWITCHBOARD_ADMIN=1           present the administrator token instead
+                                (~/.switchboard/api.token or SWITCHBOARD_ADMIN_TOKEN_FILE)
+
+With the read-only token only search and read tools are listed. Tools that
+write to other people are listed only for an administrator credential and a
+daemon started with -allow-outbound.
+`
+
 func main() {
-	// Drop the inherited +200 oom_score_adj. Hermes spawns this stdio server as a
-	// child of the systemd --user manager, whose DefaultOOMScoreAdjust=200 makes
-	// every child a PREFERRED OOM victim. An unprivileged process can lower its own
-	// score to 0 (not negative — that needs root), which clears the footgun. This is
-	// a disposable, per-session process (it auto-respawns), so 0 — neutral, killed
-	// after the daemon (-1000) + the user's persistent criticals (-500) — is the
-	// right level; it just must not be a +200 preferred target. Best-effort.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "-h", "-help", "--help", "help":
+			fmt.Print(usageText)
+			return
+		case "-version", "--version":
+			fmt.Println(Version)
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "switchboard-mcp: unexpected argument %q\n\n%s", os.Args[1], usageText)
+			os.Exit(2)
+		}
+	}
+
+	// A stdio server started by a systemd user manager can inherit a positive
+	// oom_score_adj, which makes it a preferred victim when memory runs out. An
+	// unprivileged process may lower its own score to 0 (neutral). Best-effort,
+	// Linux only.
 	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("0\n"), 0o644)
 
 	addr := os.Getenv("SWITCHBOARD_ADDR")
@@ -34,17 +74,49 @@ func main() {
 	}
 	client := api.NewClient(addr)
 
-	s := server.NewMCPServer("switchboard", "0.1.0",
+	s := server.NewMCPServer("switchboard", Version,
 		server.WithToolCapabilities(true),
 	)
-	registerTools(s, client)
+	registerTools(s, client, discoverCapabilities(client))
 
 	if err := server.ServeStdio(s); err != nil {
 		log.Fatalf("switchboard-mcp: %v", err)
 	}
 }
 
-func registerTools(s *server.MCPServer, c *api.Client) {
+// discoverCapabilities asks the daemon what the adapter's credential may do. It
+// fails closed: if the daemon cannot be reached, no outbound tool is listed,
+// and the adapter must be restarted once the daemon is up to see them.
+func discoverCapabilities(c *api.Client) api.Capabilities {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	caps, err := c.Capabilities(ctx)
+	if err != nil {
+		role := api.RoleRead
+		if c.Admin() {
+			role = api.RoleAdmin
+		}
+		log.Printf("switchboard-mcp: could not read daemon capabilities (%v); outbound tools are not listed", err)
+		return api.Capabilities{Role: role}
+	}
+	return caps
+}
+
+func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
+	admin := caps.Role == api.RoleAdmin
+	// addAdmin lists a tool that changes local state; addOutbound lists a tool
+	// that writes to other people.
+	addAdmin := func(tool mcp.Tool, handler server.ToolHandlerFunc) {
+		if admin {
+			s.AddTool(tool, handler)
+		}
+	}
+	addOutbound := func(tool mcp.Tool, handler server.ToolHandlerFunc) {
+		if admin && caps.Outbound {
+			s.AddTool(tool, handler)
+		}
+	}
+
 	s.AddTool(mcp.NewTool("list_chats",
 		mcp.WithDescription("List chats from the index, newest activity first."),
 		mcp.WithString("platform", mcp.Description("Filter: whatsapp|telegram|lark")),
@@ -142,7 +214,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(msgs, err)
 	})
 
-	s.AddTool(mcp.NewTool("send",
+	addOutbound(mcp.NewTool("send",
 		mcp.WithDescription("Send a message to a chat or a person. To DM a person, pass an id from "+
 			"resolve_person: their p2p chat_id (e.g. lark:oc_…) OR their open_id (lark:ou_…) — both route "+
 			"to the 1:1 DM. Do NOT pass a group chat or a bare name. Text is sent as the user."),
@@ -162,7 +234,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(map[string]string{"sent_id": sentID}, err)
 	})
 
-	s.AddTool(mcp.NewTool("send_media",
+	addOutbound(mcp.NewTool("send_media",
 		mcp.WithDescription("Send a captured attachment to a chat. media_id is from get_media/search/read attachments, e.g. \"whatsapp:ABC#0\". v1 re-uploads stored bytes as a document; mark_forwarded only adds WhatsApp forwarded metadata and is not a native original-message forward."),
 		mcp.WithString("chat_id", mcp.Required()),
 		mcp.WithString("media_id", mcp.Required()),
@@ -194,7 +266,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(map[string]string{"sent_id": sentID}, err)
 	})
 
-	s.AddTool(mcp.NewTool("react",
+	addOutbound(mcp.NewTool("react",
 		mcp.WithDescription("React to a message with an emoji."),
 		mcp.WithString("chat_id", mcp.Required()),
 		mcp.WithString("message_id", mcp.Required()),
@@ -210,7 +282,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(map[string]bool{"ok": err == nil}, err)
 	})
 
-	s.AddTool(mcp.NewTool("start_chat",
+	addOutbound(mcp.NewTool("start_chat",
 		mcp.WithDescription("Start a NEW conversation with a contact you've never messaged "+
 			"(resolves a handle/username to a chat_id, creating the DM). Use this before `send` "+
 			"when no existing chat exists. Returns {chat_id, resolved_name} — confirm resolved_name "+
@@ -308,7 +380,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 	s.AddTool(mcp.NewTool("x_profile",
 		mcp.WithDescription("A read-only X.com profile card for a handle — name, bio, follower/following/tweet "+
 			"counts, verified flag, and the account's recent tweets (as social_activity cards). Home-IP proxied; read-only."),
-		mcp.WithString("handle", mcp.Required(), mcp.Description("X handle, with or without @ (e.g. levelsio)")),
+		mcp.WithString("handle", mcp.Required(), mcp.Description("X handle, with or without @ (e.g. exampledev)")),
 		mcp.WithNumber("limit", mcp.Description("How many recent tweets to include. Default 10.")),
 	), func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		handle, err := r.RequireString("handle")
@@ -319,7 +391,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(res, err)
 	})
 
-	s.AddTool(mcp.NewTool("tap_button",
+	addOutbound(mcp.NewTool("tap_button",
 		mcp.WithDescription("Tap an inline/card button on a message (platform-dependent)."),
 		mcp.WithString("chat_id", mcp.Required()),
 		mcp.WithString("message_id", mcp.Required()),
@@ -335,7 +407,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(map[string]string{"result": result}, err)
 	})
 
-	s.AddTool(mcp.NewTool("vote_poll",
+	addOutbound(mcp.NewTool("vote_poll",
 		mcp.WithDescription("Vote on a poll option in a message (platform-dependent)."),
 		mcp.WithString("chat_id", mcp.Required()),
 		mcp.WithString("message_id", mcp.Required()),
@@ -351,7 +423,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(map[string]bool{"ok": err == nil}, err)
 	})
 
-	s.AddTool(mcp.NewTool("backfill",
+	addAdmin(mcp.NewTool("backfill",
 		mcp.WithDescription("Drive history-sync for a chat (or 'all') through the pipeline."),
 		mcp.WithString("chat_id", mcp.Required(), mcp.Description("Canonical chat id, or 'all'")),
 		mcp.WithString("since", mcp.Description("RFC3339 lower bound")),
@@ -380,7 +452,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(ps, err)
 	})
 
-	s.AddTool(mcp.NewTool("resolve_person_proposal",
+	addAdmin(mcp.NewTool("resolve_person_proposal",
 		mcp.WithDescription("Resolve one pending people-merge proposal by id. decision=\"approve\" merges the two canonical persons into one; decision=\"reject\" records they are NOT the same and never proposes the pair again."),
 		mcp.WithString("id", mcp.Required(), mcp.Description("Proposal id from list_person_proposals")),
 		mcp.WithString("decision", mcp.Required(), mcp.Description(`"approve" (same person, merge) or "reject" (not the same)`)),
@@ -417,7 +489,7 @@ func registerTools(s *server.MCPServer, c *api.Client) {
 		return jsonResult(meta, err)
 	})
 
-	s.AddTool(mcp.NewTool("set_person_name",
+	addAdmin(mcp.NewTool("set_person_name",
 		mcp.WithDescription("Apply a user-confirmed display name to a single canonical person (correct or fill in a name). Independent of proposals — targets one canonical id."),
 		mcp.WithString("canon_id", mcp.Required(), mcp.Description("Canonical person id to name")),
 		mcp.WithString("name", mcp.Required(), mcp.Description("The confirmed display name")),

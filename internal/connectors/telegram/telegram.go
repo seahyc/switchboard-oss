@@ -26,9 +26,9 @@ import (
 )
 
 // ErrNoCredentials is returned when Connect/Login is attempted without app_id /
-// app_hash (TG_APP_ID / TG_APP_HASH). The connector still builds and unit-tests
+// app_hash (SWITCHBOARD_TELEGRAM_APP_ID / SWITCHBOARD_TELEGRAM_APP_HASH). The connector still builds and unit-tests
 // without them — credentials are only needed to actually authenticate.
-var ErrNoCredentials = errors.New("telegram: missing app_id/app_hash (set TG_APP_ID and TG_APP_HASH)")
+var ErrNoCredentials = errors.New("telegram: missing app_id/app_hash (set SWITCHBOARD_TELEGRAM_APP_ID and SWITCHBOARD_TELEGRAM_APP_HASH)")
 
 // AuthPhase is a typed, machine-readable signal of where interactive login is.
 // The daemon's auth driver can type-assert *Connector to PhaseReporter and
@@ -650,7 +650,7 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 	// Rich-UI path: inline buttons → bot identity.
 	if req.Buttons != nil {
 		if c.bot == nil {
-			return "", errors.New("telegram: inline-keyboard send requested but no bot token (set SWITCHBOARD_TG_BOT_TOKEN)")
+			return "", errors.New("telegram: inline-keyboard send requested but no bot token (set SWITCHBOARD_TELEGRAM_BOT_TOKEN or -telegram-bot-token-file)")
 		}
 		markup, err := buttonsToMarkup(req.Buttons)
 		if err != nil {
@@ -898,7 +898,7 @@ func (c *Connector) Login(ctx context.Context) (connectors.LoginStatus, error) {
 	if !c.cfg.HasCredentials() {
 		return connectors.LoginStatus{
 			NeedsAuth: true,
-			Detail:    "set TG_APP_ID and TG_APP_HASH (from https://my.telegram.org) before login",
+			Detail:    "set SWITCHBOARD_TELEGRAM_APP_ID and SWITCHBOARD_TELEGRAM_APP_HASH (from https://my.telegram.org) before login",
 		}, ErrNoCredentials
 	}
 	return c.Status(ctx)

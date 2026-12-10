@@ -82,11 +82,19 @@ func projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Message, selfIDs 
 			return err
 		}
 	}
-	body, err := json.Marshal(projected)
+	// The raw platform payload already lives in event_log.body; storing it again in
+	// messages.body doubled the database (raw is ~65% of a body) and slowed reads.
+	// Store.AttachRaw restores it on request. Edited messages keep theirs inline,
+	// since event_log holds only the original payload under the message id.
+	stored := projected
+	if stored.EditedTS == nil {
+		stored.Raw = nil
+	}
+	body, err := json.Marshal(stored)
 	if err != nil {
 		return err
 	}
-	if err = projectMessage(ctx, tx, projected, body, selfIDs); err != nil {
+	if err = projectMessage(ctx, tx, projected, body, selfIDs, originalExists); err != nil {
 		return err
 	}
 	if !originalExists && !projected.Deleted {

@@ -345,8 +345,8 @@ func TestReextractMediaRef(t *testing.T) {
 	c := &Connector{}
 	// Marshal a real tg.Message exactly as ingest stores it in Raw.
 	msg := &tg.Message{
-		ID:     77,
-		Media:  &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: 4242, AccessHash: 99, FileReference: []byte{1, 2, 3}, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "x", W: 800}, &tg.PhotoSize{Type: "m", W: 320}}}},
+		ID:    77,
+		Media: &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: 4242, AccessHash: 99, FileReference: []byte{1, 2, 3}, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "x", W: 800}, &tg.PhotoSize{Type: "m", W: 320}}}},
 	}
 	raw, _ := json.Marshal(msg)
 

@@ -13,8 +13,8 @@
 //     even if extraction is rough, and back the morning brief + the who's-waiting
 //     Mini App deck.
 //  2. Commitment extraction (extract.go) — importance-gated, local bulk pass via
-//     ollama qwen2.5:7b, smart residue via the chatmock OpenAI-compatible proxy.
-//     Content-hash cached, queued + backed off (the Codex subscription is scarce).
+//     a small ollama model, smart residue via an optional OpenAI-compatible
+//     endpoint. Content-hash cached, queued and backed off.
 //
 // SUGGEST-ONLY is a hard invariant: nothing here sends, merges, or mutates a
 // conversation. Drafts are stored, never delivered.
@@ -50,8 +50,8 @@ const (
 	DirectionMine   = "mine"   // the user committed
 	DirectionTheirs = "theirs" // someone committed to the user
 
-	ExtractorLocal = "local" // ollama qwen2.5:7b bulk pass
-	ExtractorSmart = "smart" // chatmock proxy residue pass
+	ExtractorLocal = "local" // local ollama bulk pass
+	ExtractorSmart = "smart" // optional stronger-model residue pass
 )
 
 // WaitingCard is one thread on the who's-waiting reply-graph. The same shape

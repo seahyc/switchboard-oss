@@ -14,7 +14,7 @@ import (
 // clears one. Returns how many were filled.
 func BackfillDue(ctx context.Context, r *Reader, s *Store, loc *time.Location) (int, error) {
 	if loc == nil {
-		loc = SGT
+		loc = HomeLocation()
 	}
 	missing, err := s.OpenCommitmentsMissingDue(ctx)
 	if err != nil {
@@ -54,7 +54,7 @@ func BackfillDue(ctx context.Context, r *Reader, s *Store, loc *time.Location) (
 // Returns "YYYY-MM-DD" or "" if no date is found.
 func parseDueFromText(text string, anchor time.Time, loc *time.Location) string {
 	if loc == nil {
-		loc = SGT
+		loc = HomeLocation()
 	}
 	if anchor.IsZero() {
 		return ""

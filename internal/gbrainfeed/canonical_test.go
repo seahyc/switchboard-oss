@@ -97,8 +97,8 @@ func TestResolverNoProposalForOrgEmailPair(t *testing.T) {
 	// Two email-anchored canonicals with the same distinctive name = org no-reply
 	// addresses, not a person → no proposal.
 	r := NewResolver()
-	r.Observe(identity{Platform: "gmail", UserID: "noreply1@godaddy.com", Names: NameSet{Display: "GoDaddy Support"}, Email: "noreply1@godaddy.com"})
-	a := r.Observe(identity{Platform: "gmail", UserID: "noreply2@godaddy.com", Names: NameSet{Display: "GoDaddy Support"}, Email: "noreply2@godaddy.com"})
+	r.Observe(identity{Platform: "gmail", UserID: "noreply1@registrar.example.com", Names: NameSet{Display: "GoDaddy Support"}, Email: "noreply1@registrar.example.com"})
+	a := r.Observe(identity{Platform: "gmail", UserID: "noreply2@registrar.example.com", Names: NameSet{Display: "GoDaddy Support"}, Email: "noreply2@registrar.example.com"})
 	if len(a.Proposals) != 0 {
 		t.Fatalf("org email↔email pair must not be proposed, got %d", len(a.Proposals))
 	}
@@ -154,8 +154,8 @@ func TestResolverDeterministicNameOnTie(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		r := NewResolver()
 		// Same phone → one canonical with two address-book-named identities.
-		r.Observe(identity{Platform: "telegram", UserID: "tg1", Names: NameSet{AddressBook: "Zed Name"}, Phone: "+6580001234"})
-		a := r.Observe(identity{Platform: "whatsapp", UserID: "wa1", Names: NameSet{AddressBook: "Abe Name"}, Phone: "+6580001234"})
+		r.Observe(identity{Platform: "telegram", UserID: "tg1", Names: NameSet{AddressBook: "Zed Name"}, Phone: "+15555550123"})
+		a := r.Observe(identity{Platform: "whatsapp", UserID: "wa1", Names: NameSet{AddressBook: "Abe Name"}, Phone: "+15555550123"})
 		if len(a.Canonical.Members) != 2 {
 			t.Fatalf("expected merge to one canonical, got %d members", len(a.Canonical.Members))
 		}
@@ -195,16 +195,16 @@ func TestEmailEmailProposeOnlyWhenPersonal(t *testing.T) {
 
 	// role ↔ role, same name → still skipped
 	r2 := NewResolver()
-	r2.Observe(identity{Platform: "gmail", UserID: "no-reply@godaddy.com", Email: "no-reply@godaddy.com", Names: NameSet{Display: "GoDaddy Notice"}})
-	b := r2.Observe(identity{Platform: "gmail", UserID: "support@godaddy.com", Email: "support@godaddy.com", Names: NameSet{Display: "GoDaddy Notice"}})
+	r2.Observe(identity{Platform: "gmail", UserID: "no-reply@registrar.example.com", Email: "no-reply@registrar.example.com", Names: NameSet{Display: "GoDaddy Notice"}})
+	b := r2.Observe(identity{Platform: "gmail", UserID: "support@registrar.example.com", Email: "support@registrar.example.com", Names: NameSet{Display: "GoDaddy Notice"}})
 	if len(b.Proposals) != 0 {
 		t.Fatalf("role-email pairs must still be skipped, got %d proposals", len(b.Proposals))
 	}
 
 	// personal ↔ role, same name → skipped (one side is a service)
 	r3 := NewResolver()
-	r3.Observe(identity{Platform: "gmail", UserID: "jane.doe@corp.com", Email: "jane.doe@corp.com", Names: NameSet{Display: "Jane Doe Smith"}})
-	c := r3.Observe(identity{Platform: "gmail", UserID: "noreply@corp.com", Email: "noreply@corp.com", Names: NameSet{Display: "Jane Doe Smith"}})
+	r3.Observe(identity{Platform: "gmail", UserID: "jane.doe@corp.example.com", Email: "jane.doe@corp.example.com", Names: NameSet{Display: "Jane Doe Smith"}})
+	c := r3.Observe(identity{Platform: "gmail", UserID: "noreply@corp.example.com", Email: "noreply@corp.example.com", Names: NameSet{Display: "Jane Doe Smith"}})
 	if len(c.Proposals) != 0 {
 		t.Fatalf("personal↔role pair must be skipped, got %d", len(c.Proposals))
 	}

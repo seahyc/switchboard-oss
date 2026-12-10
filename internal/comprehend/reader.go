@@ -194,18 +194,18 @@ func (r *Reader) CandidateMessages(ctx context.Context, since time.Time, limit i
 		sinceStr = since.UTC().Format(parseLayout)
 	}
 	// Exclusion is pushed into SQL (not filtered post-LIMIT in Go) so a burst of
-	// excluded messages — Mamba's own bot chatter, E2E test probes — never consumes
-	// the batch budget or stalls the cursor: the watermark advances over them via
-	// the genuine candidates the LIMIT then returns.
+	// excluded messages (an assistant's own bot chatter, monitoring probes) never
+	// consumes the batch budget or stalls the cursor: the watermark advances over
+	// them via the genuine candidates the LIMIT then returns.
 	args := []any{sinceStr}
 	var exConds []string
 	for chatID := range excludedChats() {
 		exConds = append(exConds, "m.chat_id != ?")
 		args = append(args, chatID)
 	}
-	if TestMarker != "" {
-		exConds = append(exConds, "m.text NOT LIKE ?")
-		args = append(args, "%"+TestMarker+"%")
+	for _, marker := range excludedTextMarkers() {
+		exConds = append(exConds, `m.text NOT LIKE ? ESCAPE '\'`)
+		args = append(args, likeContains(marker))
 	}
 	exClause := ""
 	if len(exConds) > 0 {

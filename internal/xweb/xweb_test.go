@@ -41,8 +41,8 @@ func testClient(egressIP string, rt roundTripFunc) *Client {
 // module, and a bottom cursor — only the organic tweet should survive.
 const homeLatestJSON = `{"data":{"home":{"home_timeline_urt":{"instructions":[
 {"type":"TimelineAddEntries","entries":[
- {"entryId":"tweet-111","content":{"entryType":"TimelineTimelineItem","itemContent":{"itemType":"TimelineTweet","tweet_results":{"result":{"__typename":"Tweet","rest_id":"111","core":{"user_results":{"result":{"rest_id":"u1","core":{"screen_name":"levelsio","name":"levels.io"}}}},"legacy":{"full_text":"New airplane food box","created_at":"Sat Jun 13 09:58:25 +0000 2026","favorite_count":71,"retweet_count":1,"reply_count":6,"quote_count":2,"entities":{"media":[{"media_url_https":"https://pbs/x.jpg"}]}},"views":{"count":"10288"}}}}}},
- {"entryId":"promoted-tweet-999","content":{"entryType":"TimelineTimelineItem","itemContent":{"itemType":"TimelineTweet","promotedMetadata":{"adId":"x"},"tweet_results":{"result":{"__typename":"Tweet","rest_id":"999","core":{"user_results":{"result":{"rest_id":"u9","core":{"screen_name":"figma","name":"Figma"}}}},"legacy":{"full_text":"ad","created_at":"Sat Jun 13 08:00:00 +0000 2026"}}}}}},
+ {"entryId":"tweet-111","content":{"entryType":"TimelineTimelineItem","itemContent":{"itemType":"TimelineTweet","tweet_results":{"result":{"__typename":"Tweet","rest_id":"111","core":{"user_results":{"result":{"rest_id":"u1","core":{"screen_name":"exampledev","name":"Example Dev"}}}},"legacy":{"full_text":"Shipped a small update","created_at":"Sat Jun 13 09:58:25 +0000 2026","favorite_count":71,"retweet_count":1,"reply_count":6,"quote_count":2,"entities":{"media":[{"media_url_https":"https://pbs/x.jpg"}]}},"views":{"count":"10288"}}}}}},
+ {"entryId":"promoted-tweet-999","content":{"entryType":"TimelineTimelineItem","itemContent":{"itemType":"TimelineTweet","promotedMetadata":{"adId":"x"},"tweet_results":{"result":{"__typename":"Tweet","rest_id":"999","core":{"user_results":{"result":{"rest_id":"u9","core":{"screen_name":"examplebrand","name":"Example Brand"}}}},"legacy":{"full_text":"ad","created_at":"Sat Jun 13 08:00:00 +0000 2026"}}}}}},
  {"entryId":"who-to-follow-1","content":{"entryType":"TimelineTimelineModule","itemContent":{}}},
  {"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"CURSOR123"}}
 ]}]}}}}`
@@ -57,13 +57,13 @@ func TestMapTimeline_FiltersPromotedAndModules(t *testing.T) {
 		t.Fatalf("want 1 post (promoted+module dropped), got %d: %+v", len(posts), posts)
 	}
 	p := posts[0]
-	if p.Platform != "x" || p.Author != "levelsio" || p.AuthorID != "u1" || p.ID != "111" {
+	if p.Platform != "x" || p.Author != "exampledev" || p.AuthorID != "u1" || p.ID != "111" {
 		t.Errorf("identity: %+v", p)
 	}
 	if p.Likes != 71 || p.Retweets != 1 || p.Replies != 6 || p.Quotes != 2 || p.Views != 10288 {
 		t.Errorf("engagement: %+v", p)
 	}
-	if p.URL != "https://x.com/levelsio/status/111" {
+	if p.URL != "https://x.com/exampledev/status/111" {
 		t.Errorf("url: %q", p.URL)
 	}
 	if len(p.MediaURLs) != 1 || p.MediaURLs[0] != "https://pbs/x.jpg" {
@@ -95,7 +95,7 @@ func TestFollowingFeed_Live(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FollowingFeed: %v", err)
 	}
-	if out.Count != 1 || out.Posts[0].Author != "levelsio" {
+	if out.Count != 1 || out.Posts[0].Author != "exampledev" {
 		t.Fatalf("result: %+v", out)
 	}
 	if out.NextCursor != "CURSOR123" {

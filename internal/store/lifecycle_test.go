@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,5 +145,122 @@ func TestMutationLogReplayPreservesFinalState(t *testing.T) {
 	msg, ok, err := replay.MessageByID(ctx, original.ID)
 	if err != nil || !ok || !msg.Deleted || msg.Text != "" {
 		t.Fatalf("replay: %+v %v", msg, err)
+	}
+}
+
+func TestNewMessageIndexedOnceWithoutReplaceDelete(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	m := mkMsg(event.PlatformWhatsApp, "N:1", "whatsapp:N", "freshword", time.Now().UTC())
+	if _, err := s.Append(ctx, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM messages_fts WHERE id = ?`, m.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("fts rows for new message = %d, %v; want 1", n, err)
+	}
+	hits, err := s.Search(ctx, "freshword", "", "", time.Time{}, 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("search hits = %v, %v; want 1", hits, err)
+	}
+}
+
+func TestSearchFiltersAndOrdersViaFTSMeta(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	for i, p := range []string{event.PlatformWhatsApp, event.PlatformTelegram, event.PlatformWhatsApp} {
+		m := mkMsg(p, fmt.Sprintf("S:%d", i), p+":S", "standup notes", base.Add(time.Duration(i)*time.Hour))
+		if _, err := s.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hits, err := s.Search(ctx, "standup", event.PlatformWhatsApp, "", time.Time{}, 10)
+	if err != nil || len(hits) != 2 || !hits[0].TS.After(hits[1].TS) {
+		t.Fatalf("platform filter/order: %v %+v", err, hits)
+	}
+	hits, err = s.Search(ctx, "standup", "", "", base.Add(90*time.Minute), 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("since filter: %v %d", err, len(hits))
+	}
+	edited := mkMsg(event.PlatformWhatsApp, "S:0", "whatsapp:S", "retro notes", base)
+	edited.Kind = event.KindEdit
+	edited.TargetID = edited.ID
+	edited.SetID("S:0-edit")
+	edited.TS = base.Add(3 * time.Hour)
+	if _, err := s.Append(ctx, edited, nil); err != nil {
+		t.Fatal(err)
+	}
+	if hits, _ := s.Search(ctx, "standup", event.PlatformWhatsApp, "", time.Time{}, 10); len(hits) != 1 {
+		t.Fatalf("edited text still matches old words: %d hits", len(hits))
+	}
+}
+
+func TestRawStoredOnceAndRestorable(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	m := mkMsg(event.PlatformWhatsApp, "R:1", "whatsapp:R", "hello", time.Now().UTC())
+	m.Raw = json.RawMessage(`{"payload":"BULKY"}`)
+	if _, err := s.Append(ctx, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	var body string
+	if err := s.DB().QueryRowContext(ctx, `SELECT body FROM messages WHERE id = ?`, m.ID).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(body, "BULKY") {
+		t.Fatal("messages.body still stores the raw payload")
+	}
+	got, err := s.Read(ctx, "whatsapp:R", time.Time{}, 10)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("read: %v %d", err, len(got))
+	}
+	if err := s.AttachRaw(ctx, got); err != nil || string(got[0].Raw) != `{"payload":"BULKY"}` {
+		t.Fatalf("attach raw: %v %s", err, got[0].Raw)
+	}
+	one, _, _ := s.MessageByID(ctx, m.ID)
+	if string(one.Raw) != `{"payload":"BULKY"}` {
+		t.Fatalf("MessageByID raw = %s", one.Raw)
+	}
+	del := m
+	del.SetID("R:1-del")
+	del.Kind, del.TargetID, del.Deleted, del.Text = event.KindDelete, m.ID, true, ""
+	del.TS = m.TS.Add(time.Minute)
+	if _, err := s.Append(ctx, del, nil); err != nil {
+		t.Fatal(err)
+	}
+	if one, _, _ := s.MessageByID(ctx, m.ID); len(one.Raw) > 0 && string(one.Raw) != "null" {
+		t.Fatalf("deleted message regained raw: %s", one.Raw)
+	}
+}
+
+func TestEmailStoredOnceAcrossMailboxes(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	email := func(platform string) event.Message {
+		m := mkMsg(platform, "abc@mail.example", platform+":me:thread1", "Quarterly numbers", time.Now().UTC())
+		m.ChatType = event.ChatEmail
+		return m
+	}
+	g := email(event.PlatformGmail)
+	if r, err := s.Append(ctx, g, nil); err != nil || !r.Inserted {
+		t.Fatalf("gmail append: %+v %v", r, err)
+	}
+	l := email(event.PlatformLarkMail)
+	if r, err := s.Append(ctx, l, nil); err != nil || r.Inserted {
+		t.Fatalf("lark mail copy of the same email must be skipped: %+v %v", r, err)
+	}
+	if r, err := s.Append(ctx, g, nil); err != nil || r.Inserted {
+		t.Fatalf("re-ingesting the gmail copy is an idempotent no-op: %+v %v", r, err)
+	}
+	other := email(event.PlatformLarkMail)
+	other.SetID("different@mail.example")
+	if r, err := s.Append(ctx, other, nil); err != nil || !r.Inserted {
+		t.Fatalf("a different email must be stored: %+v %v", r, err)
+	}
+	var n int
+	s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE chat_type = 'email'`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("stored emails = %d, want 2", n)
 	}
 }

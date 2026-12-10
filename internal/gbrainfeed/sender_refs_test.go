@@ -13,10 +13,10 @@ import (
 func TestSenderIDsFromCards(t *testing.T) {
 	// Directory-only person (the Casey case): her ONLY identity is the lark open_id,
 	// which IS the sender_id on her DM rows → search can finally find her messages.
-	mai := LarkDirectoryCards("Binh An Do", []LarkDirectoryEntry{
+	directory := LarkDirectoryCards("Binh An Do", []LarkDirectoryEntry{
 		{Name: "Bình An Đỗ", OpenID: "ou_example", Email: "person@example.com"},
 	})
-	refs := SenderIDsFromCards(mai)
+	refs := SenderIDsFromCards(directory)
 	if len(refs) != 1 || refs[0].Platform != "lark" || refs[0].SenderID != "ou_example" {
 		t.Fatalf("directory card must yield her lark open_id as sender_id, got %+v", refs)
 	}

@@ -77,7 +77,7 @@ func (r *Reader) Project(ctx context.Context, cfg ProjectionConfig) (*Projection
 	p := &Projections{}
 	for _, lm := range last {
 		// Gate: never surface muted/archived/low-importance threads, nor the
-		// excluded chats (Mamba's own bot DM — it would otherwise top the deck
+		// excluded chats (an assistant's own bot DM would otherwise top the deck
 		// with its own status messages).
 		if lm.muted || lm.archived || lm.importance == "low" || excludedChat(lm.chatID) {
 			continue

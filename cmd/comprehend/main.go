@@ -1,6 +1,6 @@
-// Command comprehend is switchboard's F1/F2 comprehension CLI. It reads the
-// canonical event store READ-ONLY and emits the deterministic reply-graph
-// projections, the morning brief, and (optionally) extracted commitments.
+// Command comprehend is an optional companion to switchboardd. It reads the
+// message store READ-ONLY and emits the deterministic reply-graph projections,
+// a morning brief, and (optionally) extracted commitments.
 //
 // Subcommands:
 //
@@ -8,10 +8,27 @@
 //	comprehend brief   [--json]     assembled morning brief (text by default)
 //	comprehend commitments [--json] [--status open] extracted commitments
 //	comprehend extract [--batch N] [--no-smart]     run the commitment extraction funnel
-//	comprehend health               check store + ollama + chatmock reachability
+//	comprehend draft                suggest replies for waiting threads (stored, never sent)
+//	comprehend health               check the store, ollama and the smart endpoint
 //
-// SUGGEST-ONLY: this binary never sends a message. Delivery of the brief is a
-// separate concern (deploy/comprehend-brief.sh pipes `brief` into `hermes send`).
+// SUGGEST-ONLY: this binary never sends a message. Delivering the brief is the
+// operator's job (for example a timer that pipes `comprehend brief` to a
+// notifier).
+//
+// Models: extraction and drafting use a local ollama model. A second, stronger
+// "smart" pass is off unless an OpenAI-compatible endpoint AND a model are
+// named (--smart-url/--smart-model or COMPREHEND_SMART_URL/COMPREHEND_SMART_MODEL),
+// so message text never leaves the machine by default.
+//
+// Environment:
+//
+//	SWITCHBOARD_TZ                     IANA zone for dates (default: local zone)
+//	SWITCHBOARD_EXCLUDED_CHAT_IDS      chat ids to ignore, separated by spaces
+//	SWITCHBOARD_EXCLUDED_TEXT_MARKERS  message markers to ignore, separated by "|"
+//	OLLAMA_URL, OLLAMA_CONTAINER       where the local model runs
+//	COMPREHEND_SMART_URL, COMPREHEND_SMART_MODEL
+//	COMPREHEND_SMART_API_KEY_FILE      private file with the endpoint's bearer key
+//	COMPREHEND_SMART_API_KEY           the key itself (prefer the file)
 package main
 
 import (
@@ -21,11 +38,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/comprehend"
 	"github.com/seahyc/switchboard-oss/internal/llm"
+	"github.com/seahyc/switchboard-oss/internal/privatefs"
 )
+
+// defaultLocalModel is small enough to run beside the daemon on a modest machine.
+const defaultLocalModel = llm.DefaultAdjModel
 
 func main() {
 	if len(os.Args) < 2 {
@@ -35,6 +58,11 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 	ctx := context.Background()
+
+	if _, err := comprehend.LoadHomeLocation(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
 
 	var err error
 	switch cmd {
@@ -75,23 +103,86 @@ usage:
   comprehend commitments   [--cdb PATH] [--status open|resolved|slipped] [--json]
   comprehend draft         [--db PATH] [--cdb PATH] [--max N] [--top N] [--no-smart]
   comprehend backfill-due  [--db PATH] [--cdb PATH]
-  comprehend extract       [--db PATH] [--cdb PATH] [--batch N] [--no-smart] [--ollama-url URL] [--chatmock-url URL]
-  comprehend health        [--db PATH] [--ollama-url URL] [--chatmock-url URL]
+  comprehend extract       [--db PATH] [--cdb PATH] [--batch N] [--no-smart] [--ollama-url URL]
+  comprehend health        [--db PATH] [--ollama-url URL]
+
+The local model runs on ollama (OLLAMA_URL, default http://127.0.0.1:11434).
+The smart pass is off unless both --smart-url and --smart-model (or
+COMPREHEND_SMART_URL and COMPREHEND_SMART_MODEL) name an OpenAI-compatible
+endpoint. Dates use SWITCHBOARD_TZ, or the local zone when it is unset.
 `)
 }
 
-func defaultDB() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, "switchboard", "data", "switchboard.db")
-	}
-	return "switchboard.db"
+// The defaults sit beside the daemon's own database (switchboardd -db).
+func defaultDB() string  { return filepath.Join(api.DefaultStateDir(), "switchboard.db") }
+func defaultCDB() string { return filepath.Join(api.DefaultStateDir(), "comprehend.db") }
+
+// smartFlags are the flags of the optional stronger-model pass.
+type smartFlags struct {
+	url, legacyURL, model *string
+	off                   *bool
 }
 
-func defaultCDB() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, "switchboard", "data", "comprehend.db")
+func addSmartFlags(fs *flag.FlagSet) smartFlags {
+	return smartFlags{
+		off:       fs.Bool("no-smart", false, "skip the smart pass even when one is configured"),
+		url:       fs.String("smart-url", os.Getenv("COMPREHEND_SMART_URL"), "OpenAI-compatible base URL for the smart pass (default $COMPREHEND_SMART_URL; empty = off)"),
+		model:     fs.String("smart-model", os.Getenv("COMPREHEND_SMART_MODEL"), "model name for the smart pass (default $COMPREHEND_SMART_MODEL; empty = off)"),
+		legacyURL: fs.String("chatmock-url", "", "deprecated alias for --smart-url"),
 	}
-	return "comprehend.db"
+}
+
+// client returns the smart client, or nil when the pass is off. It is off
+// unless an endpoint AND a model are named: there is no built-in endpoint,
+// because the pass sends message text to whatever it is pointed at.
+func (f smartFlags) client() (*comprehend.SmartClient, error) {
+	if *f.off {
+		return nil, nil
+	}
+	url := strings.TrimSpace(*f.url)
+	if url == "" {
+		url = strings.TrimSpace(*f.legacyURL)
+	}
+	model := strings.TrimSpace(*f.model)
+	switch {
+	case url == "" && model == "":
+		return nil, nil
+	case url == "":
+		return nil, fmt.Errorf("--smart-model is set but no --smart-url (or COMPREHEND_SMART_URL); set both or neither")
+	case model == "":
+		return nil, fmt.Errorf("--smart-url is set but no --smart-model (or COMPREHEND_SMART_MODEL); set both or neither")
+	}
+	key, err := smartAPIKey()
+	if err != nil {
+		return nil, err
+	}
+	return comprehend.NewSmartClient(comprehend.SmartConfig{BaseURL: url, APIKey: key}), nil
+}
+
+// smartAPIKey reads the optional bearer key from a private file or the
+// environment. There is deliberately no flag: arguments show up in `ps`.
+func smartAPIKey() (string, error) {
+	if path := strings.TrimSpace(os.Getenv("COMPREHEND_SMART_API_KEY_FILE")); path != "" {
+		b, err := privatefs.ReadSecret(path)
+		if err != nil {
+			return "", fmt.Errorf("COMPREHEND_SMART_API_KEY_FILE: %w", err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	return strings.TrimSpace(os.Getenv("COMPREHEND_SMART_API_KEY")), nil
+}
+
+// localModel builds the ollama client. The address comes from --ollama-url,
+// then OLLAMA_URL, then OLLAMA_CONTAINER (a Docker container to look up), then
+// localhost.
+func localModel(ctx context.Context, url, model string) *llm.Client {
+	container := strings.TrimSpace(os.Getenv("OLLAMA_CONTAINER"))
+	if url == "" {
+		if resolved, err := llm.ResolveOllamaURL(ctx, ""); err == nil {
+			url = resolved
+		}
+	}
+	return llm.New(llm.Config{BaseURL: url, AdjModel: model, Container: container, MinInterval: 1 * time.Second})
 }
 
 func cmdWaiting(ctx context.Context, args []string) error {
@@ -211,12 +302,15 @@ func cmdExtract(ctx context.Context, args []string) error {
 	cdbPath := fs.String("cdb", defaultCDB(), "comprehend.db path")
 	batch := fs.Int("batch", 50, "max candidates to process this run")
 	since := fs.Duration("since", 0, "recent fast-scan: only process messages newer than now-DURATION (separate cursor; for freshness/goal-1)")
-	noSmart := fs.Bool("no-smart", false, "disable the chatmock smart pass (local-only)")
-	ollamaURL := fs.String("ollama-url", "", "ollama base URL (empty → OLLAMA_URL env / docker default)")
-	ollamaModel := fs.String("ollama-model", "qwen2.5:3b-instruct", "local extraction model (3b is OOM-safe under the 6.5G ollama cap; 7b gets SIGKILL-ed)")
-	chatmockURL := fs.String("chatmock-url", "http://127.0.0.1:8401", "chatmock proxy URL")
-	smartModel := fs.String("smart-model", "gpt-5.4-mini", "chatmock model")
+	ollamaURL := fs.String("ollama-url", "", "ollama base URL (empty → $OLLAMA_URL, then $OLLAMA_CONTAINER, then localhost)")
+	ollamaModel := fs.String("ollama-model", defaultLocalModel, "local extraction model")
+	smart := addSmartFlags(fs)
 	fs.Parse(args)
+
+	smartClient, err := smart.client()
+	if err != nil {
+		return err
+	}
 
 	r, err := comprehend.OpenReader(*dbPath)
 	if err != nil {
@@ -229,20 +323,18 @@ func cmdExtract(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 
-	local := llm.New(llm.Config{BaseURL: *ollamaURL, AdjModel: *ollamaModel, Container: "honcho-ollama-1", MinInterval: 1 * time.Second})
 	ex := &comprehend.Extractor{
 		Reader:     r,
 		Store:      st,
-		Local:      local,
+		Local:      localModel(ctx, *ollamaURL, *ollamaModel),
 		LocalModel: *ollamaModel,
-		SmartModel: *smartModel,
 	}
 	if *since > 0 {
 		ex.Scope = "commitments-recent"
 		ex.Floor = time.Now().Add(-*since)
 	}
-	if !*noSmart {
-		ex.Smart = comprehend.NewChatMock(comprehend.ChatMockConfig{BaseURL: *chatmockURL})
+	if smartClient != nil { // a typed nil must not reach the interface field
+		ex.Smart, ex.SmartModel = smartClient, strings.TrimSpace(*smart.model)
 	}
 	stats, err := ex.Run(ctx, *batch)
 	if err != nil {
@@ -258,13 +350,16 @@ func cmdDraft(ctx context.Context, args []string) error {
 	dbPath := fs.String("db", defaultDB(), "switchboard.db path (read-only)")
 	cdbPath := fs.String("cdb", defaultCDB(), "comprehend.db path")
 	maxThreads := fs.Int("max", 8, "max waiting threads to draft this run")
-	topN := fs.Int("top", 4, "top N threads use the chatmock smart model")
-	noSmart := fs.Bool("no-smart", false, "local-only (no chatmock)")
-	ollamaURL := fs.String("ollama-url", "", "ollama base URL")
-	ollamaModel := fs.String("ollama-model", "qwen2.5:3b-instruct", "local draft model")
-	chatmockURL := fs.String("chatmock-url", "http://127.0.0.1:8401", "chatmock proxy URL")
-	smartModel := fs.String("smart-model", "gpt-5.4-mini", "chatmock model")
+	topN := fs.Int("top", 4, "top N threads use the smart model when one is configured")
+	ollamaURL := fs.String("ollama-url", "", "ollama base URL (empty → $OLLAMA_URL, then $OLLAMA_CONTAINER, then localhost)")
+	ollamaModel := fs.String("ollama-model", defaultLocalModel, "local draft model")
+	smart := addSmartFlags(fs)
 	fs.Parse(args)
+
+	smartClient, err := smart.client()
+	if err != nil {
+		return err
+	}
 
 	r, err := comprehend.OpenReader(*dbPath)
 	if err != nil {
@@ -281,14 +376,13 @@ func cmdDraft(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	local := llm.New(llm.Config{BaseURL: *ollamaURL, AdjModel: *ollamaModel, Container: "honcho-ollama-1", MinInterval: 1 * time.Second})
 	dr := &comprehend.Drafter{
-		Reader: r, Store: st, Local: local,
-		LocalModel: *ollamaModel, SmartModel: *smartModel,
-		TopN: *topN, MaxThreads: *maxThreads,
+		Reader: r, Store: st, Local: localModel(ctx, *ollamaURL, *ollamaModel),
+		LocalModel: *ollamaModel,
+		TopN:       *topN, MaxThreads: *maxThreads,
 	}
-	if !*noSmart {
-		dr.Smart = comprehend.NewChatMock(comprehend.ChatMockConfig{BaseURL: *chatmockURL})
+	if smartClient != nil { // a typed nil must not reach the interface field
+		dr.Smart, dr.SmartModel = smartClient, strings.TrimSpace(*smart.model)
 	}
 	stats, err := dr.GenerateForWaiting(ctx, proj.WaitingOnMe)
 	if err != nil {
@@ -315,7 +409,7 @@ func cmdBackfillDue(ctx context.Context, args []string) error {
 		return err
 	}
 	defer st.Close()
-	n, err := comprehend.BackfillDue(ctx, r, st, comprehend.SGT)
+	n, err := comprehend.BackfillDue(ctx, r, st, comprehend.HomeLocation())
 	if err != nil {
 		return err
 	}
@@ -326,9 +420,14 @@ func cmdBackfillDue(ctx context.Context, args []string) error {
 func cmdHealth(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("health", flag.ExitOnError)
 	dbPath := fs.String("db", defaultDB(), "switchboard.db path (read-only)")
-	ollamaURL := fs.String("ollama-url", "", "ollama base URL")
-	chatmockURL := fs.String("chatmock-url", "http://127.0.0.1:8401", "chatmock proxy URL")
+	ollamaURL := fs.String("ollama-url", "", "ollama base URL (empty → $OLLAMA_URL, then $OLLAMA_CONTAINER, then localhost)")
+	smart := addSmartFlags(fs)
 	fs.Parse(args)
+
+	smartClient, err := smart.client()
+	if err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -341,24 +440,23 @@ func cmdHealth(ctx context.Context, args []string) error {
 		r.Close()
 		fmt.Printf("store     ✓ %s\n", *dbPath)
 	}
-	if *ollamaURL == "" {
-		if u, err := llm.ResolveOllamaURL(ctx, "honcho-ollama-1"); err == nil {
-			*ollamaURL = u
-		}
-	}
-	local := llm.New(llm.Config{BaseURL: *ollamaURL, Container: "honcho-ollama-1"})
+	local := localModel(ctx, *ollamaURL, "")
 	if err := local.Health(ctx); err != nil {
 		fmt.Printf("ollama    ✗ %v\n", err)
 		ok = false
 	} else {
 		fmt.Printf("ollama    ✓ %s\n", local.BaseURL())
 	}
-	cm := comprehend.NewChatMock(comprehend.ChatMockConfig{BaseURL: *chatmockURL})
-	if err := cm.Health(ctx); err != nil {
-		fmt.Printf("chatmock  ✗ %v\n", err)
-		ok = false
-	} else {
-		fmt.Printf("chatmock  ✓ %s\n", *chatmockURL)
+	switch {
+	case smartClient == nil:
+		fmt.Println("smart     – not configured (local model only)")
+	default:
+		if err := smartClient.Health(ctx); err != nil {
+			fmt.Printf("smart     ✗ %v\n", err)
+			ok = false
+		} else {
+			fmt.Printf("smart     ✓ %s\n", *smart.model)
+		}
 	}
 	if !ok {
 		return fmt.Errorf("one or more health checks failed")

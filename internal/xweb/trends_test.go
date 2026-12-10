@@ -4,13 +4,13 @@ import "testing"
 
 func TestParsePostCount(t *testing.T) {
 	cases := map[string]int{
-		"12.3K posts": 12300,
-		"1,234 posts": 1234,
-		"2M posts":    2000000,
-		"5B posts":    5000000000,
-		"847 posts":   847,
-		"":            0,
-		"Trending":    0,
+		"12.3K posts":  12300,
+		"1,234 posts":  1234,
+		"2M posts":     2000000,
+		"5B posts":     5000000000,
+		"847 posts":    847,
+		"":             0,
+		"Trending":     0,
 		"under review": 0,
 	}
 	for in, want := range cases {

@@ -1,6 +1,6 @@
 // Package meta is the switchboard connector for Instagram DMs and Facebook
 // Messenger. It is a Matrix CLIENT of a self-hosted mautrix-meta bridge +
-// Conduit homeserver running on the VM (see docs/META_CONNECTOR.md). The bridge
+// Conduit homeserver that you run yourself (see docs/CONNECTORS.md). The bridge
 // is a SEPARATE process; we talk to it only over the standard Matrix
 // client-server API, so none of its AGPL code links into this binary.
 //

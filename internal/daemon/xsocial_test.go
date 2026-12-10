@@ -14,8 +14,8 @@ import (
 // engagement envelope (likes/replies→comments/retweets/quotes/views).
 func TestXPostEventMapping(t *testing.T) {
 	p := xweb.Post{
-		ID: "1929", URL: "https://x.com/n/status/1929", Author: "naval", AuthorID: "745",
-		AuthorName: "Naval", Content: "the thread", MediaURLs: []string{"https://x/img.jpg"},
+		ID: "1929", URL: "https://x.com/n/status/1929", Author: "exampleauthor", AuthorID: "745",
+		AuthorName: "Example Author", Content: "the thread", MediaURLs: []string{"https://x/img.jpg"},
 		Likes: 1000, Retweets: 200, Replies: 50, Quotes: 30, Views: 90000,
 		TS: time.Date(2026, 6, 13, 9, 0, 0, 0, time.UTC),
 	}
@@ -26,7 +26,7 @@ func TestXPostEventMapping(t *testing.T) {
 	if m.ID != "x:post:1929" {
 		t.Fatalf("id = %q, want x:post:1929", m.ID)
 	}
-	if m.ChatID != "x:feed:745" || m.Sender.PlatformUserID != "745" || m.Sender.Handle != "naval" || m.Sender.DisplayName != "Naval" {
+	if m.ChatID != "x:feed:745" || m.Sender.PlatformUserID != "745" || m.Sender.Handle != "exampleauthor" || m.Sender.DisplayName != "Example Author" {
 		t.Fatalf("attribution: chat=%q sender=%+v", m.ChatID, m.Sender)
 	}
 	if m.Social == nil || m.Social.Sub != "post" || m.Social.Likes != 1000 || m.Social.Comments != 50 ||

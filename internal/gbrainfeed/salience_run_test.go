@@ -134,11 +134,11 @@ func TestCoreNetworkFiltersNamelessAndBots(t *testing.T) {
 func TestIsBusinessOrService(t *testing.T) {
 	yes := []api.PersonCard{
 		{Name: "Morgan Example (Google Sheets)"},
-		{Name: "OCBC Notifications"},
-		{Name: "RESTORAN PEKIN JOHOR JAYA SDN BHD"},
-		{Name: "Song-Cho (M) Sdn Bhd"},
-		{Name: "Acme", Emails: []string{"noreply@acme.com"}},
-		{Name: "News", Emails: []string{"newsletter@x.com"}},
+		{Name: "Example Bank Notifications"},
+		{Name: "RESTORAN CONTOH SDN BHD"},
+		{Name: "Contoh Trading (M) Sdn Bhd"},
+		{Name: "Acme", Emails: []string{"noreply@acme.example.com"}},
+		{Name: "News", Emails: []string{"newsletter@x.example.com"}},
 	}
 	for _, c := range yes {
 		if !isBusinessOrService(c) {

@@ -24,6 +24,7 @@ type SendRequest struct {
 	ChatID      string             // canonical chat id, e.g. "whatsapp:<jid>"
 	Text        string             // message body
 	ReplyTo     string             // canonical event id to reply to (optional)
+	ReplyTarget *event.Message     // daemon-resolved original; never supplied by the API
 	Attachments []event.Attachment // media/file refs (optional)
 	Poll        any                // platform-native poll spec (optional)
 	Card        any                // platform-native rich card (optional)

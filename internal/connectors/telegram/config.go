@@ -7,14 +7,15 @@ import (
 	"strings"
 )
 
-// Env var names. Secrets are NEVER hardcoded or committed — the daemon supplies
-// them from a gitignored .env (local) or systemd env (VM). See .env.example.
+// Env var names: the same ones switchboardd derives from its -telegram-* flags.
+// Secrets are NEVER hardcoded or committed; they come from a private environment
+// file or a private secret file. See .env.example.
 const (
-	EnvAppID    = "TG_APP_ID"                // from https://my.telegram.org (API development tools)
-	EnvAppHash  = "TG_APP_HASH"              // from https://my.telegram.org
-	EnvPhone    = "TG_PHONE"                 // optional; userbot login phone (E.164)
-	EnvSession  = "TG_SESSION_PATH"          // where the MTProto session string is persisted
-	EnvBotToken = "SWITCHBOARD_TG_BOT_TOKEN" // @example_bot token for rich inline-keyboard sends
+	EnvAppID    = "SWITCHBOARD_TELEGRAM_APP_ID"    // from https://my.telegram.org (API development tools)
+	EnvAppHash  = "SWITCHBOARD_TELEGRAM_APP_HASH"  // from https://my.telegram.org
+	EnvPhone    = "SWITCHBOARD_TELEGRAM_PHONE"     // optional; userbot login phone (E.164)
+	EnvSession  = "SWITCHBOARD_TELEGRAM_SESSION"   // where the MTProto session string is persisted
+	EnvBotToken = "SWITCHBOARD_TELEGRAM_BOT_TOKEN" // bot token for rich inline-keyboard sends
 )
 
 // Config holds everything the Telegram connector needs. App credentials and the

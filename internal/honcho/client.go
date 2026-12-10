@@ -1,8 +1,8 @@
 // Package honcho is a thin client for posting switchboard's canonical messages into a
-// Honcho workspace (the user-model deriver). Switchboard writes into the SAME "hermes"
-// workspace Hermes uses, so the user-model unifies real-relationship messages with the
-// Hermes-conversation history. Our Honcho deployment runs with USE_AUTH=false, so there
-// is no bearer header. All paths are /v3/workspaces/<workspace>/...
+// Honcho workspace (the user-model deriver). Point it at the workspace your agent
+// already uses and the user model unifies real-relationship messages with the agent's
+// own conversation history. It targets a local Honcho running with USE_AUTH=false, so
+// there is no bearer header. All paths are /v3/workspaces/<workspace>/...
 //
 // The client only POSTs text + ids; Honcho's deriver does the (local, no-pay-per-token)
 // embedding/inference. get-or-create peer/session are idempotent on the id you pass.
@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// DefaultBaseURL is the on-VM Honcho address (reachable from switchboardd on the host).
+// DefaultBaseURL is a Honcho server on the same machine as switchboardd.
 const DefaultBaseURL = "http://127.0.0.1:8000"
 
 // Client posts into one Honcho workspace.
@@ -29,11 +29,17 @@ type Client struct {
 	http      *http.Client
 }
 
-// New builds a client. base="" → DefaultBaseURL; workspace is e.g. "hermes".
+// DefaultWorkspace is used when HONCHO_WORKSPACE is not set.
+const DefaultWorkspace = "switchboard"
+
+// New builds a client. base="" → DefaultBaseURL; workspace="" → DefaultWorkspace.
 func New(base, workspace string) *Client {
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
 	if base == "" {
 		base = DefaultBaseURL
+	}
+	if workspace = strings.TrimSpace(workspace); workspace == "" {
+		workspace = DefaultWorkspace
 	}
 	return &Client{base: base, workspace: workspace, http: &http.Client{Timeout: 30 * time.Second}}
 }

@@ -13,18 +13,20 @@ import (
 )
 
 // ChatModel is the minimal chat interface the extractor needs. Both the local
-// ollama client (llm.Client.Chat) and the chatmock proxy client satisfy it, so
+// ollama client (llm.Client.Chat) and the optional smart client satisfy it, so
 // the extractor stays model-agnostic + unit-testable with a fake.
 type ChatModel interface {
 	Chat(ctx context.Context, model, system, user string, jsonFormat bool) (string, error)
 }
 
-// ChatMock is a client for the on-VM chatmock OpenAI-compatible proxy
-// (127.0.0.1:8401), which fronts the Codex Pro subscription. It is $0 per-token
-// (flat subscription) but the SESSION is scarce, so calls are PACED (MinInterval)
-// and RETRIED with backoff. NEVER carries a raw API key — auth is the proxy's job.
-type ChatMock struct {
+// SmartClient talks to an OpenAI-compatible /v1/chat/completions endpoint for
+// the optional "smart" pass: a stronger model that re-checks the messages the
+// local model was unsure about. Nothing is configured by default, so message
+// text leaves the machine only when the operator names an endpoint. Calls are
+// paced (MinInterval) and retried with backoff.
+type SmartClient struct {
 	baseURL string
+	apiKey  string
 	http    *http.Client
 
 	minInterval time.Duration
@@ -34,18 +36,21 @@ type ChatMock struct {
 	lastCall time.Time
 }
 
-// ChatMockConfig configures the chatmock client.
-type ChatMockConfig struct {
-	BaseURL     string        // default http://127.0.0.1:8401
+// SmartConfig configures the smart client.
+type SmartConfig struct {
+	BaseURL     string        // required, e.g. http://127.0.0.1:8080 (no default)
+	APIKey      string        // optional bearer credential for the endpoint
 	Timeout     time.Duration // default 120s (reasoning models are slow)
 	MinInterval time.Duration // pacing between calls; default 2s
 	Retries     int           // transient-error retries; default 2
 }
 
-// NewChatMock builds a chatmock client.
-func NewChatMock(cfg ChatMockConfig) *ChatMock {
+// NewSmartClient builds a smart client. It returns nil when no endpoint is
+// configured, which callers treat as "smart pass off".
+func NewSmartClient(cfg SmartConfig) *SmartClient {
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	if cfg.BaseURL == "" {
-		cfg.BaseURL = "http://127.0.0.1:8401"
+		return nil
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 120 * time.Second
@@ -56,8 +61,9 @@ func NewChatMock(cfg ChatMockConfig) *ChatMock {
 	if cfg.Retries <= 0 {
 		cfg.Retries = 2
 	}
-	return &ChatMock{
+	return &SmartClient{
 		baseURL:     strings.TrimRight(cfg.BaseURL, "/"),
+		apiKey:      strings.TrimSpace(cfg.APIKey),
 		http:        &http.Client{Timeout: cfg.Timeout},
 		minInterval: cfg.MinInterval,
 		retries:     cfg.Retries,
@@ -89,12 +95,12 @@ type oaiChatResp struct {
 	} `json:"error"`
 }
 
-// Chat implements ChatModel against the chatmock /v1/chat/completions endpoint.
-func (c *ChatMock) Chat(ctx context.Context, model, system, user string, jsonFormat bool) (string, error) {
-	c.pace(ctx)
+// Chat implements ChatModel against the endpoint's /v1/chat/completions.
+func (c *SmartClient) Chat(ctx context.Context, model, system, user string, jsonFormat bool) (string, error) {
 	if model == "" {
-		model = "gpt-5.4-mini"
+		return "", fmt.Errorf("smart model: no model configured")
 	}
+	c.pace(ctx)
 	req := oaiChatReq{
 		Model:       model,
 		Temperature: 0,
@@ -124,6 +130,7 @@ func (c *ChatMock) Chat(ctx context.Context, model, system, user string, jsonFor
 			return "", err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		c.authorize(httpReq)
 		resp, err := c.http.Do(httpReq)
 		if err != nil {
 			lastErr = err
@@ -139,48 +146,55 @@ func (c *ChatMock) Chat(ctx context.Context, model, system, user string, jsonFor
 			continue
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("chatmock status %d: %s", resp.StatusCode, clip(string(raw), 200))
+			lastErr = fmt.Errorf("smart model status %d: %s", resp.StatusCode, clip(string(raw), 200))
 			continue // transient — back off and retry
 		}
 		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("chatmock status %d: %s", resp.StatusCode, clip(string(raw), 200))
+			return "", fmt.Errorf("smart model status %d: %s", resp.StatusCode, clip(string(raw), 200))
 		}
 		var cr oaiChatResp
 		if err := json.Unmarshal(raw, &cr); err != nil {
-			return "", fmt.Errorf("chatmock decode: %w", err)
+			return "", fmt.Errorf("smart model decode: %w", err)
 		}
 		if cr.Error != nil {
-			return "", fmt.Errorf("chatmock error: %s", cr.Error.Message)
+			return "", fmt.Errorf("smart model error: %s", cr.Error.Message)
 		}
 		if len(cr.Choices) == 0 {
-			return "", fmt.Errorf("chatmock: empty choices")
+			return "", fmt.Errorf("smart model: empty choices")
 		}
 		return cr.Choices[0].Message.Content, nil
 	}
-	return "", fmt.Errorf("chatmock: %w", lastErr)
+	return "", fmt.Errorf("smart model: %w", lastErr)
 }
 
-// Health pings the proxy's model list to confirm reachability.
-func (c *ChatMock) Health(ctx context.Context) error {
+func (c *SmartClient) authorize(req *http.Request) {
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+}
+
+// Health pings the endpoint's model list to confirm reachability.
+func (c *SmartClient) Health(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/models", nil)
 	if err != nil {
 		return err
 	}
+	c.authorize(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("chatmock health: %w", err)
+		return fmt.Errorf("smart model health: %w", err)
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("chatmock health: status %d", resp.StatusCode)
+		return fmt.Errorf("smart model health: status %d", resp.StatusCode)
 	}
 	return nil
 }
 
-// pace blocks until MinInterval has elapsed since the previous call (the scarce
-// subscription gets a breathing gap between calls).
-func (c *ChatMock) pace(ctx context.Context) {
+// pace blocks until MinInterval has elapsed since the previous call, so a rate
+// limited endpoint gets a gap between requests.
+func (c *SmartClient) pace(ctx context.Context) {
 	c.mu.Lock()
 	now := time.Now()
 	earliest := c.lastCall.Add(c.minInterval)
@@ -203,4 +217,4 @@ func (c *ChatMock) pace(ctx context.Context) {
 	}
 }
 
-var _ ChatModel = (*ChatMock)(nil)
+var _ ChatModel = (*SmartClient)(nil)

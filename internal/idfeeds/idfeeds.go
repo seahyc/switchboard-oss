@@ -248,30 +248,57 @@ func (f *IdentityFeeds) IdentityContext(ctx context.Context) ([]gbrainfeed.Ident
 	}
 
 	// Recent message snippets (top-N by recency per identity) — the primary
-	// corroborating signal when bio is absent.
+	// corroborating signal when bio is absent. One seek per identity on
+	// idx_messages_sender (ordered by ts), stopping after N rows; a single window
+	// query over the whole table sorted every text message on each run.
+	// Every non-self sender gets an entry, as the old window query did (DM-only
+	// senders without a handle appear in no earlier pass). Index-only scan.
 	rows, err = f.db.QueryContext(ctx, `
-		SELECT platform, sender_id, text FROM (
-			SELECT platform, sender_id, text,
-			       ROW_NUMBER() OVER (PARTITION BY platform, sender_id ORDER BY ts DESC, id DESC) rn
-			FROM messages
-			WHERE is_self=0 AND sender_id<>'' AND text<>'' AND kind='text'
-		) WHERE rn <= ?
-		ORDER BY platform, sender_id, rn`, snippetsPerIdentity)
+		SELECT DISTINCT platform, sender_id FROM messages INDEXED BY idx_messages_sender
+		WHERE is_self=0 AND sender_id<>''`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var plat, sid, text string
-		if err := rows.Scan(&plat, &sid, &text); err != nil {
+		var plat, sid string
+		if err := rows.Scan(&plat, &sid); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		c := get(plat, sid)
-		c.Snippets = append(c.Snippets, text)
+		get(plat, sid)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	stmt, err := f.db.PrepareContext(ctx, `
+		SELECT text FROM messages INDEXED BY idx_messages_sender
+		WHERE platform=? AND sender_id=? AND is_self=0 AND kind='text' AND text<>''
+		ORDER BY ts DESC LIMIT ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	for k, c := range acc {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rows, err := stmt.QueryContext(ctx, k.platform, k.sender, snippetsPerIdentity)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var text string
+			if err := rows.Scan(&text); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			c.Snippets = append(c.Snippets, text)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	out := make([]gbrainfeed.IdentityContext, 0, len(acc))

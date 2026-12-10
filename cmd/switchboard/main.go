@@ -1,25 +1,30 @@
-// Command switchboard is the agent-facing CLI for the switchboard daemon (#57). It is a
-// thin client over the daemon's HTTP API (127.0.0.1:8717) with machine-readable --json
-// output — the CLI+skill replacement for the retired MCP server. The HTTP API remains the
-// real multi-consumer service interface (sendgate, gbrain projector); this is one client.
+// Command switchboard is the agent-facing CLI for the switchboard daemon. It
+// is a thin client over the daemon's local HTTP API (127.0.0.1:8717) and prints
+// machine-readable JSON.
 //
-// Read/browse subcommands are safe. The SIX side-effecting verbs (send, send-media, react,
-// start-chat, tap-button, vote-poll) are the outbound-to-real-people surface gated by
-// sendgate: primarily by the harness PreToolUse hook (re-pointed to match these verbs),
-// and with a fail-closed CLI backstop (see sendgateGuard) so a missed hook match FAILS the
-// send rather than letting an unapproved one through.
+// It presents the read-only token by default, so the read/browse subcommands
+// are all an agent can do with it. Subcommands that change local state need
+// --admin (the administrator token). The six that write to other people (send,
+// send-media, react, start-chat, tap-button, vote-poll) additionally need the
+// daemon to be running with -allow-outbound, and can be put behind an approval
+// hook (see sendgateGuard).
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
+	"github.com/seahyc/switchboard-oss/internal/privatefs"
 )
 
 func main() {
@@ -82,7 +87,7 @@ func main() {
 		err = cmdGroupInvite(ctx, args)
 	case "honcho-backfill":
 		err = cmdHonchoBackfill(ctx, args)
-	// --- mutations that are NOT outbound-to-people (ungated, as today) ---
+	// --- mutations that are NOT outbound-to-people (need --admin) ---
 	case "purge-chat":
 		err = cmdPurgeChat(ctx, args)
 	case "backfill":
@@ -97,7 +102,7 @@ func main() {
 		err = cmdRenameCanonical(ctx, args)
 	case "auth-submit":
 		err = cmdAuthSubmit(ctx, args)
-	// --- side-effecting: outbound to real people (sendgate-GATED) ---
+	// --- side-effecting: outbound to real people ---
 	case "send":
 		err = cmdSend(ctx, args)
 	case "send-media":
@@ -120,6 +125,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
+		if strings.Contains(err.Error(), "administrative credential required") {
+			fmt.Fprintln(os.Stderr, "hint: this command needs the administrator token; add --admin")
+		}
 		os.Exit(1)
 	}
 }
@@ -130,29 +138,31 @@ func usage() {
 
 read/browse:
   list-chats        [--platform P] [--since T] [--limit N]
-  read CHAT_ID      [--since T] [--before T] [--limit N] [--desc]
-  message ID
-  search QUERY      [--platform P] [--person NAME] [--since T] [--limit N]
-  grep PATTERN      [--platform P] [--person NAME] [--since T] [--limit N]
+  read CHAT_ID      [--since T] [--before T] [--limit N] [--desc] [--full] [--raw]
+  message ID        [--full] [--raw]
+  search QUERY      [--platform P] [--person NAME] [--since T] [--limit N] [--full] [--raw]
+  grep PATTERN      [--platform P] [--person NAME] [--since T] [--limit N] [--full] [--raw]
   query-sql SQL
-  mentions          [--since T] [--limit N]
-  social-activity   [--platform x|instagram] [--sub post,repost,trend] [--since T] [--limit N]
+  mentions          [--since T] [--limit N] [--full] [--raw]
+  social-activity   [--platform x|instagram] [--sub post,repost,trend] [--since T] [--limit N] [--full] [--raw]
   get-media ID
   ig-profile HANDLE | ig-stories | ig-feed [--max-id M] [--limit N]
   ig-following-feed [--limit N] | ig-following
   x-following-feed  [--limit N] | x-profile HANDLE [--limit N] | x-ingest [--limit N]
   resolve-person NAME | core-network [--tier T] [--limit N] | list-proposals [--limit N] [--offset N]
-  observability | auth-status PLATFORM
+  observability | auth-status PLATFORM --admin
   group-invite --chat CHAT_ID [--reset]   # group's shareable invite link
   honcho-backfill [--max-chats N] [--per-chat N]   # replay inner-tier WA-DM history → Honcho
 
-mutations (not outbound to people):
-  backfill --chat CHAT_ID [--since T] | reproject
+mutations (not outbound to people; need --admin):
+  backfill --chat CHAT_ID [--since T] [--before T] | reproject
   resolve-proposal ID --decision approve|reject
   merge-canonicals --a ID --b ID | rename-canonical ID --name NAME
-  auth-submit --platform P --field phone|code|password --value V
+  auth-submit --platform P --field phone|code|password (--value-file PATH | --value -)
+      # --value - reads the value from standard input; --value V also works but
+      # shows the code or password to other local users in the process list
 
-send / act (sendgate-APPROVED — outbound to real people):
+send / act (outbound to real people; need --admin and a daemon started with -allow-outbound):
   send --chat CHAT_ID --text TEXT [--reply-to ID]
   send-media --chat CHAT_ID --media-id MID [--text T] [--reply-to ID] [--as-document] [--mark-forwarded]
   react --chat CHAT_ID --message-id ID --emoji E
@@ -161,18 +171,50 @@ send / act (sendgate-APPROVED — outbound to real people):
   vote-poll --chat CHAT_ID --message-id ID --option OPT
 
 common: --addr HOST:PORT (default 127.0.0.1:8717)
+        --admin  use the administrator token (~/.switchboard/api.token) instead of the
+                 read-only token (~/.switchboard/read.token); same as SWITCHBOARD_ADMIN=1
+times (T): RFC3339, or duration-ago: 24h, 90m, 7d, 2w
+message output: compact by default; --full = complete objects; --raw = also include raw platform payload
 `)
 }
 
 // --- helpers ---
 
+// useAdmin is the --admin flag of the subcommand being run. Each invocation
+// runs exactly one subcommand, which registers it through newFS.
+var useAdmin *bool
+
 func newFS(name string) (*commandFlagSet, *string) {
 	fs := &commandFlagSet{FlagSet: flag.NewFlagSet(name, flag.ExitOnError)}
 	addr := fs.String("addr", envAddr(), "daemon API address")
+	useAdmin = fs.Bool("admin", api.AdminRequested(), "use the administrator token instead of the read-only token")
 	return fs, addr
 }
 
-func client(addr string) *api.Client { return api.NewClient(addr) }
+// client presents the read-only token unless --admin (or SWITCHBOARD_ADMIN) asks
+// for the administrator token.
+func client(addr string) *api.Client {
+	return api.NewClientWithOptions(addr, api.ClientOptions{Admin: useAdmin != nil && *useAdmin})
+}
+
+// outFlags are the output-shape flags shared by every message-returning command.
+type outFlags struct {
+	full, raw *bool
+}
+
+func addOutFlags(fs *commandFlagSet) outFlags {
+	return outFlags{
+		full: fs.Bool("full", false, "emit complete message objects instead of the compact default"),
+		raw:  fs.Bool("raw", false, "include each message's raw platform payload (large; combine with --full)"),
+	}
+}
+
+// msgClient is a client that asks the daemon for raw payloads only when --raw is set.
+func msgClient(addr string, o outFlags) *api.Client {
+	c := client(addr)
+	c.OmitRaw = !*o.raw
+	return c
+}
 
 func emit(v any) error {
 	enc := json.NewEncoder(os.Stdout)
@@ -180,21 +222,49 @@ func emit(v any) error {
 	return enc.Encode(v)
 }
 
-// parseSince accepts an RFC3339 timestamp OR a Go duration meaning "ago" (e.g. "24h",
-// "168h"). Empty → zero time (no lower bound).
+// parseSince accepts an RFC3339 timestamp OR a duration meaning "ago": a Go duration
+// ("24h", "90m") or a day/week count ("7d", "2w", "1.5d"). Empty → zero time (no bound).
 func parseSince(s string) (time.Time, error) {
+	return parseSinceAt(s, time.Now())
+}
+
+func parseSinceAt(s string, now time.Time) (time.Time, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}, nil
 	}
 	if d, err := time.ParseDuration(s); err == nil {
-		return time.Now().Add(-d).UTC(), nil
+		return now.Add(-d).UTC(), nil
+	}
+	if d, ok := parseDayWeek(s); ok {
+		return now.Add(-d).UTC(), nil
 	}
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("invalid time %q (use RFC3339 or a duration-ago like 24h)", s)
+		return time.Time{}, fmt.Errorf("invalid time %q (use RFC3339 or a duration-ago like 24h, 7d, 2w)", s)
 	}
 	return t.UTC(), nil
+}
+
+// parseDayWeek parses "<number>d" / "<number>w" (24h / 168h units).
+func parseDayWeek(s string) (time.Duration, bool) {
+	if len(s) < 2 {
+		return 0, false
+	}
+	unit := time.Duration(0)
+	switch s[len(s)-1] {
+	case 'd':
+		unit = 24 * time.Hour
+	case 'w':
+		unit = 7 * 24 * time.Hour
+	default:
+		return 0, false
+	}
+	n, err := strconv.ParseFloat(s[:len(s)-1], 64)
+	if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) || n > 1e6 {
+		return 0, false
+	}
+	return time.Duration(n * float64(unit)), true
 }
 
 func firstPositional(fs *commandFlagSet, name string) (string, error) {
@@ -204,20 +274,20 @@ func firstPositional(fs *commandFlagSet, name string) (string, error) {
 	return fs.Arg(0), nil
 }
 
-// sendgateGuard is the fail-closed backstop for the 6 outbound-to-real-people verbs.
-// The PRIMARY gate is the harness PreToolUse sendgate hook (re-pointed to match these
-// verbs). This backstop guarantees that even if the hook's bash-command matcher is ever
-// bypassed (piped/aliased/path invocation), a side-effecting verb FAILS rather than
-// sending unapproved. It is DORMANT until ops sets SWITCHBOARD_REQUIRE_SENDGATE (Phase 2,
-// once sendgate is wired to inject SWITCHBOARD_SENDGATE_APPROVED on approval) — so it
-// can't break sends before the marker mechanism exists.
+// sendgateGuard lets an agent harness put the six outbound verbs behind its own
+// approval step. When SWITCHBOARD_REQUIRE_SENDGATE is set, an outbound verb fails
+// unless SWITCHBOARD_SENDGATE_APPROVED is also set, which the harness does only
+// for a send a person approved. It is a backstop for a harness hook that matches
+// these commands, so that a missed match fails the send instead of letting it
+// through. Unset, it does nothing; the daemon's own -allow-outbound, recipient
+// allow list and rate cap apply either way.
 func sendgateGuard(verb string) error {
 	if os.Getenv("SWITCHBOARD_REQUIRE_SENDGATE") == "" {
 		return nil
 	}
 	if strings.TrimSpace(os.Getenv("SWITCHBOARD_SENDGATE_APPROVED")) == "" {
-		return fmt.Errorf("blocked: %q is outbound-to-real-people and must be approved via sendgate "+
-			"(no approval marker present)", verb)
+		return fmt.Errorf("blocked: %q writes to real people and needs approval "+
+			"(SWITCHBOARD_REQUIRE_SENDGATE is set and no approval marker is present)", verb)
 	}
 	return nil
 }
@@ -247,6 +317,7 @@ func cmdRead(ctx context.Context, args []string) error {
 	before := fs.String("before", "", "upper time bound (RFC3339 or duration-ago)")
 	limit := fs.Int("limit", 50, "max messages")
 	desc := fs.Bool("desc", false, "newest-first")
+	oo := addOutFlags(fs)
 	fs.Parse(args)
 	chatID, err := firstPositional(fs, "chat_id")
 	if err != nil {
@@ -260,25 +331,26 @@ func cmdRead(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	msgs, err := client(*addr).ReadWindow(ctx, chatID, sinceT, beforeT, *limit, *desc)
+	msgs, err := msgClient(*addr, oo).ReadWindow(ctx, chatID, sinceT, beforeT, *limit, *desc)
 	if err != nil {
 		return err
 	}
-	return emit(msgs)
+	return emitMessages(msgs, oo)
 }
 
 func cmdMessage(ctx context.Context, args []string) error {
 	fs, addr := newFS("message")
+	oo := addOutFlags(fs)
 	fs.Parse(args)
 	id, err := firstPositional(fs, "id")
 	if err != nil {
 		return err
 	}
-	m, err := client(*addr).Message(ctx, id)
+	m, err := msgClient(*addr, oo).Message(ctx, id)
 	if err != nil {
 		return err
 	}
-	return emit(m)
+	return emitMessage(m, oo)
 }
 
 func cmdSearch(ctx context.Context, args []string) error {
@@ -287,6 +359,7 @@ func cmdSearch(ctx context.Context, args []string) error {
 	person := fs.String("person", "", "filter by person (name → identities)")
 	since := fs.String("since", "", "lower time bound")
 	limit := fs.Int("limit", 50, "max results")
+	oo := addOutFlags(fs)
 	fs.Parse(args)
 	query, err := firstPositional(fs, "query")
 	if err != nil {
@@ -296,11 +369,11 @@ func cmdSearch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	msgs, err := client(*addr).Search(ctx, query, *platform, *person, t, *limit)
+	msgs, err := msgClient(*addr, oo).Search(ctx, query, *platform, *person, t, *limit)
 	if err != nil {
 		return err
 	}
-	return emit(msgs)
+	return emitMessages(msgs, oo)
 }
 
 func cmdGrep(ctx context.Context, args []string) error {
@@ -309,6 +382,7 @@ func cmdGrep(ctx context.Context, args []string) error {
 	person := fs.String("person", "", "filter by person")
 	since := fs.String("since", "", "lower time bound")
 	limit := fs.Int("limit", 50, "max results")
+	oo := addOutFlags(fs)
 	fs.Parse(args)
 	pattern, err := firstPositional(fs, "pattern")
 	if err != nil {
@@ -318,11 +392,14 @@ func cmdGrep(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := client(*addr).Grep(ctx, pattern, *platform, *person, t, *limit)
+	res, err := msgClient(*addr, oo).Grep(ctx, pattern, *platform, *person, t, *limit)
 	if err != nil {
 		return err
 	}
-	return emit(res)
+	if *oo.full {
+		return emit(res)
+	}
+	return emit(compactGrep{Matches: compactMessages(res.Matches), Scanned: res.Scanned, Truncated: res.Truncated, Hint: res.Hint})
 }
 
 func cmdQuerySQL(ctx context.Context, args []string) error {
@@ -343,16 +420,17 @@ func cmdMentions(ctx context.Context, args []string) error {
 	fs, addr := newFS("mentions")
 	since := fs.String("since", "", "lower time bound")
 	limit := fs.Int("limit", 50, "max results")
+	oo := addOutFlags(fs)
 	fs.Parse(args)
 	t, err := parseSince(*since)
 	if err != nil {
 		return err
 	}
-	msgs, err := client(*addr).Mentions(ctx, t, *limit)
+	msgs, err := msgClient(*addr, oo).Mentions(ctx, t, *limit)
 	if err != nil {
 		return err
 	}
-	return emit(msgs)
+	return emitMessages(msgs, oo)
 }
 
 func cmdSocialActivity(ctx context.Context, args []string) error {
@@ -361,6 +439,7 @@ func cmdSocialActivity(ctx context.Context, args []string) error {
 	sub := fs.String("sub", "", "comma-separated Social.Sub filter (e.g. post,repost,trend)")
 	since := fs.String("since", "", "lower time bound (RFC3339 or duration-ago)")
 	limit := fs.Int("limit", 100, "max events")
+	oo := addOutFlags(fs)
 	fs.Parse(args)
 	t, err := parseSince(*since)
 	if err != nil {
@@ -372,11 +451,11 @@ func cmdSocialActivity(ctx context.Context, args []string) error {
 			subs = append(subs, s)
 		}
 	}
-	acts, err := client(*addr).SocialActivity(ctx, *platform, t, *limit, subs)
+	acts, err := msgClient(*addr, oo).SocialActivity(ctx, *platform, t, *limit, subs)
 	if err != nil {
 		return err
 	}
-	return emit(acts)
+	return emitMessages(acts, oo)
 }
 
 func cmdGetMedia(ctx context.Context, args []string) error {
@@ -576,12 +655,13 @@ func cmdAuthStatus(ctx context.Context, args []string) error {
 	return emit(r)
 }
 
-// --- ungated mutations ---
+// --- mutations (need --admin) ---
 
 func cmdBackfill(ctx context.Context, args []string) error {
 	fs, addr := newFS("backfill")
 	chat := fs.String("chat", "", "chat_id to backfill")
 	since := fs.String("since", "", "lower time bound")
+	before := fs.String("before", "", "page back from the newest message at or before this time (WhatsApp)")
 	fs.Parse(args)
 	if *chat == "" {
 		return fmt.Errorf("--chat required")
@@ -590,7 +670,13 @@ func cmdBackfill(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := client(*addr).Backfill(ctx, api.BackfillBody{ChatID: *chat, Since: t}); err != nil {
+	var b time.Time
+	if *before != "" {
+		if b, err = parseSince(*before); err != nil {
+			return err
+		}
+	}
+	if err := client(*addr).Backfill(ctx, api.BackfillBody{ChatID: *chat, Since: t, Before: b}); err != nil {
 		return err
 	}
 	return emit(map[string]bool{"ok": true})
@@ -660,18 +746,45 @@ func cmdAuthSubmit(ctx context.Context, args []string) error {
 	fs, addr := newFS("auth-submit")
 	platform := fs.String("platform", "", "connector")
 	field := fs.String("field", "", "phone|code|password")
-	value := fs.String("value", "", "value")
+	value := fs.String("value", "", "value, or - to read it from standard input (a value given here is visible in the process list)")
+	valueFile := fs.String("value-file", "", "private file holding the value")
 	fs.Parse(args)
 	if *platform == "" || *field == "" {
 		return fmt.Errorf("--platform and --field required")
 	}
-	if err := client(*addr).AuthSubmit(ctx, *platform, *field, *value); err != nil {
+	secret, err := authValue(*value, *valueFile, os.Stdin)
+	if err != nil {
+		return err
+	}
+	if err := client(*addr).AuthSubmit(ctx, *platform, *field, secret); err != nil {
 		return err
 	}
 	return emit(map[string]bool{"ok": true})
 }
 
-// --- sendgate-GATED: outbound to real people ---
+// authValue resolves the login value for auth-submit without requiring it on the
+// command line: a private file, standard input ("-"), or SWITCHBOARD_AUTH_VALUE.
+func authValue(value, file string, stdin io.Reader) (string, error) {
+	switch {
+	case file != "":
+		b, err := privatefs.ReadSecret(file)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	case value == "-":
+		line, err := bufio.NewReader(stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return "", fmt.Errorf("read value from standard input: %w", err)
+		}
+		return strings.TrimRight(line, "\r\n"), nil
+	case value != "":
+		return value, nil
+	}
+	return os.Getenv("SWITCHBOARD_AUTH_VALUE"), nil
+}
+
+// --- outbound to real people ---
 
 func cmdSend(ctx context.Context, args []string) error {
 	fs, addr := newFS("send")

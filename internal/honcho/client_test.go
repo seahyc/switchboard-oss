@@ -30,7 +30,7 @@ func TestClientWireShape(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL, "hermes")
+	c := New(srv.URL, "agent")
 	ctx := context.Background()
 
 	if err := c.EnsurePeer(ctx, "Self", nil); err != nil {
@@ -54,10 +54,10 @@ func TestClientWireShape(t *testing.T) {
 	}
 	// paths
 	wantPaths := []string{
-		"/v3/workspaces/hermes/peers",
-		"/v3/workspaces/hermes/peers",
-		"/v3/workspaces/hermes/sessions",
-		"/v3/workspaces/hermes/sessions/switchboard:whatsapp:dm:wa1/messages",
+		"/v3/workspaces/agent/peers",
+		"/v3/workspaces/agent/peers",
+		"/v3/workspaces/agent/sessions",
+		"/v3/workspaces/agent/sessions/switchboard:whatsapp:dm:wa1/messages",
 	}
 	for i, wp := range wantPaths {
 		if calls[i].path != wp {
@@ -92,7 +92,7 @@ func TestClientNon2xxError(t *testing.T) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	if err := New(srv.URL, "hermes").EnsurePeer(context.Background(), "x", nil); err == nil {
+	if err := New(srv.URL, "agent").EnsurePeer(context.Background(), "x", nil); err == nil {
 		t.Fatal("want error on 500")
 	}
 }
@@ -114,5 +114,20 @@ func TestSanitizeID(t *testing.T) {
 	once := SanitizeID("a:b@c")
 	if SanitizeID(once) != once {
 		t.Errorf("SanitizeID not idempotent: %q → %q", once, SanitizeID(once))
+	}
+}
+
+func TestWorkspaceDefaultsWhenUnset(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	if err := New(srv.URL, "  ").EnsurePeer(context.Background(), "x", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 || paths[0] != "/v3/workspaces/"+DefaultWorkspace+"/peers" {
+		t.Fatalf("an unset workspace must use %q, got %v", DefaultWorkspace, paths)
 	}
 }

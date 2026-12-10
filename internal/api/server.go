@@ -130,7 +130,7 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, msgs)
+	s.writeMessages(w, r, msgs)
 }
 
 // handleMessage is a single-message point lookup by canonical id (#53):
@@ -152,7 +152,7 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("message %q not found", id))
 		return
 	}
-	writeJSON(w, m)
+	s.writeMessage(w, r, m)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +170,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, msgs)
+	s.writeMessages(w, r, msgs)
 }
 
 func (s *Server) handleGrep(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +190,7 @@ func (s *Server) handleGrep(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, res)
+	s.writeGrep(w, r, res)
 }
 
 func (s *Server) handleCoverage(w http.ResponseWriter, r *http.Request) {
@@ -273,7 +273,7 @@ func (s *Server) handleMentions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, msgs)
+	s.writeMessages(w, r, msgs)
 }
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -534,6 +534,20 @@ func (s *Server) handleBackfill(w http.ResponseWriter, r *http.Request) {
 	// The daemon's Backfill resolves the connector and wires its output into the
 	// shared pipeline. Kick it off in the background and ack immediately so a
 	// long history sync doesn't hold the HTTP request open.
+	if !body.Before.IsZero() {
+		bb, ok := s.be.(BeforeBackfiller)
+		if !ok || body.ChatID == "" || body.ChatID == "all" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("before needs a single chat on a backend that supports it"))
+			return
+		}
+		go func() {
+			if err := bb.BackfillBefore(context.Background(), body.ChatID, body.Before); err != nil {
+				slog.Error("API backfill-before failed", "chat_id", body.ChatID, "err", err)
+			}
+		}()
+		writeJSON(w, OKResult{OK: true})
+		return
+	}
 	go func() {
 		if err := s.be.Backfill(context.Background(), body.ChatID, body.Since); err != nil {
 			slog.Error("API backfill failed", "chat_id", body.ChatID, "err", err)
@@ -867,7 +881,7 @@ func (s *Server) handleSocialActivity(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, acts)
+	s.writeMessages(w, r, acts)
 }
 
 // handleXIngest (#55) pulls the X following-feed and writes each post as a

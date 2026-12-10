@@ -16,7 +16,7 @@ import (
 // via the userbot. This keeps both identities behind the connector's one Send.
 //
 // We deliberately avoid a heavy Bot API SDK — a couple of JSON POSTs is enough,
-// and it keeps switchboard decoupled from Hermes' bot stack.
+// and it keeps switchboard independent of any bot framework.
 type botClient struct {
 	token string
 	http  *http.Client

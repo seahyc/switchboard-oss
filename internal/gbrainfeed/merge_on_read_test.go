@@ -86,8 +86,8 @@ func TestMergeOnRead(t *testing.T) {
 	// Generic local-part must NOT fuse strangers: two different "Foo Bar" sharing
 	// only "info@" stays separate.
 	generic := []api.PersonCard{
-		{CanonicalID: "g1", Name: "Foo Bar", Emails: []string{"info@a.com"}},
-		{CanonicalID: "g2", Name: "Foo Bar", Emails: []string{"info@b.com"}},
+		{CanonicalID: "g1", Name: "Foo Bar", Emails: []string{"info@a.example.com"}},
+		{CanonicalID: "g2", Name: "Foo Bar", Emails: []string{"info@b.example.com"}},
 	}
 	if gg := mergeOnRead(generic); len(gg) != 2 {
 		t.Fatalf("generic local-part 'info' must NOT fuse same-name strangers, got %d", len(gg))

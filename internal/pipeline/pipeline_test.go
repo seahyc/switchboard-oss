@@ -118,7 +118,11 @@ func TestSanitizeRawNeverDropsMessage(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("read: %v %+v", err, got)
 	}
-	// Raw preserved as a JSON string (data kept, valid JSON).
+	// Bulk reads omit raw (it lives in event_log); restore it the way raw API
+	// responses do, then check it was preserved as a JSON string.
+	if err := s.AttachRaw(ctx, got); err != nil {
+		t.Fatalf("attach raw: %v", err)
+	}
 	var rawStr string
 	if err := json.Unmarshal(got[0].Raw, &rawStr); err != nil || rawStr != "This is not JSON" {
 		t.Fatalf("Raw not preserved as JSON string: %s (err %v)", got[0].Raw, err)

@@ -24,6 +24,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
+	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/meta"
 	"github.com/seahyc/switchboard-oss/internal/connectors/slack"
 	"github.com/seahyc/switchboard-oss/internal/connectors/telegram"
@@ -31,6 +32,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/daemon"
 	"github.com/seahyc/switchboard-oss/internal/gbrainfeed"
 	"github.com/seahyc/switchboard-oss/internal/igweb"
+	"github.com/seahyc/switchboard-oss/internal/media"
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
 	"github.com/seahyc/switchboard-oss/internal/xweb"
 )
@@ -42,8 +44,11 @@ var Version = "dev"
 func main() {
 	var (
 		apiTokenFile   = flag.String("api-token-file", filepath.Join(api.DefaultStateDir(), "api.token"), "private administrative credential file; generated when missing")
-		readTokenFile  = flag.String("read-token-file", "", "optional private read-only API credential file")
+		readTokenFile  = flag.String("read-token-file", "", "private read-only API credential file; generated when missing (default: read.token beside -api-token-file). The CLI and MCP adapter present this credential unless asked for the administrator one")
 		allowOutbound  = flag.Bool("allow-outbound", false, "enable outbound actions for administrative clients; callers must approve each send")
+		outboundAllow  = flag.String("outbound-allow-file", "", "private file listing the only recipients outbound actions may reach, one chat id or <platform>:* per line (default: every recipient)")
+		outboundPerMin = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
+		outboundPerDay = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
 		slackTokenFile = flag.String("slack-token-file", "", "private Slack user token file; set to enable polling")
 		slackChannels  = flag.String("slack-channels", "", "explicit comma-separated Slack channel ID allowlist")
 		slackInterval  = flag.Duration("slack-poll-interval", time.Minute, "Slack polling interval")
@@ -60,13 +65,17 @@ func main() {
 		waDB      = flag.String("whatsapp-db", "", "WhatsApp session SQLite path; set to enable the WhatsApp connector")
 		larkDir   = flag.String("lark-config", "", "Lark config dir; set to enable the Lark connector")
 		tgAppID   = flag.Int("telegram-app-id", 0, "Telegram userbot app_id; set with -telegram-app-hash to enable Telegram")
-		tgAppHash = flag.String("telegram-app-hash", "", "Telegram userbot app_hash")
-		tgPhone   = flag.String("telegram-phone", "", "Telegram login phone (optional; interactive otherwise)")
-		tgBotTok  = flag.String("telegram-bot-token", "", "Telegram outbound bot token (optional)")
+		tgAppHash = flag.String("telegram-app-hash", "", "Telegram userbot app_hash; prefer SWITCHBOARD_TELEGRAM_APP_HASH or -telegram-app-hash-file, which keep it out of the process list")
+		tgHashF   = flag.String("telegram-app-hash-file", "", "private file containing the Telegram app_hash")
+		tgPhone   = flag.String("telegram-phone", "", "Telegram login phone (optional; interactive otherwise). Prefer SWITCHBOARD_TELEGRAM_PHONE")
+		tgBotTok  = flag.String("telegram-bot-token", "", "Telegram outbound bot token (optional); prefer SWITCHBOARD_TELEGRAM_BOT_TOKEN or -telegram-bot-token-file")
+		tgBotTokF = flag.String("telegram-bot-token-file", "", "private file containing the Telegram bot token")
 		tgSession = flag.String("telegram-session", "telegram.session", "Telegram session path")
 
 		gmailCredentials = flag.String("gmail-credentials-file", "", "private standalone Gmail OAuth credentials JSON")
-		gmailOn          = flag.Bool("gmail", false, "enable the Gmail connector (reuses gw-cli OAuth creds from the keyring)")
+		gmailOn          = flag.Bool("gmail", false, "enable the Gmail connector (needs -gmail-credentials-file, or OAuth credentials in a local keyrings.alt keyring)")
+		larkMailOn       = flag.Bool("larkmail", false, "enable the Lark Mail connector (shares the Lark connector's user session; needs -lark-config)")
+		larkMailAcct     = flag.String("larkmail-account", "", "your Lark Mail address, used in Lark Mail account and chat ids")
 		gmailKeyring     = flag.String("gmail-keyring", "", "keyrings.alt PlaintextKeyring path (default: ~/.local/share/python_keyring/keyring_pass.cfg)")
 		gmailState       = flag.String("gmail-state", "", "Gmail historyId cursor file (default: ~/.switchboard/gmail-state.json)")
 		gmailAccts       = flag.String("gmail-accounts", "", "comma-separated allow-list of Gmail addresses (default: all gmail-scoped accounts)")
@@ -74,10 +83,10 @@ func main() {
 		// Meta (Instagram + Messenger) via the self-hosted mautrix-meta bridge +
 		// Conduit homeserver on the VM. Opt-in like the others; both the
 		// "instagram" and "messenger" facades register from one shared session.
-		metaOn       = flag.Bool("meta", false, "enable the Meta connector (Instagram + Messenger via the VM mautrix-meta bridge)")
+		metaOn       = flag.Bool("meta", false, "enable the Meta connector (Instagram + Messenger through a mautrix-meta bridge you run)")
 		metaHS       = flag.String("meta-homeserver", "http://127.0.0.1:6167", "Conduit client-server URL")
 		metaUser     = flag.String("meta-user", "@sb:meta.local", "switchboard Matrix user id")
-		metaToken    = flag.String("meta-token", "", "access token for the Matrix user (or use -meta-token-file)")
+		metaToken    = flag.String("meta-token", "", "access token for the Matrix user; prefer SWITCHBOARD_META_TOKEN or -meta-token-file")
 		metaTokenF   = flag.String("meta-token-file", "", "file containing the Matrix access token")
 		metaState    = flag.String("meta-state", "", "room↔chat index + watermark file (default ~/.switchboard/meta-state.json)")
 		metaNetworks = flag.String("meta-networks", "instagram,messenger", "comma-separated allow-list of meta networks to register")
@@ -99,29 +108,65 @@ func main() {
 		xProxy       = flag.String("x-proxy", "", "SOCKS5 host:port for ALL X browser traffic (residential home-IP proxy)")
 		xEgress      = flag.String("x-expected-egress", "", "the home IP the proxy MUST egress; X reads fail closed otherwise")
 
-		mediaRoot  = flag.String("media-root", "", "media blob store dir; set to enable importance-gated attachment download (e.g. ~/switchboard/media)")
-		mediaCapGB = flag.Float64("media-cap-gb", 40, "total media blob cap in GiB (dedup-aware)")
-		mediaMaxMB = flag.Int("media-max-file-mb", 512, "per-file size ceiling in MiB; larger files are skipped")
-		mediaTypes = flag.String("media-types", "", "comma-separated attachment types to download (empty = all: image,video,audio,voice,document,sticker)")
-		mediaRate  = flag.Int("media-rate-per-min", 30, "throttle: max media downloads per minute (0 = unlimited; gentle pace avoids platform anti-abuse)")
+		mediaRoot   = flag.String("media-root", "", "media blob store dir; set to enable importance-gated attachment download (e.g. ~/.switchboard/media)")
+		mediaCapGB  = flag.Float64("media-cap-gb", 40, "total media blob cap in GiB (dedup-aware)")
+		mediaMinGB  = flag.Float64("media-min-free-gb", 5, "media free-disk floor: never download if free space would drop below this many GiB (the larger of this and -media-min-free-pct applies)")
+		mediaMinPct = flag.Float64("media-min-free-pct", 5, "media free-disk floor as a percent of the filesystem (the larger of this and -media-min-free-gb applies)")
+		mediaMaxMB  = flag.Int("media-max-file-mb", 512, "per-file size ceiling in MiB; larger files are skipped")
+		mediaEager  = flag.String("media-eager-platforms", "whatsapp", "comma-separated platforms whose media is downloaded for normal-importance chats too, because their servers expire it (low-importance chats stay skipped)")
+		mediaTypes  = flag.String("media-types", "", "comma-separated attachment types to download (empty = all: image,video,audio,voice,document,sticker)")
+		mediaRate   = flag.Int("media-rate-per-min", 30, "throttle: max media downloads per minute (0 = unlimited; gentle pace avoids platform anti-abuse)")
 
 		// Identity matcher (#19) — off-ingest LLM adjudication. Off by default so a
 		// deploy never auto-starts a multi-hour CPU sweep; flip -enable-matcher when
 		// ready (stays PROPOSE-ONLY regardless until the lead gates the eval).
 		enableMatcher = flag.Bool("enable-matcher", false, "enable the off-ingest LLM identity-matcher worker (propose-only)")
 		ollamaURL     = flag.String("ollama-url", "", "ollama base URL for the matcher (empty → OLLAMA_URL env, optional OLLAMA_CONTAINER, else localhost)")
-		ollamaModel   = flag.String("ollama-model", "qwen2.5:3b-instruct", "matcher adjudication model (3b: vm-gov removed the 7b; re-pulling reintroduces the OOM storm)")
+		ollamaModel   = flag.String("ollama-model", "qwen2.5:3b-instruct", "matcher adjudication model (a 3B model fits a small host; larger models need more memory)")
 		matchInterval = flag.Duration("match-interval", 6*time.Hour, "interval between identity-match sweeps")
 		matchPaceSecs = flag.Int("match-pace-seconds", 3, "min gap (s) between adjudication calls so the sweep never starves live ingest")
 	)
 	flag.Parse()
-
 	if *showVersion {
 		fmt.Println(Version)
 		return
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// Every option can also come from the environment as SWITCHBOARD_<OPTION>
+	// (-telegram-app-hash → SWITCHBOARD_TELEGRAM_APP_HASH). Command-line
+	// arguments are readable by every local user through the process list, so
+	// credentials and personal identifiers belong in the environment (for
+	// example a private systemd EnvironmentFile) or in private files.
+	// Check the arguments before the environment is applied: afterwards a flag
+	// set from the environment looks the same as one given on the command line.
+	for _, name := range commandLineSecrets(flag.CommandLine) {
+		logger.Warn("credential given on the command line is visible in the process list; use the environment or a private file instead",
+			"flag", "-"+name, "env", envName(name))
+	}
+	if err := applyEnvDefaults(flag.CommandLine, os.LookupEnv); err != nil {
+		logger.Error("invalid environment option", "err", err)
+		os.Exit(1)
+	}
+	for _, secret := range []struct {
+		value *string
+		file  string
+		what  string
+	}{
+		{tgAppHash, *tgHashF, "Telegram app hash"},
+		{tgBotTok, *tgBotTokF, "Telegram bot token"},
+	} {
+		if *secret.value != "" || secret.file == "" {
+			continue
+		}
+		b, err := privatefs.ReadSecret(secret.file)
+		if err != nil {
+			logger.Error(secret.what+" file read failed", "err", err)
+			os.Exit(1)
+		}
+		*secret.value = strings.TrimSpace(string(b))
+	}
 
 	if err := api.ValidateListenAddr(*addr); err != nil {
 		logger.Error("invalid API address", "err", err)
@@ -132,16 +177,39 @@ func main() {
 		logger.Error("API credential setup failed", "err", err)
 		os.Exit(1)
 	}
-	readToken := ""
-	if *readTokenFile != "" {
-		readToken, err = api.LoadOrCreateToken(*readTokenFile)
+	// A read-only credential always exists, so that giving an agent access
+	// never requires handing it the administrator one.
+	if *readTokenFile == "" {
+		*readTokenFile = filepath.Join(filepath.Dir(*apiTokenFile), "read.token")
+	}
+	readToken, err := api.LoadOrCreateToken(*readTokenFile)
+	if err != nil {
+		logger.Error("read credential setup failed", "err", err)
+		os.Exit(1)
+	}
+	if readToken == adminToken {
+		logger.Error("read and admin credentials must differ")
+		os.Exit(1)
+	}
+	var outbound *api.OutboundGuard
+	if *allowOutbound {
+		var recipients []string
+		if *outboundAllow != "" {
+			if recipients, err = api.LoadOutboundRecipients(*outboundAllow); err != nil {
+				logger.Error("outbound allow list", "err", err)
+				os.Exit(1)
+			}
+		}
+		outbound, err = api.NewOutboundGuard(api.OutboundConfig{Recipients: recipients, PerMinute: *outboundPerMin, PerDay: *outboundPerDay})
 		if err != nil {
-			logger.Error("read credential setup failed", "err", err)
+			logger.Error("outbound limits", "err", err)
 			os.Exit(1)
 		}
-		if readToken == adminToken {
-			logger.Error("read and admin credentials must differ")
-			os.Exit(1)
+		if outbound.Restricted() {
+			logger.Info("outbound actions enabled", "recipients", len(recipients), "per_min", *outboundPerMin, "per_day", *outboundPerDay)
+		} else {
+			logger.Warn("outbound actions enabled for every recipient; set -outbound-allow-file to restrict who can be written to",
+				"per_min", *outboundPerMin, "per_day", *outboundPerDay)
 		}
 	}
 	var gb gbrainfeed.Client
@@ -153,24 +221,27 @@ func main() {
 		}
 	}
 
+	media.SetMinFree(*mediaMinPct/100, int64(*mediaMinGB*1024*1024*1024))
+
 	d, err := daemon.New(daemon.Config{
-		DBPath:           *dbPath,
-		APIPolicy:        api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound},
-		SelfIDs:          splitNonEmpty(*selfIDs),
-		GBrain:           gb,
-		QRDir:            *qrDir,
-		Logger:           logger,
-		Version:          Version,
-		MediaRoot:        *mediaRoot,
-		MediaCapBytes:    int64(*mediaCapGB * 1024 * 1024 * 1024),
-		MediaPerFileMax:  int64(*mediaMaxMB) * 1024 * 1024,
-		MediaTypes:       splitNonEmpty(*mediaTypes),
-		MediaRatePerMin:  *mediaRate,
-		EnableMatcher:    *enableMatcher,
-		OllamaURL:        *ollamaURL,
-		OllamaModel:      *ollamaModel,
-		MatchInterval:    *matchInterval,
-		MatchPaceSeconds: *matchPaceSecs,
+		DBPath:              *dbPath,
+		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound},
+		SelfIDs:             splitNonEmpty(*selfIDs),
+		GBrain:              gb,
+		QRDir:               *qrDir,
+		Logger:              logger,
+		Version:             Version,
+		MediaRoot:           *mediaRoot,
+		MediaCapBytes:       int64(*mediaCapGB * 1024 * 1024 * 1024),
+		MediaPerFileMax:     int64(*mediaMaxMB) * 1024 * 1024,
+		MediaTypes:          splitNonEmpty(*mediaTypes),
+		MediaEagerPlatforms: splitNonEmpty(*mediaEager),
+		MediaRatePerMin:     *mediaRate,
+		EnableMatcher:       *enableMatcher,
+		OllamaURL:           *ollamaURL,
+		OllamaModel:         *ollamaModel,
+		MatchInterval:       *matchInterval,
+		MatchPaceSeconds:    *matchPaceSecs,
 	})
 	if err != nil {
 		logger.Error("init failed", "err", err)
@@ -217,6 +288,19 @@ func main() {
 		} else {
 			d.Register(lk)
 			logger.Info("registered connector", "platform", "lark", "config", *larkDir)
+			if *larkMailOn {
+				lm, err := larkmail.New(larkmail.Config{
+					Token:   lk.UserAccessToken,
+					Account: *larkMailAcct,
+					Logger:  logger,
+				})
+				if err != nil {
+					logger.Error("lark mail connector init failed — skipping", "err", err)
+				} else {
+					d.Register(lm)
+					logger.Info("registered connector", "platform", "larkmail")
+				}
+			}
 		}
 	}
 	if *gmailOn {
@@ -333,6 +417,49 @@ func main() {
 		logger.Error("daemon exited", "err", err)
 		os.Exit(1)
 	}
+}
+
+// secretFlags carry credentials; passing them as arguments exposes them to
+// every local user through the process list.
+var secretFlags = map[string]bool{"telegram-app-hash": true, "telegram-bot-token": true, "meta-token": true}
+
+// envName is the environment variable that sets a flag: SWITCHBOARD_ plus the
+// flag name in upper snake case.
+func envName(flagName string) string {
+	return "SWITCHBOARD_" + strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
+}
+
+// commandLineSecrets lists the credential flags that were given as arguments.
+func commandLineSecrets(fs *flag.FlagSet) []string {
+	var names []string
+	fs.Visit(func(f *flag.Flag) {
+		if secretFlags[f.Name] && f.Value.String() != "" {
+			names = append(names, f.Name)
+		}
+	})
+	return names
+}
+
+// applyEnvDefaults sets every flag that was not given on the command line from
+// its environment variable, when that variable is set and not empty. An
+// explicit argument always wins.
+func applyEnvDefaults(fs *flag.FlagSet, lookup func(string) (string, bool)) error {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	var firstErr error
+	fs.VisitAll(func(f *flag.Flag) {
+		if given[f.Name] || f.Name == "version" {
+			return
+		}
+		value, ok := lookup(envName(f.Name))
+		if !ok || value == "" {
+			return
+		}
+		if err := fs.Set(f.Name, value); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("%s: %w", envName(f.Name), err)
+		}
+	})
+	return firstErr
 }
 
 func splitNonEmpty(s string) []string {

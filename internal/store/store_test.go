@@ -163,7 +163,7 @@ func TestSearchSanitizesFTS(t *testing.T) {
 func TestFtsQuote(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"hello world", `"hello" "world"`},
-		{"user@x.com", `"user@x.com"`},
+		{"user@x.example.com", `"user@x.example.com"`},
 		{"from:casey", `"from:casey"`},
 		{`he said "hi"`, `"he" "said" """hi"""`},
 		{"???", ""},

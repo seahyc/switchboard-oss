@@ -75,7 +75,13 @@ func Open(path string) (*Store, error) {
 			}
 		}
 		// Pragmas for a long-running, concurrent daemon: WAL + reasonable sync.
-		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)"
+		// synchronous(NORMAL) is durable against crashes in WAL mode (a power loss can
+		// drop only the last transactions, never corrupt); FULL fsynced every message.
+		// 64 MiB page cache (the 2 MiB default re-read hot index pages from disk) and a
+		// 128 MiB WAL size limit so checkpoints truncate the WAL instead of leaving it
+		// at its high-water mark.
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)" +
+			"&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=journal_size_limit(134217728)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -95,18 +101,28 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// Do NOT re-run privatefs.PrepareFile on the database or its sidecars once SQLite
+	// has them open. PrepareFile opens and closes its own fd, and close(2) drops ALL
+	// of this process's POSIX fcntl locks on that inode — including SQLite's DMS lock
+	// on -shm. Another process (comprehend, sqlite3, ...) then believes it is the
+	// only connection, truncates/re-initialises the -shm, and our mmap of WAL-index
+	// regions past the new EOF dies with SIGBUS in walFindFrame. The pre-open
+	// PrepareFile above already created/secured all three files with 0600.
 	// Open the dedicated read-only pool AFTER migrate (so the file exists). mode=ro +
 	// query_only make it physically unable to write — the hard guarantee behind the
 	// #36 query_sql parse-guard. :memory: can't share across connections, so alias db.
 	if path == ":memory:" {
 		s.roDB = db
 	} else {
-		roDSN := "file:" + path + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"
+		roDSN := "file:" + path + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-16384)"
 		roDB, rerr := sql.Open("sqlite", roDSN)
 		if rerr != nil {
 			db.Close()
 			return nil, fmt.Errorf("open sqlite (ro): %w", rerr)
 		}
+		// Bound concurrent readers (each holds its own page cache) so the daemon stays
+		// inside its memory limit; excess readers queue in database/sql.
+		roDB.SetMaxOpenConns(4)
 		s.roDB = roDB
 	}
 	opened = true
@@ -126,6 +142,10 @@ func (s *Store) Close() error {
 
 // DB exposes the raw handle (for advanced/other-package queries).
 func (s *Store) DB() *sql.DB { return s.db }
+
+// ReadDB exposes the read-only pool. Use it for long analytical scans: on the
+// single-connection writer pool they stall every ingest Append until they finish.
+func (s *Store) ReadDB() *sql.DB { return s.roDB }
 
 const schema = `
 CREATE TABLE IF NOT EXISTS event_log (
@@ -168,6 +188,32 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts);
 CREATE INDEX IF NOT EXISTS idx_messages_platform_ts ON messages(platform, ts);
 CREATE INDEX IF NOT EXISTS idx_messages_mentions_self ON messages(mentions_self, ts);
+-- Per-sender index, ordered by ts within (platform, sender_id) and carrying every
+-- column the salience/identity feeds read, so those whole-history aggregates scan
+-- this narrow index instead of full rows (each row stores its message body), and
+-- "messages from <person>" and latest-snippet reads stop after a few rows. Build it
+-- offline on large existing databases: CREATE INDEX holds the writer for minutes.
+CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(platform, sender_id, ts, is_self, chat_type, mentions_self, chat_id, sender_handle, sender_name, sender_phone, sender_email);
+-- Side table keyed by FTS rowid. messages_fts.id is UNINDEXED, so finding a
+-- message's FTS row by id scans the whole FTS table; and sorting/filtering matches
+-- by ts or platform through messages costs two random lookups per hit into the
+-- big table. fts_meta is small and integer-keyed, so searches join and sort on it,
+-- and edits find their FTS rows through idx_fts_meta_id.
+CREATE TABLE IF NOT EXISTS fts_meta (
+    fts_rowid INTEGER PRIMARY KEY,
+    id        TEXT NOT NULL,
+    ts        TEXT NOT NULL,
+    platform  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fts_meta_id ON fts_meta(id);
+DROP TABLE IF EXISTS fts_map;
+-- One row per email across all mailboxes (Gmail, Lark Mail, ...), keyed on the
+-- RFC822 Message-ID: an email delivered to two connected mailboxes is stored once,
+-- by whichever connector ingests it first.
+CREATE TABLE IF NOT EXISTS email_keys (
+    key      TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL
+) WITHOUT ROWID;
 -- (kind, ts) so the social_activity / kind-filtered briefing read (#49) seeks straight
 -- to its rows already in ts order, instead of full-scanning the whole firehose + sorting
 -- (the GET /social/activity 16s regression: 56 matching rows hidden behind a 100k-row
@@ -233,6 +279,18 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate: %w", err)
+	}
+	// Seed email_keys once from emails stored before it existed, so a newly
+	// connected mailbox skips what another mailbox already ingested.
+	var keys int
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM email_keys)`).Scan(&keys); err != nil {
+		return fmt.Errorf("migrate email keys: %w", err)
+	}
+	if keys == 0 {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO email_keys(key, event_id)
+			SELECT substr(id, length(platform) + 2), id FROM messages WHERE platform IN ('gmail', 'larkmail')`); err != nil {
+			return fmt.Errorf("seed email keys: %w", err)
+		}
 	}
 	if _, err := s.db.Exec(lifecycleSchema); err != nil {
 		return fmt.Errorf("migrate lifecycle: %w", err)
@@ -333,6 +391,17 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 		ingStr = tsStr
 	}
 
+	// 0. Emails reach several mailboxes; keep one copy per RFC822 Message-ID.
+	if m.ChatType == event.ChatEmail && m.TargetID == "" {
+		dup, err := claimEmailKey(ctx, tx, m.ID)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		if dup {
+			return AppendResult{Inserted: false}, tx.Commit()
+		}
+	}
+
 	// 1. Append to the log, idempotent on id.
 	res, err := tx.ExecContext(ctx,
 		`INSERT OR IGNORE INTO event_log(id, platform, chat_id, ts, source, body, ingested_at)
@@ -343,6 +412,18 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		// A content-less placeholder (an empty system row, such as the key-only
+		// part of a WhatsApp message) gives way to the real message under its id.
+		upgraded, err := upgradePlaceholder(ctx, tx, m, string(body), tsStr, ingStr, selfIDs)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		if upgraded {
+			if err := tx.Commit(); err != nil {
+				return AppendResult{}, err
+			}
+			return AppendResult{Inserted: true}, nil
+		}
 		// Already ingested — idempotent no-op. Do not touch projections.
 		if err := tx.Commit(); err != nil {
 			return AppendResult{}, err
@@ -363,7 +444,32 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 	return AppendResult{Inserted: true}, nil
 }
 
-func projectMessage(ctx context.Context, tx *sql.Tx, m event.Message, body []byte, selfIDs map[string]bool) error {
+// emailKey is an email event's cross-mailbox key: its id without the platform
+// prefix, i.e. the RFC822 Message-ID every email connector derives its id from.
+func emailKey(eventID string) string {
+	if i := strings.IndexByte(eventID, ':'); i >= 0 {
+		return eventID[i+1:]
+	}
+	return eventID
+}
+
+// claimEmailKey records eventID as the copy of its email. It reports dup when
+// another mailbox's event already holds the key.
+func claimEmailKey(ctx context.Context, tx *sql.Tx, eventID string) (dup bool, err error) {
+	key := emailKey(eventID)
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO email_keys(key, event_id) VALUES (?,?)`, key, eventID); err != nil {
+		return false, fmt.Errorf("email key: %w", err)
+	}
+	var owner string
+	if err := tx.QueryRowContext(ctx, `SELECT event_id FROM email_keys WHERE key = ?`, key).Scan(&owner); err != nil {
+		return false, fmt.Errorf("email key lookup: %w", err)
+	}
+	return owner != eventID, nil
+}
+
+// projectMessage writes the messages row and its FTS entry. replacing reports
+// whether a messages row with this id already existed.
+func projectMessage(ctx context.Context, tx *sql.Tx, m event.Message, body []byte, selfIDs map[string]bool, replacing bool) error {
 	mentionsJSON, _ := json.Marshal(m.Mentions)
 	mentionsSelf := 0
 	for _, mid := range m.Mentions {
@@ -388,16 +494,48 @@ func projectMessage(ctx context.Context, tx *sql.Tx, m event.Message, body []byt
 	if err != nil {
 		return fmt.Errorf("project message: %w", err)
 	}
-	// Keep FTS in sync (delete-then-insert covers edits/replaces).
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages_fts WHERE id = ?`, m.ID); err != nil {
-		return fmt.Errorf("fts delete: %w", err)
+	// Keep FTS in sync (delete-then-insert covers edits/replaces). New messages have
+	// no FTS row to remove, so only replacements delete.
+	if replacing {
+		if err := deleteFTS(ctx, tx, m.ID); err != nil {
+			return err
+		}
 	}
 	if m.Text != "" {
-		if _, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(ctx,
 			`INSERT INTO messages_fts(text, id, chat_id, platform, sender_name) VALUES (?,?,?,?,?)`,
-			m.Text, m.ID, m.ChatID, m.Platform, m.Sender.DisplayName); err != nil {
+			m.Text, m.ID, m.ChatID, m.Platform, m.Sender.DisplayName)
+		if err != nil {
 			return fmt.Errorf("fts insert: %w", err)
 		}
+		rowid, err := res.LastInsertId()
+		if err != nil {
+			return fmt.Errorf("fts rowid: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO fts_meta(fts_rowid, id, ts, platform) VALUES (?,?,?,?)`,
+			rowid, m.ID, m.TS.UTC().Format(time.RFC3339Nano), m.Platform); err != nil {
+			return fmt.Errorf("fts meta: %w", err)
+		}
+	}
+	return nil
+}
+
+// deleteFTS removes a message's FTS rows. Rows recorded in fts_meta are deleted
+// by rowid; rows indexed before fts_meta existed fall back to matching the
+// UNINDEXED id column, which scans the whole FTS table.
+func deleteFTS(ctx context.Context, tx *sql.Tx, id string) error {
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages_fts WHERE rowid IN (SELECT fts_rowid FROM fts_meta WHERE id = ?)`, id)
+	if err != nil {
+		return fmt.Errorf("fts delete: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM fts_meta WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("fts meta delete: %w", err)
+		}
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages_fts WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("fts delete: %w", err)
 	}
 	return nil
 }
@@ -502,7 +640,7 @@ func (s *Store) SetImportanceOverride(ctx context.Context, chatID, override stri
 // media worker's download gate.
 func (s *Store) ChatImportance(ctx context.Context, chatID string) (string, error) {
 	var imp string
-	err := s.db.QueryRowContext(ctx, `SELECT importance FROM chats WHERE chat_id = ?`, chatID).Scan(&imp)
+	err := s.roDB.QueryRowContext(ctx, `SELECT importance FROM chats WHERE chat_id = ?`, chatID).Scan(&imp)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -699,7 +837,7 @@ type SenderInfo struct {
 // stored messages — the full identity set, recoverable independent of the
 // (lossy-under-burst) live projection queue.
 func (s *Store) DistinctSenders(ctx context.Context) ([]SenderInfo, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.roDB.QueryContext(ctx,
 		`SELECT platform, sender_id,
 		        MAX(sender_name), MAX(sender_handle), MAX(sender_phone), MAX(sender_email), MAX(is_self)
 		 FROM messages WHERE sender_id != ''
@@ -736,7 +874,7 @@ func (s *Store) MessagesWithAttachments(ctx context.Context, chatID string) ([]e
 		args = append(args, chatID)
 	}
 	q += ` ORDER BY ts DESC`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -755,14 +893,41 @@ func (s *Store) MessagesWithAttachments(ctx context.Context, chatID string) ([]e
 			out = append(out, m)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Both callers (media-ref recovery and media reproject) derive refs from the raw
+	// platform payload, which messages.body no longer carries.
+	if err := s.AttachRaw(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // OldestMessage returns the earliest stored message for a chat — the anchor an
 // AnchoredBackfiller (WhatsApp) needs to page further back than the push window.
 func (s *Store) OldestMessage(ctx context.Context, chatID string) (id string, isSelf bool, ts time.Time, ok bool, err error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.roDB.QueryRowContext(ctx,
 		`SELECT id, is_self, ts FROM messages WHERE chat_id = ? ORDER BY ts ASC LIMIT 1`, chatID)
+	var tsStr string
+	var self int
+	if err := row.Scan(&id, &self, &tsStr); err != nil {
+		if err == sql.ErrNoRows {
+			return "", false, time.Time{}, false, nil
+		}
+		return "", false, time.Time{}, false, err
+	}
+	ts, _ = time.Parse(time.RFC3339Nano, tsStr)
+	return id, self != 0, ts, true, nil
+}
+
+// NewestMessageAtOrBefore returns the newest message in chatID at or before
+// before. Placeholders count: WhatsApp pages strictly older than the anchor,
+// so skipping them would leave the newest gap uncovered.
+func (s *Store) NewestMessageAtOrBefore(ctx context.Context, chatID string, before time.Time) (id string, isSelf bool, ts time.Time, ok bool, err error) {
+	row := s.roDB.QueryRowContext(ctx,
+		`SELECT id, is_self, ts FROM messages WHERE chat_id = ? AND ts <= ?
+		 ORDER BY ts DESC LIMIT 1`, chatID, before.UTC().Format(time.RFC3339Nano))
 	var tsStr string
 	var self int
 	if err := row.Scan(&id, &self, &tsStr); err != nil {
@@ -779,12 +944,41 @@ func (s *Store) OldestMessage(ctx context.Context, chatID string) (id string, is
 // message id. Used to (a) resolve a reaction/edit/delete event whose own
 // chat_id is empty by joining on the target message, and (b) recover the target
 // participant for platform reactions that need the original sender.
+// AttachRaw fills Raw on messages whose stored projection omits it, from the
+// message's event_log entry. messages.body keeps raw only for edited messages, so
+// callers that need the platform payload (raw API responses, ref and phone
+// recovery) call this. Deleted messages stay without raw, as projected.
+func (s *Store) AttachRaw(ctx context.Context, msgs []event.Message) error {
+	for i := range msgs {
+		m := &msgs[i]
+		// A stripped body decodes raw as the 4-byte JSON literal null.
+		if (len(m.Raw) > 0 && string(m.Raw) != "null") || m.Deleted || m.ID == "" {
+			continue
+		}
+		var body string
+		err := s.roDB.QueryRowContext(ctx, `SELECT body FROM event_log WHERE id = ?`, m.ID).Scan(&body)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("attach raw %s: %w", m.ID, err)
+		}
+		var logged struct {
+			Raw json.RawMessage `json:"raw"`
+		}
+		if json.Unmarshal([]byte(body), &logged) == nil && len(logged.Raw) > 0 && string(logged.Raw) != "null" {
+			m.Raw = logged.Raw
+		}
+	}
+	return nil
+}
+
 // RawByEventID returns the untouched connector raw payload (event.Message.Raw) for a
 // logged event — used to re-derive media download refs from history without re-hitting
 // the platform for metadata (#48 ciphertext recovery).
 func (s *Store) RawByEventID(ctx context.Context, eventID string) ([]byte, error) {
 	var body string
-	if err := s.db.QueryRowContext(ctx, `SELECT body FROM event_log WHERE id = ?`, eventID).Scan(&body); err != nil {
+	if err := s.roDB.QueryRowContext(ctx, `SELECT body FROM event_log WHERE id = ?`, eventID).Scan(&body); err != nil {
 		return nil, err
 	}
 	var m event.Message
@@ -914,14 +1108,20 @@ func (s *Store) MessageByID(ctx context.Context, id string) (event.Message, bool
 	if err := json.Unmarshal([]byte(body), &m); err != nil {
 		return event.Message{}, false, err
 	}
-	return m, true, nil
+	// Single-message reads include the raw payload (e.g. WhatsApp quoted replies
+	// rebuild the quote from it); it costs one indexed event_log lookup.
+	one := []event.Message{m}
+	if err := s.AttachRaw(ctx, one); err != nil {
+		return event.Message{}, false, err
+	}
+	return one[0], true, nil
 }
 
 // BlankSenderIDs returns the distinct sender_ids on a platform whose messages have a
 // blank sender_name — the work-list for the #54 people-graph name backfill (people-layer
 // resolves each id → name → SetSenderNameBySender). Skips empty sender_ids.
 func (s *Store) BlankSenderIDs(ctx context.Context, platform string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.roDB.QueryContext(ctx,
 		`SELECT DISTINCT sender_id FROM messages
 		   WHERE platform = ? AND sender_id != '' AND (sender_name = '' OR sender_name IS NULL)`, platform)
 	if err != nil {
@@ -1024,7 +1224,7 @@ var ftsWord = regexp.MustCompile(`[\p{L}\p{N}]`)
 // FTS5 MATCH query. Each whitespace-separated token is wrapped as a quoted phrase
 // (internal " doubled) and the tokens are AND'd (space-joined). This makes
 // punctuation (@ . ? : -), FTS5 operators (AND/OR/NOT/NEAR) and column filters
-// (foo:bar) LITERAL, so a raw query like "user@x.com from:acct?" can no longer
+// (foo:bar) LITERAL, so a raw query like "user@x.example.com from:acct?" can no longer
 // throw `fts5: syntax error`. Pure-punctuation tokens are dropped. Returns ""
 // when nothing usable remains — callers then skip the MATCH clause entirely.
 func ftsQuote(query string) string {
@@ -1043,30 +1243,52 @@ func (s *Store) Search(ctx context.Context, query, platform, person string, sinc
 	fts := ftsQuote(query)
 	var q string
 	var args []any
+	// Pick the top-N ids first and load bodies only for those. With a search term,
+	// sort and filter the matches on fts_meta (small, keyed by FTS rowid); going
+	// through messages for each match's ts took seconds for common words. messages
+	// is joined only when filtering by sender name.
 	if fts != "" {
-		q = `SELECT m.body FROM messages_fts f JOIN messages m ON m.id = f.id WHERE messages_fts MATCH ?`
+		q = `SELECT fm.id FROM messages_fts f JOIN fts_meta fm ON fm.fts_rowid = f.rowid`
+		if person != "" {
+			q += ` JOIN messages m ON m.id = fm.id`
+		}
+		q += ` WHERE messages_fts MATCH ?`
 		args = append(args, fts)
+		if platform != "" {
+			q += " AND fm.platform = ?"
+			args = append(args, platform)
+		}
+		if person != "" {
+			q += " AND m.sender_name LIKE ?"
+			args = append(args, "%"+person+"%")
+		}
+		if !since.IsZero() {
+			q += " AND fm.ts >= ?"
+			args = append(args, since.UTC().Format(time.RFC3339Nano))
+		}
+		q += " ORDER BY fm.ts DESC"
 	} else {
 		// No usable search term (empty or punctuation-only) — don't require an FTS
 		// MATCH; fall back to a plain scan filtered by the other predicates.
-		q = `SELECT m.body FROM messages m WHERE 1=1`
+		q = `SELECT m.id FROM messages m WHERE 1=1`
+		if platform != "" {
+			q += " AND m.platform = ?"
+			args = append(args, platform)
+		}
+		if person != "" {
+			q += " AND m.sender_name LIKE ?"
+			args = append(args, "%"+person+"%")
+		}
+		if !since.IsZero() {
+			q += " AND m.ts >= ?"
+			args = append(args, since.UTC().Format(time.RFC3339Nano))
+		}
+		q += " ORDER BY m.ts DESC"
 	}
-	if platform != "" {
-		q += " AND m.platform = ?"
-		args = append(args, platform)
-	}
-	if person != "" {
-		q += " AND m.sender_name LIKE ?"
-		args = append(args, "%"+person+"%")
-	}
-	if !since.IsZero() {
-		q += " AND m.ts >= ?"
-		args = append(args, since.UTC().Format(time.RFC3339Nano))
-	}
-	q += " ORDER BY m.ts DESC"
 	if limit > 0 {
 		q += fmt.Sprintf(" LIMIT %d", limit)
 	}
+	q = `SELECT body FROM messages WHERE id IN (` + q + `) ORDER BY ts DESC`
 	return s.scanMessages(ctx, q, args...)
 }
 
@@ -1195,7 +1417,7 @@ func (s *Store) Coverage(ctx context.Context) ([]PlatformCoverage, error) {
 	// ordering keys on msg_count=0 = "never covered"). Counting it here keeps
 	// /observability off the messages full-scan that made it time out (16s),
 	// and stays consistent with what the sweep itself considers covered.
-	crows, err := s.db.QueryContext(ctx,
+	crows, err := s.roDB.QueryContext(ctx,
 		`SELECT platform, COUNT(*), SUM(CASE WHEN msg_count > 0 THEN 1 ELSE 0 END) FROM chats GROUP BY platform`)
 	if err != nil {
 		return nil, err
@@ -1220,7 +1442,7 @@ func (s *Store) Coverage(ctx context.Context) ([]PlatformCoverage, error) {
 	// chat_id) here — this aggregate is now served entirely from
 	// idx_messages_platform_ts (platform,ts): grouped COUNT + min/max ts are
 	// index endpoints, no row lookups and no temp sort.
-	mrows, err := s.db.QueryContext(ctx,
+	mrows, err := s.roDB.QueryContext(ctx,
 		`SELECT platform, COUNT(*), MIN(ts), MAX(ts) FROM messages GROUP BY platform`)
 	if err != nil {
 		return nil, err
@@ -1294,7 +1516,7 @@ func (s *Store) BackfillCandidates(ctx context.Context, platform string, limit i
 	if limit > 0 {
 		q += fmt.Sprintf(" LIMIT %d", limit)
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1320,14 +1542,14 @@ func (s *Store) LowTierBackfillStats(ctx context.Context, platform string, sampl
 		base += " AND platform = ?"
 		args = append(args, platform)
 	}
-	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) "+base, args...).Scan(&count); err != nil {
+	if err = s.roDB.QueryRowContext(ctx, "SELECT COUNT(*) "+base, args...).Scan(&count); err != nil {
 		return 0, nil, err
 	}
 	sq := "SELECT COALESCE(NULLIF(title,''), NULLIF(derived_name,''), chat_id) " + base + " ORDER BY last_ts DESC"
 	if sampleN > 0 {
 		sq += fmt.Sprintf(" LIMIT %d", sampleN)
 	}
-	rows, err := s.db.QueryContext(ctx, sq, args...)
+	rows, err := s.roDB.QueryContext(ctx, sq, args...)
 	if err != nil {
 		return count, nil, err
 	}
@@ -1494,7 +1716,7 @@ func (s *Store) RecentChatsForSenders(ctx context.Context, senders []SenderRef, 
 	if limit > 0 {
 		q += fmt.Sprintf(" LIMIT %d", limit)
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1744,6 +1966,12 @@ func (s *Store) ReextractSenderPhones(ctx context.Context, platform string, extr
 		if json.Unmarshal(body, &m) != nil {
 			continue
 		}
+		one := []event.Message{m}
+		if err := s.AttachRaw(ctx, one); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		m = one[0]
 		if phone, ok := extract(m); ok && phone != "" {
 			todo = append(todo, pending{senderID, phone})
 		}
@@ -1808,4 +2036,101 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// upgradePlaceholder replaces a stored empty system message with m when m has
+// content. It reports whether it did. Placeholders have no text, so they have
+// no FTS row to remove and the chat already counts them.
+func upgradePlaceholder(ctx context.Context, tx *sql.Tx, m event.Message, body, tsStr, ingStr string, selfIDs map[string]bool) (bool, error) {
+	if m.TargetID != "" || m.Kind == event.KindSystem || m.Kind == "" {
+		return false, nil
+	}
+	var kind, text, oldBody string
+	err := tx.QueryRowContext(ctx, `SELECT kind, text, body FROM messages WHERE id=?`, m.ID).Scan(&kind, &text, &oldBody)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if kind != event.KindSystem || text != "" {
+		return false, nil
+	}
+	var old event.Message
+	if err := json.Unmarshal([]byte(oldBody), &old); err != nil {
+		return false, err
+	}
+	if len(old.Attachments) > 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE event_log SET ts=?, source=?, body=?, ingested_at=? WHERE id=?`,
+		tsStr, m.Source, body, ingStr, m.ID); err != nil {
+		return false, fmt.Errorf("upgrade placeholder log: %w", err)
+	}
+	stored := m
+	stored.Raw = nil
+	projected, err := json.Marshal(stored)
+	if err != nil {
+		return false, err
+	}
+	if err := projectMessage(ctx, tx, m, projected, selfIDs, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SelfSenderIDs returns every sender id on messages the user sent.
+func (s *Store) SelfSenderIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT DISTINCT sender_id FROM messages WHERE is_self = 1 AND sender_id != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// MarkSelfMentions sets mentions_self on stored messages that mention any of
+// selfIDs, in small batches so live ingest is never blocked for long. It returns
+// the number of rows changed.
+func (s *Store) MarkSelfMentions(ctx context.Context, selfIDs map[string]bool) (int64, error) {
+	if len(selfIDs) == 0 {
+		return 0, nil
+	}
+	ids := make([]any, 0, len(selfIDs))
+	marks := make([]string, 0, len(selfIDs))
+	for id := range selfIDs {
+		ids = append(ids, id)
+		marks = append(marks, "?")
+	}
+	q := `UPDATE messages SET mentions_self = 1 WHERE rowid IN (
+		SELECT rowid FROM messages
+		 WHERE mentions_self = 0 AND mentions NOT IN ('', 'null', '[]') AND json_valid(mentions)
+		   AND EXISTS (SELECT 1 FROM json_each(messages.mentions) WHERE value IN (` + strings.Join(marks, ",") + `))
+		 LIMIT 500)`
+	var total int64
+	for {
+		res, err := s.db.ExecContext(ctx, q, ids...)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < 500 {
+			return total, nil
+		}
+		select {
+		case <-ctx.Done():
+			return total, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }

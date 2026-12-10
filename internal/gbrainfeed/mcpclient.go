@@ -34,7 +34,7 @@ type MCPClient struct {
 	// idleTimeout: after this long with no calls, the persistent `gbrain serve`
 	// is torn down so it RELEASES the PGLite single-writer lock — otherwise it
 	// would monopolize the file-backed brain and time out other gbrain users
-	// (the user's Hermes gbrain MCP, ad-hoc CLI). During an active drain (calls
+	// (another agent's gbrain MCP, the ad-hoc CLI). During an active drain (calls
 	// arrive faster than the timeout) the server stays warm = full speed; in
 	// steady-state gaps it yields the lock. Next call transparently respawns.
 	idleTimeout time.Duration
@@ -59,7 +59,7 @@ func (m *MCPClient) armIdleLocked() {
 	}
 	m.idleTimer = time.AfterFunc(m.idleTimeout, func() {
 		m.mu.Lock()
-		m.teardownLocked() // releases the PGLite lock for Hermes/CLI
+		m.teardownLocked() // releases the PGLite lock for other gbrain users
 		m.mu.Unlock()
 	})
 }

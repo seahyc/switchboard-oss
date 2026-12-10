@@ -42,17 +42,31 @@ const (
 
 var errTooLarge = errors.New("media exceeds per-file ceiling")
 
+// errDeferred: download not started because free disk is below the floor (or
+// couldn't be measured). The row stays pending and is retried on a later tick.
+var errDeferred = errors.New(errBelowFloor)
+
 // Config tunes the media store. Zero values fall back to sane defaults.
 type Config struct {
 	Root          string          // blob root dir (e.g. ~/switchboard/media)
 	CapBytes      int64           // total stored-blob cap (dedup-aware); default 40GiB
 	PerFileMax    int64           // skip any single file larger than this; default 512MiB
 	IncludedTypes map[string]bool // if non-empty, only these attachment types are downloaded
-	Timeout       time.Duration   // per-download timeout; default 2m
-	Concurrency   int             // max concurrent downloads; default 4
-	RatePerMin    int             // throttle: max downloads/min (0 = unlimited). Gentle pace
+	// EagerPlatforms download media from normal-importance chats too (low stays
+	// skipped). For platforms whose servers drop media after a few weeks
+	// (WhatsApp), a skipped file can't be fetched later, so waiting for a chat to
+	// become "important" loses it.
+	EagerPlatforms map[string]bool
+	Timeout        time.Duration // per-download timeout; default 2m
+	Concurrency    int           // max concurrent downloads; default 4
+	RatePerMin     int           // throttle: max downloads/min (0 = unlimited). Gentle pace
 	//                              for the historical drain so we don't hammer a
 	//                              platform's media CDN (WhatsApp anti-abuse).
+	// Free-disk floor = max(MinFreeFraction*fsTotal, MinFreeBytes) available on the
+	// media root's filesystem. Zero values take the process defaults set by SetMinFree
+	// (switchboardd flags default to 15% / 5GiB; off if never set); SetMinFree(0,0) disables the floor.
+	MinFreeFraction float64
+	MinFreeBytes    int64
 }
 
 // Manager owns the blob filesystem + the gated download worker.
@@ -67,6 +81,9 @@ type Manager struct {
 
 	rate time.Duration // min interval between downloads (0 = unlimited)
 	rl   chan struct{} // token bucket, refilled by the limiter goroutine
+
+	statfs statfsFunc // free-space probe (injectable for tests)
+	disk   diskState
 }
 
 // NewManager creates the media store rooted at cfg.Root (created if missing).
@@ -86,10 +103,13 @@ func NewManager(st *store.Store, cfg Config, log *slog.Logger) (*Manager, error)
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = defaultConc
 	}
+	if cfg.MinFreeFraction == 0 && cfg.MinFreeBytes == 0 {
+		cfg.MinFreeFraction, cfg.MinFreeBytes = pkgMinFreeFraction, pkgMinFreeBytes
+	}
 	if err := privatefs.EnsureDir(cfg.Root); err != nil {
 		return nil, fmt.Errorf("media root: %w", err)
 	}
-	m := &Manager{st: st, cfg: cfg, log: log, dls: map[string]connectors.MediaDownloader{}, derivers: map[string]func([]byte) string{}}
+	m := &Manager{st: st, cfg: cfg, log: log, statfs: pkgStatfs, dls: map[string]connectors.MediaDownloader{}, derivers: map[string]func([]byte) string{}}
 	if cfg.RatePerMin > 0 {
 		m.rate = time.Minute / time.Duration(cfg.RatePerMin)
 		burst := cfg.Concurrency
@@ -273,7 +293,12 @@ func (m *Manager) processOne(ctx context.Context, row store.MediaRow) {
 		// gate passed
 	case "":
 		return // chat not scored yet — leave pending, retry next tick
-	default: // normal | low
+	case "normal":
+		if !m.cfg.EagerPlatforms[row.Platform] {
+			_ = m.st.MarkMediaSkipped(ctx, row.ID, "chat importance="+imp)
+			return
+		}
+	default: // low
 		_ = m.st.MarkMediaSkipped(ctx, row.ID, "chat importance="+imp)
 		return
 	}
@@ -285,7 +310,7 @@ func (m *Manager) processOne(ctx context.Context, row store.MediaRow) {
 	// frontier (it will displace something older). Older backlog media would be
 	// evicted the instant it landed, so don't burn a download (or a platform API
 	// call) on it — leave it pending; a future eviction may make room.
-	if total, err := m.st.StoredBytes(ctx); err == nil && total >= m.cfg.CapBytes {
+	if total, err := m.st.StoredBytes(ctx); err == nil && total >= m.effectiveCap(total) {
 		if oldest, ok, _ := m.st.OldestStoredMediaTS(ctx); ok && !row.MsgTS.After(oldest) {
 			return
 		}
@@ -323,6 +348,14 @@ func (m *Manager) fetchStore(ctx context.Context, row store.MediaRow, onDemand b
 		_ = m.st.MarkMediaFailed(ctx, row.ID, "no downloader or empty ref")
 		return fmt.Errorf("no downloader/ref for %s", row.Platform)
 	}
+	// Free-disk floor: never START a download that could push free space below the
+	// floor (evicts oldest media first if short). Deferred rows stay pending.
+	release, rerr := m.reserveSpace(ctx, row.Size)
+	if rerr != nil {
+		m.deferMedia(ctx, row.ID)
+		return rerr
+	}
+	defer release()
 	// Throttle (gentle pace; protects against platform anti-abuse on the drain) — but
 	// NOT for on-demand: a user-facing view must fetch promptly, not queue behind the drain.
 	if !onDemand && !m.acquire(ctx) {
@@ -572,13 +605,20 @@ func (m *Manager) enforceCapacity(ctx context.Context) {
 		m.log.Warn("media: stored bytes", "err", err)
 		return
 	}
-	if total <= m.cfg.CapBytes {
+	limit := m.effectiveCap(total) // min(cap, usage + free - floor)
+	if total <= limit {
 		return
 	}
-	unlink, freed, err := m.st.EvictToTarget(ctx, m.cfg.CapBytes)
+	m.evictTo(ctx, limit, "over cap")
+}
+
+// evictTo evicts oldest-by-message media until stored bytes <= target, unlinking
+// freed blobs. Returns bytes freed.
+func (m *Manager) evictTo(ctx context.Context, target int64, why string) int64 {
+	unlink, freed, err := m.st.EvictToTarget(ctx, target)
 	if err != nil {
 		m.log.Warn("media: evict", "err", err)
-		return
+		return 0
 	}
 	for _, b := range unlink {
 		if err := os.Remove(m.blobPath(b.Hash)); err != nil && !os.IsNotExist(err) {
@@ -586,8 +626,9 @@ func (m *Manager) enforceCapacity(ctx context.Context) {
 		}
 	}
 	if freed > 0 {
-		m.log.Info("media evicted under cap", "freed_bytes", freed, "cap_bytes", m.cfg.CapBytes)
+		m.log.Info("media evicted", "why", why, "freed_bytes", freed, "target_bytes", target, "cap_bytes", m.cfg.CapBytes)
 	}
+	return freed
 }
 
 // ensure guarantees the bytes for a media id are on disk, re-fetching on demand

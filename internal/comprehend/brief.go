@@ -3,38 +3,61 @@ package comprehend
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 // BriefConfig tunes brief assembly.
 type BriefConfig struct {
 	Now        time.Time
-	Location   *time.Location // for the date header + due-today window (default SGT)
+	Location   *time.Location // for the date header + due-today window (default HomeLocation)
 	Projection ProjectionConfig
 	// MaxPerSection caps how many cards each section renders in the text brief
 	// (the full set is still in the Brief struct for the Mini App). Default 8.
 	MaxPerSection int
 }
 
-// SGT is Asia/Singapore; the brief's home timezone (07:00 SGT delivery).
-var SGT = mustLoad("Asia/Singapore")
-
-func mustLoad(name string) *time.Location {
-	loc, err := time.LoadLocation(name)
+// HomeLocation is the timezone the brief is written for: its date header, the
+// due-today window and relative due dates ("by Friday"). It is the zone named
+// by SWITCHBOARD_TZ (an IANA name such as "Europe/Berlin") and the machine's
+// local zone otherwise.
+func HomeLocation() *time.Location {
+	loc, err := LoadHomeLocation()
 	if err != nil {
-		return time.FixedZone("SGT", 8*3600)
+		return time.Local
 	}
 	return loc
 }
+
+// LoadHomeLocation is HomeLocation with the error for an unknown zone name, so
+// a command can refuse to run with a mistyped SWITCHBOARD_TZ.
+func LoadHomeLocation() (*time.Location, error) {
+	name := strings.TrimSpace(os.Getenv("SWITCHBOARD_TZ"))
+	if name == "" {
+		return time.Local, nil
+	}
+	if loc, ok := zoneCache.Load(name); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("SWITCHBOARD_TZ: %w", err)
+	}
+	zoneCache.Store(name, loc)
+	return loc, nil
+}
+
+var zoneCache sync.Map // zone name → *time.Location
 
 func (c BriefConfig) withDefaults() BriefConfig {
 	if c.Now.IsZero() {
 		c.Now = time.Now()
 	}
 	if c.Location == nil {
-		c.Location = SGT
+		c.Location = HomeLocation()
 	}
 	if c.MaxPerSection == 0 {
 		c.MaxPerSection = 8

@@ -66,7 +66,7 @@ func Route(r AdjudicationResult, t Thresholds) Tier {
 // RouteGuarded is Route plus the CONFLICTING-EMAIL veto (#19): a pair the LLM would
 // auto-merge is DEMOTED to propose (human review) when the two records carry conflicting
 // emails — both have email(s) but share none exactly. Different exact emails under one
-// display name are strong evidence of DIFFERENT senders (the Codex eval's false merges
+// display name are strong evidence of DIFFERENT senders (the remote-model eval's false merges
 // were all same-named org mailboxes: LinkedIn notifications@↔security@, Google noreply
 // variants, Traveloka booking@↔survey@). Precision-first: such a conflict can NEVER
 // auto-merge unsupervised; at most it proposes.
@@ -85,7 +85,7 @@ func RouteGuarded(r AdjudicationResult, t Thresholds, a, b PersonRecord) Tier {
 // per platform (a whatsapp number vs a telegram-linked number), and merging those
 // name-corroborated cross-platform identities is precisely what the LLM matcher exists
 // to do — vetoing on phone difference would gut recall (and block the canonical
-// Bob-Smith-wa ↔ Robert-Smith-tg case). The Codex eval's 20 false merges were 100%
+// Bob-Smith-wa ↔ Robert-Smith-tg case). That eval's 20 false merges were 100%
 // email conflicts; zero were phone conflicts, so email-only fully closes the gate.
 func ConflictingStrongIDs(a, b PersonRecord) bool {
 	return identifierConflict(a.Emails, b.Emails)

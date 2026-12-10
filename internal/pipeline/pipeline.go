@@ -17,6 +17,9 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
@@ -38,9 +41,14 @@ func (f SinkFunc) OnIngest(m event.Message) { f(m) }
 // Pipeline ingests canonical events into the store.
 type Pipeline struct {
 	store   *store.Store
-	selfIDs map[string]bool
-	sinks   []Sink
-	log     *slog.Logger
+	selfIDs map[string]bool // ids from WithSelfIDs; seeds self
+	// self is the live set of the user's own platform ids: the configured ones
+	// plus every id learned from the user's own messages and accounts. It is
+	// copy-on-write so the store can read a snapshot without locking.
+	self   atomic.Pointer[map[string]bool]
+	selfMu sync.Mutex
+	sinks  []Sink
+	log    *slog.Logger
 
 	clock func() time.Time // overridable for tests
 }
@@ -80,7 +88,81 @@ func New(s *store.Store, opts ...Option) *Pipeline {
 	for _, o := range opts {
 		o(p)
 	}
+	initial := make(map[string]bool, len(p.selfIDs))
+	for id := range p.selfIDs {
+		initial[id] = true
+	}
+	p.self.Store(&initial)
 	return p
+}
+
+// SelfIDs returns a snapshot of the user's known platform ids.
+func (p *Pipeline) SelfIDs() map[string]bool { return *p.self.Load() }
+
+// addSelf adds ids to the self set and reports which were new.
+func (p *Pipeline) addSelf(ids ...string) []string {
+	cur := *p.self.Load()
+	var missing []string
+	for _, id := range ids {
+		if id != "" && !cur[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	p.selfMu.Lock()
+	defer p.selfMu.Unlock()
+	cur = *p.self.Load()
+	next := make(map[string]bool, len(cur)+len(missing))
+	for id := range cur {
+		next[id] = true
+	}
+	var added []string
+	for _, id := range missing {
+		if !next[id] {
+			next[id] = true
+			added = append(added, id)
+		}
+	}
+	p.self.Store(&next)
+	return added
+}
+
+// accountUserID is the platform user id inside an account id such as
+// "lark:ou_123" or "telegram:42": the account that received a message is the user.
+func accountUserID(accountID string) string {
+	if i := strings.IndexByte(accountID, ':'); i >= 0 {
+		return accountID[i+1:]
+	}
+	return ""
+}
+
+// learnSelf records the user's ids visible on m: the receiving account, and the
+// sender when the user sent it. Mentions of any of them set mentions_self, so
+// platforms where the user has several ids (WhatsApp phone and lid) work without
+// configuration.
+func (p *Pipeline) learnSelf(m event.Message) []string {
+	ids := []string{accountUserID(m.AccountID)}
+	if m.Sender.IsSelf {
+		ids = append(ids, m.Sender.PlatformUserID)
+	}
+	return p.addSelf(ids...)
+}
+
+// SeedSelf loads ids the user has sent from before this run, then marks
+// stored messages that mention any known self id. Safe to run in the background.
+func (p *Pipeline) SeedSelf(ctx context.Context) error {
+	ids, err := p.store.SelfSenderIDs(ctx)
+	if err != nil {
+		return err
+	}
+	p.addSelf(ids...)
+	n, err := p.store.MarkSelfMentions(ctx, p.SelfIDs())
+	if n > 0 {
+		p.log.Info("marked stored messages that mention the user", "rows", n)
+	}
+	return err
 }
 
 // Ingest normalizes housekeeping fields and appends one event idempotently.
@@ -114,7 +196,10 @@ func (p *Pipeline) Ingest(ctx context.Context, m event.Message) (bool, error) {
 			}
 		}
 	}
-	res, err := p.store.Append(ctx, m, p.selfIDs)
+	if added := p.learnSelf(m); len(added) > 0 {
+		p.log.Info("learned a self id", "platform", m.Platform, "ids", added)
+	}
+	res, err := p.store.Append(ctx, m, p.SelfIDs())
 	if errors.Is(err, store.ErrChatPurged) {
 		return false, nil
 	}

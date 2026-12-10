@@ -11,7 +11,7 @@ import (
 
 // Extractor runs the two-pass commitment funnel over the importance-gated event
 // stream: a cheap LOCAL pass (ollama qwen2.5:3b) on the bulk, escalating only the
-// uncertain residue to the SMART pass (chatmock). Content-hash cached so a message
+// uncertain residue to the optional SMART pass. Content-hash cached so a message
 // is never re-paid, cursor-driven so it's incremental.
 //
 // SUGGEST-ONLY: it writes commitment records to comprehend.db and nothing else.
@@ -19,10 +19,10 @@ type Extractor struct {
 	Reader *Reader
 	Store  *Store
 	Local  ChatModel // ollama (required)
-	Smart  ChatModel // chatmock (optional; nil disables the smart pass)
+	Smart  ChatModel // stronger model (optional; nil disables the smart pass)
 
 	LocalModel string // default qwen2.5:3b-instruct (OOM-safe; 7b SIGKILLs under the cap)
-	SmartModel string // default gpt-5.4-mini
+	SmartModel string // model name sent to Smart; no default
 
 	// AcceptConfidence is the minimum confidence to persist a commitment (default 0.5).
 	AcceptConfidence float64
@@ -78,9 +78,6 @@ func (e *Extractor) withDefaults() {
 	if e.LocalModel == "" {
 		e.LocalModel = "qwen2.5:3b-instruct"
 	}
-	if e.SmartModel == "" {
-		e.SmartModel = "gpt-5.4-mini"
-	}
 	if e.AcceptConfidence == 0 {
 		e.AcceptConfidence = 0.5
 	}
@@ -133,10 +130,10 @@ func (e *Extractor) Run(ctx context.Context, batchLimit int) (ExtractStats, erro
 		if err != nil {
 			// The local model is unavailable (e.g. ollama OOM-evicted under the
 			// 6.5G cap while the #19 eval runs). Rather than stall extraction, fall
-			// back to the chatmock smart pass as the PRIMARY extractor — recent-
+			// back to the smart pass as the PRIMARY extractor — recent-
 			// window volume is small, so the scarce subscription load is bounded.
 			if e.Smart != nil {
-				e.logger().Warn("local extract failed; falling back to chatmock", "msg", cd.ID, "err", err)
+				e.logger().Warn("local extract failed; falling back to the smart model", "msg", cd.ID, "err", err)
 				commits, err = e.extractOne(ctx, e.Smart, e.SmartModel, ExtractorSmart, cd)
 				usedSmart = true
 			}
@@ -218,7 +215,7 @@ func (e *Extractor) extractOne(ctx context.Context, model ChatModel, modelName, 
 			if anchor.IsZero() {
 				anchor = e.now()
 			}
-			due = parseDueFromText(cd.Text, anchor, SGT)
+			due = parseDueFromText(cd.Text, anchor, HomeLocation())
 		}
 		res = append(res, Commitment{
 			ID:          CommitmentID(cd.ID, what),
@@ -426,7 +423,7 @@ If there is no commitment, return {"commitments":[]}. No prose, JSON only.`
 
 func renderExtractUser(cd Candidate, now time.Time) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Current date: %s\n", now.In(SGT).Format("2006-01-02 (Monday)"))
+	fmt.Fprintf(&sb, "Current date: %s\n", now.In(HomeLocation()).Format("2006-01-02 (Monday)"))
 	speaker := cd.Sender
 	if cd.IsSelf {
 		speaker = "the user (me)"

@@ -23,7 +23,9 @@ def main():
     binaries = args.bin_dir.resolve()
     daemon = binaries / "switchboardd"
     assert subprocess.check_output([daemon, "-version"], text=True).strip() == args.version
-    subprocess.run([binaries / "switchboard-mcp", "-help"], check=True, capture_output=True)
+    mcp_help = subprocess.run([binaries / "switchboard-mcp", "-help"], check=True, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=30, text=True)
+    assert "read-only" in mcp_help.stdout, "switchboard-mcp -help did not print its usage"
 
     with tempfile.TemporaryDirectory(prefix="switchboard smoke ") as scratch:
         state = Path(scratch)
@@ -32,9 +34,11 @@ def main():
             port = listener.getsockname()[1]
         address = f"127.0.0.1:{port}"
         token_file = state / "api.token"
-        reader_file = state / "reader.token"
+        # No -read-token-file: the daemon must create read.token beside the
+        # administrator token by itself.
+        reader_file = state / "read.token"
         command = [daemon, "-db", state / "archive.db", "-api-token-file", token_file,
-                   "-read-token-file", reader_file, "-qr-dir", state, "-addr", address]
+                   "-qr-dir", state, "-addr", address]
         with (state / "daemon.log").open("w") as log:
             process = subprocess.Popen(command, stdout=log, stderr=log)
             try:
@@ -73,13 +77,25 @@ def main():
                 assert request("/send", admin, {"chat_id": "test", "text": "blocked"})[0] == 403
                 assert request("/chats", admin, headers={"Origin": "https://example.com"})[0] == 403
                 assert request("/healthz", headers={"Host": "example.com"})[0] == 403
-                env = dict(os.environ, SWITCHBOARD_TOKEN_FILE=str(token_file))
-                env.pop("SWITCHBOARD_TOKEN", None)
-                result = subprocess.check_output([binaries / "switchboard", "list-chats", "--addr", address], env=env)
+                assert json.loads(request("/capabilities", reader)[1]) == {"role": "read", "outbound": False}
+                assert json.loads(request("/capabilities", admin)[1]) == {"role": "admin", "outbound": False}
+                assert request("/capabilities")[0] == 401
+
+                # The CLI with the read token can read and cannot change anything.
+                env = dict(os.environ, SWITCHBOARD_TOKEN_FILE=str(reader_file))
+                for name in ("SWITCHBOARD_TOKEN", "SWITCHBOARD_ADMIN", "SWITCHBOARD_ADMIN_TOKEN_FILE"):
+                    env.pop(name, None)
+                cli = binaries / "switchboard"
+                result = subprocess.check_output([cli, "list-chats", "--addr", address], env=env)
                 assert json.loads(result) in (None, [])
+                denied = subprocess.run([cli, "reproject", "--addr", address], env=env, capture_output=True, text=True)
+                assert denied.returncode != 0 and "--admin" in denied.stderr, denied.stderr
+                # --admin selects the administrator token.
+                admin_env = dict(env, SWITCHBOARD_ADMIN_TOKEN_FILE=str(token_file))
+                subprocess.run([cli, "reproject", "--addr", address, "--admin"], env=admin_env, check=True, capture_output=True)
                 for path in (token_file, reader_file, state / "archive.db"):
                     assert stat.S_IMODE(path.stat().st_mode) == 0o600, f"unsafe mode: {path.name}"
-                print("PASS: native binaries, health/version, admin/reader authentication, outbound and origin guards, CLI, private state")
+                print("PASS: native binaries, health/version, admin/reader authentication, read-only CLI default, outbound and origin guards, private state")
             finally:
                 process.send_signal(signal.SIGINT)
                 try:

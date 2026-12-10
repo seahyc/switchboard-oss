@@ -20,8 +20,8 @@ func TestBuildThreadMeta(t *testing.T) {
 			"INBOX": true, "STARRED": true, "IMPORTANT": true, "UNREAD": true,
 			"CATEGORY_PERSONAL": true, "Label_42": true,
 		}
-		m := buildThreadMeta("gmail:me@x.com:t1", "Lunch Friday?", labels, labelNames)
-		if m.ChatID != "gmail:me@x.com:t1" || m.Title != "Lunch Friday?" {
+		m := buildThreadMeta("gmail:me@x.example.com:t1", "Lunch Friday?", labels, labelNames)
+		if m.ChatID != "gmail:me@x.example.com:t1" || m.Title != "Lunch Friday?" {
 			t.Errorf("id/title = %q/%q", m.ChatID, m.Title)
 		}
 		if !m.Pinned {
@@ -45,7 +45,7 @@ func TestBuildThreadMeta(t *testing.T) {
 
 	t.Run("archived+muted, no signals", func(t *testing.T) {
 		labels := map[string]bool{"MUTE": true, "CATEGORY_UPDATES": true}
-		m := buildThreadMeta("gmail:me@x.com:t2", "Receipt", labels, labelNames)
+		m := buildThreadMeta("gmail:me@x.example.com:t2", "Receipt", labels, labelNames)
 		if !m.Archived {
 			t.Error("no INBOX => archived")
 		}

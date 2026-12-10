@@ -13,10 +13,10 @@ import (
 // #55 — X (Twitter) ingestion. Switchboard's job is pure: pull the following-feed + the
 // trending sidebar into the canonical social_activity log as RAW events (engagement as
 // plain fields on the event), exactly like the IG #49 ingestion. NO judgment here —
-// importance / ranking / "what's important to the user" / the briefing all live in HERMES,
-// which owns the user-model (USER.md + Honcho) and the morning-briefing. Hermes reads
-// social_activity via the MCP and judges it itself. Clean boundary: switchboard =
-// ingest → canonical log → raw exposure; Hermes = judgment.
+// importance / ranking / "what's important to the user" / the briefing all live in the
+// consuming agent, which owns the user model. The agent reads social_activity via
+// the MCP and judges it itself. Clean boundary: switchboard = ingest → canonical
+// log → raw exposure; the agent = judgment.
 
 // xPostEvent maps an X following-feed post to a canonical social_activity event (#55),
 // same envelope/pattern as the IG post mapper (#49). Engagement (likes/replies/retweets/
@@ -59,7 +59,7 @@ func xPostEvent(p xweb.Post) event.Message {
 
 // IngestXActivity pulls the X following-feed and writes each post as a social_activity
 // event (#55), then folds in the trending sidebar. Ingests everything to the log raw;
-// consumers (Hermes) filter/judge at read time. Idempotent via the tweet-id event id.
+// consumers filter/judge at read time. Idempotent via the tweet-id event id.
 // Returns the post count enqueued.
 func (d *Daemon) IngestXActivity(ctx context.Context, limit int) (int, error) {
 	if d.x == nil {
@@ -125,7 +125,7 @@ func trendSlug(name string) string {
 }
 
 // IngestXTrends pulls the trending sidebar and writes each trend as a raw social_activity
-// event (#55). Everything to the log; Hermes judges. Returns the count enqueued.
+// event (#55). Everything to the log; the consumer judges. Returns the count enqueued.
 func (d *Daemon) IngestXTrends(ctx context.Context) (int, error) {
 	if d.x == nil {
 		return 0, fmt.Errorf("x browser disabled")

@@ -10,16 +10,14 @@ import (
 	"time"
 )
 
-// DefaultOllamaContainer is the honcho-managed ollama container on the docker net.
-// It is NOT host-published, so the daemon must resolve its current docker-network
-// IP at startup (the IP changes across container restarts).
-const DefaultOllamaContainer = "honcho-ollama-1"
-
 // OllamaPort is the in-container ollama API port.
 const OllamaPort = "11434"
 
-// ResolveOllamaURL uses an explicit URL, an optional Docker container, or localhost.
-// Container lookup errors accompany the localhost fallback.
+// ResolveOllamaURL uses an explicit URL (OLLAMA_URL), an optional Docker
+// container (the argument, or OLLAMA_CONTAINER), or localhost. A container that
+// is not published on the host has an address that changes across restarts, so
+// it is looked up with `docker inspect`. Container lookup errors accompany the
+// localhost fallback.
 func ResolveOllamaURL(ctx context.Context, container string) (string, error) {
 	if env := strings.TrimSpace(os.Getenv("OLLAMA_URL")); env != "" {
 		return strings.TrimRight(env, "/"), nil

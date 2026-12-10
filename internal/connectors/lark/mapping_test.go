@@ -21,10 +21,10 @@ var (
 
 func TestLarkReceiveIDType(t *testing.T) {
 	cases := map[string]string{
-		"ou_ce4cc5bec5ed06fdc72fea5af0fb6d6e": "open_id", // person → p2p DM (#35)
-		"oc_3c2b5daa39abf08f41d9784aaffe9c1e": "chat_id", // a chat
+		"ou_00000000000000000000000000000001": "open_id", // person → p2p DM (#35)
+		"oc_00000000000000000000000000000002": "chat_id", // a chat
 		"on_abc123":                           "union_id",
-		"alice@example.com":                    "email",
+		"alice@example.com":                   "email",
 		"7300123456789":                       "chat_id", // unprefixed → prior default
 		"":                                    "chat_id",
 	}
@@ -354,9 +354,9 @@ func TestMapCardAction(t *testing.T) {
 // marshal: "invalid character 'T' looking for beginning of value". The mapped
 // event MUST marshal cleanly, with Card unset and the string kept as Text.
 func TestInteractiveRecalledContentIsMarshalable(t *testing.T) {
-	// Real payload from message om_x100b802ee0afd4180f66ff676f24d6e.
+	// Payload shape Lark returns for a recalled card (synthetic ids).
 	msg := &larkim.Message{
-		MessageId:  ptr("om_x100b802ee0afd4180f66ff676f24d6e"),
+		MessageId:  ptr("om_recalled_card"),
 		ChatId:     ptr("oc_chat"),
 		MsgType:    ptr("interactive"),
 		CreateTime: ptr("1749456000000"),

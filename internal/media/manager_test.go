@@ -142,6 +142,40 @@ func TestManagerGateSkipsUnimportant(t *testing.T) {
 	}
 }
 
+func TestManagerEagerPlatformDownloadsNormalChats(t *testing.T) {
+	m, st, fd := newMgr(t, Config{EagerPlatforms: map[string]bool{"whatsapp": true}})
+	ctx := context.Background()
+	seedChat(t, st, "whatsapp:normal", "normal")
+	seedChat(t, st, "whatsapp:low", "low")
+	fd.data["r1"] = []byte("hello")
+	fd.data["r2"] = []byte("world")
+	enqueue(t, st, "m1", "whatsapp:normal", "r1", time.Now())
+	enqueue(t, st, "m2", "whatsapp:low", "r2", time.Now())
+
+	m.drain(ctx)
+
+	if row, _, _ := st.MediaByID(ctx, "m1"); !row.Stored {
+		t.Fatalf("normal chat on an eager platform must download, got %+v", row)
+	}
+	if row, _, _ := st.MediaByID(ctx, "m2"); row.Status != store.MediaSkipped {
+		t.Fatalf("low chat stays skipped even on an eager platform, got %q", row.Status)
+	}
+}
+
+func TestManagerNormalSkippedWhenNotEager(t *testing.T) {
+	m, st, fd := newMgr(t, Config{})
+	ctx := context.Background()
+	seedChat(t, st, "whatsapp:normal", "normal")
+	fd.data["r1"] = []byte("hello")
+	enqueue(t, st, "m1", "whatsapp:normal", "r1", time.Now())
+
+	m.drain(ctx)
+
+	if fd.calls != 0 {
+		t.Fatalf("normal chat must not download without the eager flag, got %d calls", fd.calls)
+	}
+}
+
 func TestManagerDefersUnscored(t *testing.T) {
 	m, st, fd := newMgr(t, Config{})
 	ctx := context.Background()

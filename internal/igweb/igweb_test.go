@@ -22,8 +22,8 @@ func resp(status int, body string) *http.Response {
 }
 
 const profileJSON = `{"data":{"user":{"id":"100000003","username":"exampleprofile","full_name":"Example Profile",
-"biography":"Dress & Gowns Rental","is_verified":false,"is_private":false,"is_business_account":true,
-"category_name":"Bridal Shop","followed_by_viewer":true,"follows_viewer":true,"highlight_reel_count":3,
+"biography":"Example goods and services","is_verified":false,"is_private":false,"is_business_account":true,
+"category_name":"Local business","followed_by_viewer":true,"follows_viewer":true,"highlight_reel_count":3,
 "edge_followed_by":{"count":2971},"edge_follow":{"count":1},
 "edge_owner_to_timeline_media":{"count":235,"edges":[{"node":{"shortcode":"ABC123","display_url":"https://img/x.jpg",
 "is_video":false,"taken_at_timestamp":1700000000,"edge_liked_by":{"count":42},"edge_media_to_comment":{"count":3},
@@ -68,7 +68,7 @@ func TestProfile_EgressVerifiedThenRead(t *testing.T) {
 	if card.Handle != "exampleprofile" || card.Followers != 2971 || card.Posts != 235 || card.Following != 1 {
 		t.Errorf("card counts wrong: %+v", card)
 	}
-	if !card.IsBusiness || card.Category != "Bridal Shop" || card.Bio != "Dress & Gowns Rental" {
+	if !card.IsBusiness || card.Category != "Local business" || card.Bio != "Example goods and services" {
 		t.Errorf("card business fields: %+v", card)
 	}
 	if !card.YouFollow || !card.FollowsYou || !card.Mutual {
