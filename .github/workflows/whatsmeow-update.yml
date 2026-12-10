@@ -1,0 +1,94 @@
+name: whatsmeow weekly update
+
+# WhatsApp keeps changing its protocol. A pinned whatsmeow falls behind: first
+# pairing fails with a stale client version, then delivery stalls on stanzas the
+# old build does not understand. Once a week this moves whatsmeow to its latest
+# commit, runs the tests on that tree, and opens a pull request with the result.
+#
+# The pull request is opened with the workflow token, so the repository needs
+# "Allow GitHub Actions to create and approve pull requests" enabled (Settings →
+# Actions → General). A pull request opened with that token does not start other
+# workflows; the tests therefore run here, before the branch is pushed.
+on:
+  schedule:
+    - cron: "0 2 * * 1" # Mondays 02:00 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: whatsmeow-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: 0
+      BRANCH: deps/whatsmeow-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Move whatsmeow to its latest commit
+        id: bump
+        run: |
+          set -euo pipefail
+          before="$(go list -m -f '{{.Version}}' go.mau.fi/whatsmeow)"
+          go get go.mau.fi/whatsmeow@main
+          go mod tidy
+          after="$(go list -m -f '{{.Version}}' go.mau.fi/whatsmeow)"
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "after=$after" >> "$GITHUB_OUTPUT"
+          if git diff --quiet -- go.mod go.sum; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "whatsmeow already current ($before)"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "whatsmeow $before -> $after"
+          fi
+      # The updated go.mod may ask for a newer Go; set it up again from the new file.
+      - uses: actions/setup-go@v5
+        if: steps.bump.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test the update
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
+          python3 scripts/test_package_licenses.py
+      - name: Open or refresh the pull request
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ steps.bump.outputs.before }}
+          AFTER: ${{ steps.bump.outputs.after }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add go.mod go.sum
+          git commit -m "Update whatsmeow to $AFTER" \
+            -m "Weekly automatic update from $BEFORE. go build, go vet and go test passed on this tree."
+          git push --force origin "$BRANCH"
+          body="Weekly automatic update from \`$BEFORE\` to \`$AFTER\`.
+
+          \`go build\`, \`go vet\`, \`go test\` and the license packaging test passed on this tree before the branch was pushed. Pull requests opened by the workflow token do not start CI, so re-run CI from the Actions tab if branch protection needs a check on this commit.
+
+          After merging, confirm WhatsApp reconnects on a real install (\`switchboard auth-status whatsapp --admin\`) before cutting a release."
+          if gh pr view "$BRANCH" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+            gh pr edit "$BRANCH" --title "Update whatsmeow to $AFTER" --body "$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title "Update whatsmeow to $AFTER" --body "$body"
+          fi
