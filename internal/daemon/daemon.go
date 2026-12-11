@@ -288,6 +288,11 @@ func New(cfg Config) (*Daemon, error) {
 // Register adds a connector under its Name(). Call before Run.
 func (d *Daemon) Register(c connectors.Connector) {
 	d.connectors[c.Name()] = c
+	// A connector with a bot of its own files what people address to the bot
+	// in the bot inbox (bot.go).
+	if bm, ok := c.(connectors.BotMessenger); ok {
+		bm.SetBotInbox(d.fileBotInbox)
+	}
 	// If the connector exposes a lazy identity enricher (Lark's open_id→email
 	// lookup), wire it into the gbrain-feed projector so it can enrich sparse
 	// senders on demand — never on the connector hot path (locked design).

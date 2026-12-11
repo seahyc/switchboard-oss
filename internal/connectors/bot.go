@@ -1,0 +1,99 @@
+package connectors
+
+import (
+	"context"
+	"errors"
+)
+
+// ErrNoBot is returned when a platform's connector has no bot of its own.
+var ErrNoBot = errors.New("no bot on this platform")
+
+// BotInboxItem is one message a platform delivered to the connector's bot
+// because it was addressed to the bot: a direct chat with the bot, or a group
+// message that mentions it. It is what an agent that answers as the bot reads
+// from GET /bot/inbox. Ids carry the platform prefix ("lark:oc_…", "lark:om_…")
+// except SenderID, which is the platform's own user id (a Lark open_id).
+type BotInboxItem struct {
+	// ID is the canonical message id, also the inbox's idempotency key.
+	ID       string `json:"id"`
+	Platform string `json:"platform"`
+	ChatID   string `json:"chat_id"`
+	// ChatType is the canonical chat type: "dm" (a direct chat with the bot) or "group".
+	ChatType string `json:"chat_type"`
+	// ThreadID is the platform's thread (topic) id when the message is in one.
+	ThreadID string `json:"thread_id,omitempty"`
+	// RootID / ParentID are the canonical ids of the thread's first message and
+	// of the message this one replies to, when it replies.
+	RootID   string `json:"root_id,omitempty"`
+	ParentID string `json:"parent_id,omitempty"`
+	SenderID string `json:"sender_id"`
+	// SenderName is the mention name the platform gave, when it gave one.
+	SenderName string `json:"sender_name,omitempty"`
+	// MsgType is the platform's message type (text, post, image, file, …).
+	MsgType string `json:"msg_type"`
+	// Text is the readable text: mentions of other people as "@Name", the bot's
+	// own mention removed. Empty for a message without text (an image).
+	Text string `json:"text"`
+	// Attachments name what the message carries besides text (type and name only).
+	Attachments []BotAttachment `json:"attachments,omitempty"`
+	// TS is the platform's creation time, RFC 3339.
+	TS string `json:"ts"`
+}
+
+// BotAttachment describes a file or image on a bot inbox message.
+type BotAttachment struct {
+	Type string `json:"type"`
+	Name string `json:"name,omitempty"`
+}
+
+// BotSendRequest is a message sent as the connector's bot (never as the user).
+type BotSendRequest struct {
+	// ChatID is the canonical chat id ("lark:oc_…").
+	ChatID string
+	// Text is the message. Markdown unless Plain is set.
+	Text string
+	// Plain sends Text as plain text instead of Markdown.
+	Plain bool
+	// Card sends Text (Markdown) as a card the bot can edit later with
+	// BotEdit, for a message that shows progress (a task's checklist).
+	Card bool
+	// ReplyTo is the canonical id of the message to reply to (optional).
+	ReplyTo string
+	// InThread posts the reply in the replied-to message's thread.
+	InThread bool
+	// Key makes the send idempotent: a retry with the same key within the
+	// platform's window (an hour on Lark) does not post a second message.
+	Key string
+}
+
+// BotSent is what a bot send produced.
+type BotSent struct {
+	SentID string `json:"sent_id"`
+	// Format is how the text went out: "markdown" or "text" (Markdown the
+	// platform refused is sent again as plain text).
+	Format string `json:"format"`
+}
+
+// BotIdentity names the connector's bot on its platform.
+type BotIdentity struct {
+	// ID is the bot's user id on the platform (a Lark open_id).
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// BotMessenger is implemented by connectors that also run a bot of their own
+// (the Lark app's bot). The bot is a separate identity from the user: what it
+// sends never appears to come from the user, and what it receives is only what
+// people addressed to it.
+type BotMessenger interface {
+	// SetBotInbox registers where addressed messages go. Called before Connect.
+	SetBotInbox(func(context.Context, BotInboxItem))
+	// BotSend sends a message as the bot.
+	BotSend(ctx context.Context, req BotSendRequest) (BotSent, error)
+	// BotEdit replaces the Markdown of a card the bot sent (BotSendRequest.Card).
+	BotEdit(ctx context.Context, msgID, text string) error
+	// BotReact puts the bot's emoji reaction on a message.
+	BotReact(ctx context.Context, msgID, emoji string) error
+	// BotIdentity reports the bot's id and name.
+	BotIdentity(ctx context.Context) (BotIdentity, error)
+}

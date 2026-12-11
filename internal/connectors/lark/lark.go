@@ -76,6 +76,11 @@ type Connector struct {
 	// enricher is the memoized contact enricher (shared cache across the projector
 	// adapter and ChatMetadata so repeated open_ids are fetched once).
 	enricher *Enricher
+	// botInbox receives live messages addressed to the app's bot (bot.go); bot
+	// caches the bot's identity, botFailedAt when looking it up last failed.
+	botInbox    func(context.Context, connectors.BotInboxItem)
+	bot         connectors.BotIdentity
+	botFailedAt time.Time
 }
 
 // New builds a Lark connector from the given config dir (default if "").
@@ -194,6 +199,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 					}
 				}
 				c.emit(ctx, out, m)
+				c.toBotInbox(ctx, ev)
 			}
 			return nil
 		}).

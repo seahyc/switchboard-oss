@@ -1,0 +1,77 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/event"
+)
+
+// fakeBotConnector is a connector with a bot of its own.
+type fakeBotConnector struct {
+	fakeConnector
+	inbox func(context.Context, connectors.BotInboxItem)
+	sent  []connectors.BotSendRequest
+}
+
+func (f *fakeBotConnector) SetBotInbox(fn func(context.Context, connectors.BotInboxItem)) {
+	f.inbox = fn
+}
+func (f *fakeBotConnector) BotSend(_ context.Context, req connectors.BotSendRequest) (connectors.BotSent, error) {
+	f.sent = append(f.sent, req)
+	return connectors.BotSent{SentID: "lark:om_bot1", Format: "markdown"}, nil
+}
+func (f *fakeBotConnector) BotReact(context.Context, string, string) error { return nil }
+func (f *fakeBotConnector) BotEdit(context.Context, string, string) error  { return nil }
+func (f *fakeBotConnector) BotIdentity(context.Context) (connectors.BotIdentity, error) {
+	return connectors.BotIdentity{ID: "ou_bot", Name: "Assistant"}, nil
+}
+
+func TestBotInboxAndBotSend(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	d.Register(fc)
+	if fc.inbox == nil {
+		t.Fatal("Register must hand the connector the bot inbox")
+	}
+	ctx := context.Background()
+	item := connectors.BotInboxItem{ID: "lark:om_1", Platform: event.PlatformLark, ChatID: "lark:oc_1", ChatType: event.ChatDM, Text: "hi"}
+	fc.inbox(ctx, item)
+	fc.inbox(ctx, item) // a redelivered event is filed once
+	res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+	if err != nil || len(res.Items) != 1 || res.LastSeq != res.Items[0].Seq {
+		t.Fatalf("inbox=%+v err=%v", res, err)
+	}
+
+	sent, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_1", Text: "**answer**", ReplyTo: "lark:om_1"})
+	if err != nil || sent.SentID != "lark:om_bot1" || len(fc.sent) != 1 {
+		t.Fatalf("sent=%+v err=%v", sent, err)
+	}
+	m, ok, err := d.store.MessageByID(ctx, "lark:om_bot1")
+	if err != nil || !ok {
+		t.Fatalf("archived: ok=%v err=%v", ok, err)
+	}
+	if m.Sender.IsSelf || m.Sender.PlatformUserID != "ou_bot" || m.Text != "**answer**" {
+		t.Fatalf("a bot's message is the bot's, not the user's: %+v", m.Sender)
+	}
+
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_1", Text: "card", Card: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BotEdit(ctx, "lark:om_bot1", "card, updated"); err != nil {
+		t.Fatal(err)
+	}
+
+	d.Register(&fakeConnector{name: event.PlatformWhatsApp})
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "whatsapp:1", Text: "x"}); !errors.Is(err, connectors.ErrNoBot) {
+		t.Fatalf("a platform without a bot: %v", err)
+	}
+	if _, err := d.BotInbox(ctx, "nope", 0, 10); !errors.Is(err, connectors.ErrNoConnector) {
+		t.Fatalf("an unknown platform: %v", err)
+	}
+}
