@@ -1,0 +1,16 @@
+# Security updates for Go modules and pinned GitHub Actions. whatsmeow has its
+# own weekly workflow (it tracks a branch, not releases), so it is ignored here.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: go.mau.fi/whatsmeow
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

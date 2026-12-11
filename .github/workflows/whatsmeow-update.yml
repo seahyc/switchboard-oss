@@ -14,29 +14,38 @@ on:
     - cron: "0 2 * * 1" # Mondays 02:00 UTC
   workflow_dispatch: {}
 
+# Least privilege: the job that downloads and runs the new dependency's code
+# (go build/test) has a read-only token and keeps no git credentials, so a
+# compromised whatsmeow commit cannot push to this repository. Only the second
+# job, which runs no dependency code, can write.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: whatsmeow-update
   cancel-in-progress: false
 
 jobs:
-  update:
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       CGO_ENABLED: 0
-      BRANCH: deps/whatsmeow-latest
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      before: ${{ steps.bump.outputs.before }}
+      after: ${{ steps.bump.outputs.after }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
-      - uses: actions/setup-go@v5
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false # never restore a cache a previous run could have poisoned
       - name: Move whatsmeow to its latest commit
         id: bump
         run: |
@@ -55,11 +64,11 @@ jobs:
             echo "whatsmeow $before -> $after"
           fi
       # The updated go.mod may ask for a newer Go; set it up again from the new file.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         if: steps.bump.outputs.changed == 'true'
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - name: Test the update
         if: steps.bump.outputs.changed == 'true'
         run: |
@@ -67,24 +76,55 @@ jobs:
           go vet ./...
           go test ./...
           python3 scripts/test_package_licenses.py
-      - name: Open or refresh the pull request
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.bump.outputs.changed == 'true'
+        with:
+          name: go-module-files
+          path: |
+            go.mod
+            go.sum
+          if-no-files-found: error
+          retention-days: 1
+
+  pull-request:
+    needs: test
+    if: needs.test.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH: deps/whatsmeow-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-module-files
+          path: ${{ runner.temp }}/modfiles
+      # Only go.mod and go.sum come from the test job; nothing else it produced is used.
+      - name: Open or refresh the pull request
         env:
           GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ steps.bump.outputs.before }}
-          AFTER: ${{ steps.bump.outputs.after }}
+          BEFORE: ${{ needs.test.outputs.before }}
+          AFTER: ${{ needs.test.outputs.after }}
+          MODFILES: ${{ runner.temp }}/modfiles
         run: |
           set -euo pipefail
+          cp "$MODFILES/go.mod" "$MODFILES/go.sum" .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
           git add go.mod go.sum
           git commit -m "Update whatsmeow to $AFTER" \
-            -m "Weekly automatic update from $BEFORE. go build, go vet and go test passed on this tree."
+            -m "Weekly automatic update from $BEFORE. go build, go vet, go test and govulncheck passed on this tree."
           git push --force origin "$BRANCH"
           body="Weekly automatic update from \`$BEFORE\` to \`$AFTER\`.
 
-          \`go build\`, \`go vet\`, \`go test\` and the license packaging test passed on this tree before the branch was pushed. Pull requests opened by the workflow token do not start CI, so re-run CI from the Actions tab if branch protection needs a check on this commit.
+          \`go build\`, \`go vet\`, \`go test\`, govulncheck and the license packaging test passed on this tree before the branch was pushed. Pull requests opened by the workflow token do not start CI, so re-run CI from the Actions tab if branch protection needs a check on this commit.
 
           After merging, confirm WhatsApp reconnects on a real install (\`switchboard auth-status whatsapp --admin\`) before cutting a release."
           if gh pr view "$BRANCH" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
