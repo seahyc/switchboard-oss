@@ -67,4 +67,12 @@ func TestWorkerExtractsStoredAttachments(t *testing.T) {
 	if r, ok, _ := st.MediaTextByID(context.Background(), "telegram:v#0"); !ok || r.Status != store.TextUnsupported {
 		t.Fatalf("video = %+v %v", r, ok)
 	}
+	// Read one again at once, ahead of the queue.
+	r, err := w.ExtractNow(context.Background(), "telegram:n#0")
+	if err != nil || r.Status != store.TextDone || r.Chars == 0 {
+		t.Fatalf("extract now = %+v %v", r, err)
+	}
+	if _, err := w.ExtractNow(context.Background(), "nope#0"); err == nil {
+		t.Fatal("unknown media extracted")
+	}
 }

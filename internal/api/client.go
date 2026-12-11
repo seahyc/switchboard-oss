@@ -661,6 +661,19 @@ func (c *Client) MediaText(ctx context.Context, id string) (store.MediaTextRow, 
 	return out, c.get(ctx, "/media/"+url.PathEscape(id)+"/text", nil, &out)
 }
 
+// ExtractNow → POST /extract/now: read one attachment at once (administrator).
+// It waits for the parser: a long recording can take many minutes.
+func (c *Client) ExtractNow(ctx context.Context, id string) (store.MediaTextRow, error) {
+	var out store.MediaTextRow
+	slow := *c.http
+	slow.Timeout = repairTimeout
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/extract/now?"+url.Values{"id": {id}}.Encode(), nil)
+	if err != nil {
+		return out, err
+	}
+	return out, c.doWith(&slow, req, &out)
+}
+
 // ExtractStatus → GET /extract/status.
 func (c *Client) ExtractStatus(ctx context.Context) (map[string]any, error) {
 	var out map[string]any

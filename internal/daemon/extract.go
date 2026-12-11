@@ -34,6 +34,14 @@ func (d *Daemon) ExtractStatus(ctx context.Context) (any, error) {
 	return out, nil
 }
 
+// ExtractNow reads one attachment at once, ahead of the queue.
+func (d *Daemon) ExtractNow(ctx context.Context, id string) (any, error) {
+	if d.extract == nil {
+		return nil, fmt.Errorf("extraction is off (-extract)")
+	}
+	return d.extract.ExtractNow(ctx, id)
+}
+
 // docFetcher reads documents linked from messages through the connectors that
 // can: Google Drive (any connected account) and Lark (the user's token).
 type docFetcher struct {

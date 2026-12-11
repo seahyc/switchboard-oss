@@ -99,6 +99,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /media/{id}/meta", s.handleMediaMeta)
 	s.mux.HandleFunc("GET /media/{id}/text", s.handleMediaText)
 	s.mux.HandleFunc("GET /extract/status", s.handleExtractStatus)
+	s.mux.HandleFunc("POST /extract/now", s.handleExtractNow)
 	s.mux.HandleFunc("GET /media/{id}", s.handleMediaStream)
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 	s.mux.HandleFunc("GET /feed", s.handleFeed)
@@ -922,6 +923,25 @@ func (s *Server) handleExtractStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, st)
+}
+
+// handleExtractNow reads one attachment at once (administrator: it spends CPU
+// and may fetch evicted bytes again).
+func (s *Server) handleExtractNow(w http.ResponseWriter, r *http.Request) {
+	en, ok := s.be.(interface {
+		ExtractNow(context.Context, string) (any, error)
+	})
+	id := r.URL.Query().Get("id")
+	if !ok || id == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("id required, and extraction must be on"))
+		return
+	}
+	res, err := en.ExtractNow(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, res)
 }
 
 func (s *Server) handleMediaStream(w http.ResponseWriter, r *http.Request) {
