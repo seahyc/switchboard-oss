@@ -47,6 +47,7 @@ func main() {
 	var (
 		apiTokenFile    = flag.String("api-token-file", filepath.Join(api.DefaultStateDir(), "api.token"), "private administrative credential file; generated when missing")
 		readTokenFile   = flag.String("read-token-file", "", "private read-only API credential file; generated when missing (default: read.token beside -api-token-file). The CLI and MCP adapter present this credential unless asked for the administrator one")
+		readUnredacted  = flag.Bool("read-unredacted", false, "show one-time codes, card numbers and NRIC/FINs to the read credential (redacted by default)")
 		allowOutbound   = flag.Bool("allow-outbound", false, "enable outbound actions for administrative clients; callers must approve each send")
 		outboundAllow   = flag.String("outbound-allow-file", "", "private file listing the only recipients outbound actions may reach, one chat id or <platform>:* per line (default: every recipient)")
 		outboundPerMin  = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
@@ -278,7 +279,7 @@ func main() {
 		DBPath:              *dbPath,
 		BotAllow:            botAllow,
 		BotGroupWindow:      *botGroupWindow,
-		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound, Subscribers: subscribers},
+		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
 		SelfIDs:             splitNonEmpty(*selfIDs),
 		GBrain:              gb,
 		QRDir:               *qrDir,
