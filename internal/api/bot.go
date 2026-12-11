@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/store"
@@ -24,6 +25,7 @@ import (
 //	POST /bot/edit   {message_id, text}   replaces the Markdown of a card the bot sent
 //	POST /bot/react  {message_id, emoji}
 //	POST /bot/file   multipart: chat_id, reply_to?, in_thread?, key?, file (its filename is the name shown)
+//	POST /bot/request {message_id, decision: "approve"|"reject"}   the owner's decision on a request
 //
 // The bot credential (-bot-token-file) may call only these and /capabilities.
 
@@ -40,6 +42,25 @@ type BotBackend interface {
 // BotFileBackend is what POST /bot/file needs. A backend without it answers 501.
 type BotFileBackend interface {
 	BotSendFile(ctx context.Context, req connectors.BotFileRequest) (connectors.BotSent, error)
+}
+
+// BotRequestBackend is what POST /bot/request needs: the owner's decision on a
+// request (a bot inbox entry of class needs_approval). It returns how long an
+// approval keeps the request open. A backend without it answers 501.
+type BotRequestBackend interface {
+	BotDecide(ctx context.Context, msgID, decision string) (time.Time, error)
+}
+
+// BotRequestBody is the POST /bot/request request.
+type BotRequestBody struct {
+	MessageID string `json:"message_id"`
+	Decision  string `json:"decision"`
+}
+
+// BotRequestResult is the POST /bot/request response.
+type BotRequestResult struct {
+	OK        bool   `json:"ok"`
+	OpenUntil string `json:"open_until,omitempty"`
 }
 
 // MaxBotFile is the largest file POST /bot/file takes (Lark's limit for files).
@@ -63,6 +84,8 @@ type BotSendBody struct {
 	ReplyTo  string `json:"reply_to,omitempty"`
 	InThread bool   `json:"in_thread,omitempty"`
 	Key      string `json:"key,omitempty"`
+	// AckFor acknowledges a request (see connectors.BotSendRequest.AckFor).
+	AckFor string `json:"ack_for,omitempty"`
 }
 
 // BotEditBody is the POST /bot/edit request.
@@ -88,6 +111,41 @@ func (s *Server) botRoutes() {
 	s.mux.HandleFunc("POST /bot/edit", s.handleBotEdit)
 	s.mux.HandleFunc("POST /bot/react", s.handleBotReact)
 	s.mux.HandleFunc("POST /bot/file", s.handleBotFile)
+	s.mux.HandleFunc("POST /bot/request", s.handleBotRequest)
+}
+
+func (s *Server) handleBotRequest(w http.ResponseWriter, r *http.Request) {
+	rb, ok := s.be.(BotRequestBackend)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, errors.New("bot requests are not supported by this daemon"))
+		return
+	}
+	var body BotRequestBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	decision := ""
+	switch body.Decision {
+	case "approve":
+		decision = store.BotRequestApproved
+	case "reject":
+		decision = store.BotRequestRejected
+	}
+	if strings.TrimSpace(body.MessageID) == "" || decision == "" {
+		writeErr(w, http.StatusBadRequest, errors.New(`message_id and decision ("approve" or "reject") required`))
+		return
+	}
+	until, err := rb.BotDecide(r.Context(), body.MessageID, decision)
+	if err != nil {
+		writeErr(w, botStatus(err), err)
+		return
+	}
+	res := BotRequestResult{OK: true}
+	if !until.IsZero() {
+		res.OpenUntil = until.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, res)
 }
 
 func (s *Server) bot(w http.ResponseWriter) (BotBackend, bool) {
@@ -103,6 +161,9 @@ func (s *Server) bot(w http.ResponseWriter) (BotBackend, bool) {
 func botStatus(err error) int {
 	if errors.Is(err, connectors.ErrBotNotAllowed) {
 		return http.StatusForbidden
+	}
+	if errors.Is(err, connectors.ErrBotRateLimited) {
+		return http.StatusTooManyRequests
 	}
 	if errors.Is(err, connectors.ErrNoConnector) || errors.Is(err, connectors.ErrNoBot) {
 		return http.StatusBadRequest
@@ -181,7 +242,7 @@ func (s *Server) handleBotSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sent, err := bb.BotSend(r.Context(), connectors.BotSendRequest{
-		ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key,
+		ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key, AckFor: body.AckFor,
 	})
 	if err != nil {
 		writeErr(w, botStatus(err), err)

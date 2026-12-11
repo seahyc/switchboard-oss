@@ -101,8 +101,55 @@ func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV
 		c.log.Warn("lark bot identity unknown; group mentions are not recognised", "err", err)
 	}
 	if item, ok := botInboxItem(ev, bot.ID, bot.Name); ok {
+		c.nameBotInboxItem(ctx, &item)
 		sink(ctx, item)
 	}
+}
+
+// botNameTimeout bounds the name lookups of one bot inbox message.
+const botNameTimeout = 3 * time.Second
+
+// nameBotInboxItem fills the sender's and the group's names when Lark gives
+// them, so whoever reads the inbox (an owner approving a request from someone
+// new, say) sees who asked and where. Best effort: a failed lookup leaves
+// them empty.
+func (c *Connector) nameBotInboxItem(ctx context.Context, item *connectors.BotInboxItem) {
+	ctx, cancel := context.WithTimeout(ctx, botNameTimeout)
+	defer cancel()
+	if item.SenderName == "" && item.SenderID != "" {
+		if p, ok, err := c.Enricher().EnrichOne(ctx, item.SenderID); err == nil && ok {
+			item.SenderName = p.DisplayName
+		}
+	}
+	if item.ChatType == event.ChatGroup {
+		item.ChatName = c.botChatName(ctx, stripPrefix(item.ChatID))
+	}
+}
+
+// botChatName is a group's name, looked up as the bot (a member of it) and
+// cached; empty when Lark does not give it.
+func (c *Connector) botChatName(ctx context.Context, rawChatID string) string {
+	c.mu.Lock()
+	name, ok := c.botChatNames[rawChatID]
+	c.mu.Unlock()
+	if ok {
+		return name
+	}
+	resp, err := c.client.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(rawChatID).Build())
+	if err != nil || resp == nil || !resp.Success() || resp.Data == nil {
+		return ""
+	}
+	name = deref(resp.Data.Name)
+	c.mu.Lock()
+	if c.botChatNames == nil {
+		c.botChatNames = map[string]string{}
+	}
+	if len(c.botChatNames) > 1000 {
+		c.botChatNames = map[string]string{}
+	}
+	c.botChatNames[rawChatID] = name
+	c.mu.Unlock()
+	return name
 }
 
 // botInboxItem builds the inbox item for a live message, or false when the

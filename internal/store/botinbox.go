@@ -31,7 +31,14 @@ const botInboxKeep = 14 * 24 * time.Hour
 type BotInboxEntry struct {
 	Seq  int64           `json:"seq"`
 	Item json.RawMessage `json:"item"`
+	// Class is ClassNeedsApproval for a message from someone not on the allow
+	// list (BotFrom.Requests); empty otherwise.
+	Class string `json:"class,omitempty"`
 }
+
+// ClassNeedsApproval marks a bot inbox entry from someone the bot does not
+// serve on its own: a request its owner has to approve first.
+const ClassNeedsApproval = "needs_approval"
 
 // AppendBotInbox stores an addressed message once (by event id). It returns
 // false when the message was already there.
@@ -75,13 +82,13 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 		return nil, 0, fmt.Errorf("bot inbox: last seq: %w", err)
 	}
 	entries := []BotInboxEntry{}
-	if after < 0 || (from.Senders != nil && len(from.Senders) == 0) {
+	if after < 0 || (from.Senders != nil && len(from.Senders) == 0 && !from.Requests) {
 		return entries, last, nil
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query := `SELECT seq, item FROM bot_inbox WHERE platform = ? AND seq > ?`
+	query := `SELECT seq, item, '' FROM bot_inbox WHERE platform = ? AND seq > ?`
 	args := []any{platform, after}
 	if from.Senders != nil {
 		types := `json_extract(item, '$.chat_type') = 'dm'`
@@ -89,8 +96,16 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 			types = `json_extract(item, '$.chat_type') IN ('dm', 'group')`
 		}
 		cond, condArgs := sendersCond(from.Senders)
-		query += ` AND ` + types + ` AND ` + cond
-		args = append(args, condArgs...)
+		if from.Requests {
+			// Everyone else's direct messages and group @mentions, marked.
+			query = `SELECT seq, item, CASE WHEN ` + cond + ` THEN '' ELSE '` + ClassNeedsApproval + `' END FROM bot_inbox WHERE platform = ? AND seq > ?`
+			args = append(append([]any{}, condArgs...), platform, after)
+			query += ` AND ((` + types + ` AND ` + cond + `) OR (json_extract(item, '$.chat_type') IN ('dm', 'group') AND NOT ` + cond + `))`
+			args = append(append(args, condArgs...), condArgs...)
+		} else {
+			query += ` AND ` + types + ` AND ` + cond
+			args = append(args, condArgs...)
+		}
 	}
 	query += ` ORDER BY seq LIMIT ?`
 	args = append(args, limit)
@@ -102,7 +117,7 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 	for rows.Next() {
 		var e BotInboxEntry
 		var item string
-		if err := rows.Scan(&e.Seq, &item); err != nil {
+		if err := rows.Scan(&e.Seq, &item, &e.Class); err != nil {
 			return nil, 0, fmt.Errorf("bot inbox: scan: %w", err)
 		}
 		e.Item = json.RawMessage(item)
@@ -118,10 +133,16 @@ type BotFrom struct {
 	// Groups also shows their group messages that mention the bot, not only
 	// their direct messages.
 	Groups bool
+	// Requests also shows everyone else's direct messages to the bot and group
+	// messages that mention it, with Class ClassNeedsApproval.
+	Requests bool
 }
 
 // sendersCond is the SQL condition "sent by one of senders" over bot_inbox.item.
 func sendersCond(senders []string) (string, []any) {
+	if len(senders) == 0 {
+		return `0`, nil
+	}
 	args := []any{}
 	marks := make([]string, 0, len(senders))
 	for _, s := range senders {

@@ -116,6 +116,7 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 | `POST /bot/send` with `card: true` | Sends `text` (Markdown) as a card the bot can edit later, for a message that shows progress. |
 | `POST /bot/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
 | `POST /bot/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
+| `POST /bot/request` | `{message_id, decision}`: the owner's decision (`approve` or `reject`) on a request from someone off the allow list (see below). |
 | `POST /bot/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
 
 Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
@@ -139,6 +140,22 @@ To serve them in group chats too, add `-bot-group-window` (`24h`, say). Then:
   refused like any other chat.
 
 Without the window (the default) only direct chats are served.
+
+To take requests from everyone else for the bot's owner to approve, add `-bot-request-window` (`2h`, say). Then:
+
+- `GET /bot/inbox` also returns anyone else's direct messages to the bot and group messages that @mention it, with
+  `"class": "needs_approval"` on the entry. A mention of everyone (@all) is not a mention of the bot and stays out.
+  The item carries `sender_name` and, for a group, `chat_name` when Lark gives them.
+- Before the owner decides, `POST /bot/send` with `ack_for` set to the request's message id posts one short note
+  (500 bytes at most, not a card) in reply to it: `reply_to` must be that message. A second one is refused (`429`), and
+  so is one past `-bot-request-chat-acks` (default 3) requests acknowledged in that chat, or
+  `-bot-request-daily-acks` (default 20) in all chats, in the last 24 hours.
+- `POST /bot/request` `{message_id, decision}` records the owner's decision, once: `"approve"` lets the bot reply to that
+  request (`reply_to` it, in its thread with `in_thread`) and react and edit in its chat for the window, and answers
+  `open_until`; `"reject"` lets it post one closing note with `ack_for`. Nothing else reaches that chat.
+
+Switchboard does not ask the owner: the agent that reads the inbox does, and calls `/bot/request` with the answer. Keep
+the bot credential away from anything the request's author could steer.
 
 Without the file the bot can post in any chat it is in, and the inbox shows everyone; deciding whom the agent obeys is
 then the agent's job alone. Set it whenever the agent's sandbox could leak the bot credential.

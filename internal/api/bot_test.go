@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/store"
@@ -28,6 +29,8 @@ func TestSecureHandlerBotCredential(t *testing.T) {
 		{"bot edits its card", "POST", "/bot/edit", "bot", 204},
 		{"bot sends a file as the bot", "POST", "/bot/file", "bot", 204},
 		{"reader cannot send a file as the bot", "POST", "/bot/file", "reader", 403},
+		{"bot records a decision on a request", "POST", "/bot/request", "bot", 204},
+		{"reader cannot decide a request", "POST", "/bot/request", "reader", 403},
 		{"reader cannot edit as the bot", "POST", "/bot/edit", "reader", 403},
 		{"bot cannot read the archive", "GET", "/read", "bot", 403},
 		{"bot cannot search", "GET", "/search?q=x", "bot", 403},
@@ -255,5 +258,55 @@ func TestBotEndpointsWithoutBotBackend(t *testing.T) {
 func TestBotStatusRefusesWhatTheAllowListForbids(t *testing.T) {
 	if got := botStatus(fmt.Errorf("%w: chat x", connectors.ErrBotNotAllowed)); got != http.StatusForbidden {
 		t.Fatalf("status = %d", got)
+	}
+}
+
+type fakeRequestBot struct {
+	fakeBot
+	decided string
+}
+
+func (f *fakeRequestBot) BotDecide(_ context.Context, msgID, decision string) (time.Time, error) {
+	f.decided = msgID + "=" + decision
+	if f.err != nil {
+		return time.Time{}, f.err
+	}
+	if decision == store.BotRequestApproved {
+		return time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), nil
+	}
+	return time.Time{}, nil
+}
+
+func TestBotRequestEndpoint(t *testing.T) {
+	be := &fakeRequestBot{}
+	srv := NewServer(be, NewHub()).Handler()
+	call := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest("POST", "/bot/request", strings.NewReader(body)))
+		return w
+	}
+	if w := call(`{"message_id":"lark:om_1","decision":"approve"}`); w.Code != 200 || be.decided != "lark:om_1=approved" || !strings.Contains(w.Body.String(), "2030-01-01") {
+		t.Fatalf("approve: %d %s %q", w.Code, w.Body.String(), be.decided)
+	}
+	if w := call(`{"message_id":"lark:om_2","decision":"reject"}`); w.Code != 200 || be.decided != "lark:om_2=rejected" || strings.Contains(w.Body.String(), "open_until") {
+		t.Fatalf("reject: %d %s", w.Code, w.Body.String())
+	}
+	for _, bad := range []string{`{"message_id":"lark:om_1"}`, `{"decision":"approve"}`, `{"message_id":"lark:om_1","decision":"maybe"}`} {
+		if w := call(bad); w.Code != 400 {
+			t.Fatalf("%s: %d", bad, w.Code)
+		}
+	}
+	be.err = connectors.ErrBotNotAllowed
+	if w := call(`{"message_id":"lark:om_1","decision":"approve"}`); w.Code != 403 {
+		t.Fatalf("refused: %d", w.Code)
+	}
+	be.err = connectors.ErrBotRateLimited
+	if w := call(`{"message_id":"lark:om_1","decision":"approve"}`); w.Code != 429 {
+		t.Fatalf("rate limited: %d", w.Code)
+	}
+	w := httptest.NewRecorder()
+	NewServer(&fakeBot{}, NewHub()).Handler().ServeHTTP(w, httptest.NewRequest("POST", "/bot/request", strings.NewReader(`{"message_id":"x","decision":"approve"}`)))
+	if w.Code != 501 {
+		t.Fatalf("a backend without requests: %d", w.Code)
 	}
 }
