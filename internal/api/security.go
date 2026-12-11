@@ -35,6 +35,10 @@ type Policy struct {
 	// events of its accounts, platforms and chats, through the endpoints that
 	// apply a scope, and nothing else.
 	Subscribers []Subscriber
+	// ShowSensitiveToReaders turns off the read credential's redaction of
+	// one-time codes, card numbers and NRIC/FINs (see redact.go). Off by
+	// default: the zero Policy redacts.
+	ShowSensitiveToReaders bool
 }
 
 // Capabilities is what GET /capabilities reports for the presented credential.
@@ -142,7 +146,11 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		reader := admin || tokenEqual(credential, policy.ReadToken)
 		if !(reader || botCred) && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			if sub, ok := matchSubscriber(credential, policy.Subscribers); ok {
-				serveScoped(w, r, next, sub)
+				h := next
+				if !policy.ShowSensitiveToReaders {
+					h = redacted(next) // a subscriber is a reader too
+				}
+				serveScoped(w, r, h, sub)
 				return
 			}
 		}
@@ -199,6 +207,10 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 				http.Error(w, "outbound rate cap reached", http.StatusTooManyRequests)
 				return
 			}
+		}
+		if !admin && !policy.ShowSensitiveToReaders {
+			serveRedacted(w, r, next)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
