@@ -3,6 +3,8 @@ package connectors
 import (
 	"context"
 	"errors"
+
+	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
 // ErrNoBot is returned when a platform's connector has no bot of its own.
@@ -133,4 +135,11 @@ type BotMessenger interface {
 	BotReact(ctx context.Context, msgID, emoji string) error
 	// BotIdentity reports the bot's id and name.
 	BotIdentity(ctx context.Context) (BotIdentity, error)
+}
+
+// BotInboxView is a bot connector that can tell, from the archive, whether a
+// message its bot account saw addresses the bot, and give its inbox item:
+// GET /bot/inbox is then a view of the bot account's feed.
+type BotInboxView interface {
+	BotInboxItemFromArchive(ctx context.Context, m event.Message) (BotInboxItem, bool)
 }

@@ -58,6 +58,35 @@ type Account struct {
 	StateFile       string   `json:"state_file,omitempty"`       // gmail, gdrive: cursor file (default <state dir>/<platform>-<address>.json); telegram, whatsapp: the session
 	Files           []string `json:"files,omitempty"`            // gdrive: file ids always watched
 	ConfigDir       string   `json:"config_dir,omitempty"`       // lark: the app's config dir
+
+	// Sending as the account (POST /accounts/<account>/send…, for a subscriber
+	// whose send_as lists it): only a bot (kind bot) or an account that is not
+	// the user's (owner false). AllowFile is who it may write to: for a bot,
+	// the people it serves (<platform>:<user id> per line, as -bot-allow-file,
+	// which applies when this is empty); for any other account, the chat ids it
+	// may write in (required). RatePerMinute and RatePerDay cap its sends
+	// (defaults 30 and 1000; 0 = no cap).
+	AllowFile     string `json:"allow_file,omitempty"`
+	RatePerMinute *int   `json:"rate_per_min,omitempty"`
+	RatePerDay    *int   `json:"rate_per_day,omitempty"`
+}
+
+// Default caps on sending as an account.
+const (
+	DefaultRatePerMinute = 30
+	DefaultRatePerDay    = 1000
+)
+
+// Rates are the account's send caps per minute and per day.
+func (a Account) Rates() (perMinute, perDay int) {
+	perMinute, perDay = DefaultRatePerMinute, DefaultRatePerDay
+	if a.RatePerMinute != nil {
+		perMinute = *a.RatePerMinute
+	}
+	if a.RatePerDay != nil {
+		perDay = *a.RatePerDay
+	}
+	return perMinute, perDay
 }
 
 // IsOwner reports whether the account is the user's own.
@@ -156,6 +185,15 @@ func Parse(b []byte) ([]Account, error) {
 			}
 		default:
 			return nil, fmt.Errorf("%s: platform %q is not supported in the accounts file", where, a.Platform)
+		}
+		if a.AllowFile != "" && !filepath.IsAbs(a.AllowFile) {
+			return nil, fmt.Errorf("%s: allow_file must be absolute", where)
+		}
+		if (a.RatePerMinute != nil && *a.RatePerMinute < 0) || (a.RatePerDay != nil && *a.RatePerDay < 0) {
+			return nil, fmt.Errorf("%s: rate caps must not be negative", where)
+		}
+		if a.IsOwner() && (a.AllowFile != "" || a.RatePerMinute != nil || a.RatePerDay != nil) {
+			return nil, fmt.Errorf("%s: allow_file and rates are for an account a bot sends as (kind bot, or owner false)", where)
 		}
 		if a.Platform != "lark" && a.Kind == KindBot {
 			return nil, fmt.Errorf("%s: kind bot is a Lark app's bot; a bot's own mailbox is kind user with owner false", where)

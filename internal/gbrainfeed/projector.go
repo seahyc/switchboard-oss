@@ -97,6 +97,11 @@ type Aliases struct {
 	Phone       string
 	Handle      string
 	DisplayName string
+	// PersonKey is the platform's own key for the person across its apps or
+	// accounts, when a user id is per app: Lark's union_id ("lark_union:on_…"),
+	// else its user_id ("lark_user:…"). Two identities with the same key are
+	// one person.
+	PersonKey string
 }
 
 // Enricher lazily recovers alias signals (email/phone/handle) for identities a
@@ -118,7 +123,8 @@ type identity struct {
 	Phone       string
 	Email       string
 	IsSelf      bool
-	FromContact bool // sourced from the address book (coverage), not just a sender
+	PersonKey   string // the platform's cross-app key for the person (Aliases.PersonKey)
+	FromContact bool   // sourced from the address book (coverage), not just a sender
 	// follow carries #49 follow-classify signals from a Sub=="follow" social_activity
 	// event, so the node type/category is RE-DERIVED at projection time (durable-by-
 	// construction; node_type is not persisted). nil for every non-follow identity.
@@ -694,6 +700,9 @@ func (p *Projector) enrich(ctx context.Context, id identity) identity {
 	if id.Names.Display == "" {
 		id.Names.Display = a.DisplayName
 	}
+	if id.PersonKey == "" {
+		id.PersonKey = a.PersonKey
+	}
 	if id.Names.Username == "" {
 		id.Names.Username = a.Handle
 	}
@@ -913,6 +922,10 @@ func strongSignals(id identity) []string {
 	}
 	if id.Email != "" {
 		out = append(out, "email:"+id.Email)
+	}
+	if id.PersonKey != "" {
+		// The same person under two apps' ids (Lark open_ids differ per app).
+		out = append(out, "person:"+id.PersonKey)
 	}
 	return out
 }

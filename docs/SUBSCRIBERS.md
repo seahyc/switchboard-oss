@@ -104,8 +104,19 @@ that is not marked `"owner": true` loses them, whatever its `accounts` say:
 | `GET /media/{id}`, `GET /media/{id}/meta` | 404 unless the attachment's message is in scope |
 | `GET /accounts` | only its accounts |
 
+A subscriber whose entry has `send_as` may also send as those accounts:
+`POST /accounts/<account>/send|edit|react|file` (bodies as `/bot/send`,
+`/bot/edit`, `/bot/react`, `/bot/file`; no `ack_for`). The daemon allows only an
+account a bot may send as, a bot account or one that is not the user's, with
+that account's allow list and caps (see [ACCOUNTS.md](ACCOUNTS.md)). Never the
+user's own accounts.
+
+```json
+{"name": "chris", "token_sha256": "…", "scope": {"accounts": ["lark:*"]}, "send_as": ["lark:ou_…"]}
+```
+
 Every other endpoint answers 403 for a subscriber, including the core network,
-SQL, coverage, administration, sends and the bot endpoints. It stays 403 until
+SQL, coverage, administration, sends as the user and the bot endpoints. It stays 403 until
 that endpoint applies a scope. `/query-sql` stays administrator and read
 credential only: arbitrary SQL cannot be scoped.
 

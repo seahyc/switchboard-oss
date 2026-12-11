@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
@@ -41,6 +42,10 @@ type Subscriber struct {
 	// broker's grants: a lane's read credential, which must neither edit
 	// watchers nor spend decision budget. Absent: allowed.
 	Watch *bool `json:"watch,omitempty"`
+	// SendAs lists the accounts this subscriber may send as
+	// (POST /accounts/<account>/send|edit|react|file, sendas.go): exact
+	// account ids. The daemon allows only accounts a bot may send as.
+	SendAs []string `json:"send_as,omitempty"`
 }
 
 // watchAllowed reports whether the subscriber may use watchers and models.
@@ -104,6 +109,11 @@ func ParseSubscribers(b []byte) ([]Subscriber, error) {
 		for _, pat := range s.ContextFiles {
 			if _, err := path.Match(pat, ""); err != nil || pat == "" || strings.HasPrefix(pat, "/") || strings.Contains(pat, "..") {
 				return nil, fmt.Errorf("subscribers[%d] %s: context_files %q: a relative path pattern", i, s.Name, pat)
+			}
+		}
+		for _, a := range s.SendAs {
+			if p, id, ok := strings.Cut(a, ":"); !ok || p == "" || id == "" || strings.ContainsAny(a, "*/ ") {
+				return nil, fmt.Errorf("subscribers[%d] %s: send_as %q: an exact account id, <platform>:<id>", i, s.Name, a)
 			}
 		}
 	}
@@ -176,6 +186,21 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 		scope := sub.Scope
 		scope.ExcludeAccounts, scope.ExcludeDMAccounts = nil, nil
 		writeJSON(w, Capabilities{Role: RoleScoped, Subscriber: sub.Name, Scope: &scope, OwnerOnlyHidden: !sub.Owner})
+		return
+	}
+	if account, action, ok := sendAsPath(r); ok {
+		if !slices.Contains(sub.SendAs, account) {
+			http.Error(w, "this subscriber may not send as "+account+" (send_as)", http.StatusForbidden)
+			return
+		}
+		limit := int64(1 << 20)
+		if action == "file" {
+			limit = MaxBotFile + 1<<20
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		scope := sub.Scope
+		ctx := withSendAs(withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope}), sub.SendAs)
+		next.ServeHTTP(w, r.WithContext(ctx))
 		return
 	}
 	if !scopedPath(r) || (watchPath(r) && !sub.watchAllowed()) {

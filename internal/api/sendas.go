@@ -1,0 +1,208 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/seahyc/switchboard-oss/internal/connectors"
+)
+
+// Sending as an account (design §7). A bot sends as its own accounts, never as
+// the user:
+//
+//	POST /accounts/<account>/send   {chat_id, text, plain?, card?, reply_to?, in_thread?, key?}
+//	POST /accounts/<account>/edit   {message_id, text}
+//	POST /accounts/<account>/react  {chat_id?, message_id, emoji}
+//	POST /accounts/<account>/file   multipart: chat_id, reply_to?, in_thread?, key?, file
+//
+// <account> is an account id as GET /accounts and the feed name it
+// ("lark:ou_…"). A subscriber credential may call these only for accounts its
+// send_as lists; the administrator credential for any. The daemon then allows
+// only an account a bot may send as (a bot account, or one that is not the
+// user's own) and applies that account's recipient allow list and caps. The
+// /bot/* endpoints stay as the alias for the Lark app's bot.
+
+// SendAsBackend is what the /accounts/<account>/… actions need.
+type SendAsBackend interface {
+	SendAs(ctx context.Context, account string, req connectors.BotSendRequest) (connectors.BotSent, error)
+	EditAs(ctx context.Context, account, msgID, text string) error
+	ReactAs(ctx context.Context, account, chatID, msgID, emoji string) error
+	SendFileAs(ctx context.Context, account string, req connectors.BotFileRequest) (connectors.BotSent, error)
+}
+
+// sendAsActions are the actions under /accounts/<account>/.
+var sendAsActions = []string{"send", "edit", "react", "file"}
+
+// sendAsPath names the account and action of a send-as request.
+func sendAsPath(r *http.Request) (account, action string, ok bool) {
+	if r.Method != http.MethodPost {
+		return "", "", false
+	}
+	rest, found := strings.CutPrefix(r.URL.Path, "/accounts/")
+	if !found {
+		return "", "", false
+	}
+	i := strings.LastIndexByte(rest, '/')
+	if i <= 0 {
+		return "", "", false
+	}
+	account, action = rest[:i], rest[i+1:]
+	if strings.Contains(account, "/") || !slices.Contains(sendAsActions, action) {
+		return "", "", false
+	}
+	return account, action, true
+}
+
+type sendAsKey struct{}
+
+// withSendAs records the accounts the caller may send as (nil: any).
+func withSendAs(ctx context.Context, accounts []string) context.Context {
+	return context.WithValue(ctx, sendAsKey{}, accounts)
+}
+
+// maySendAs reports whether the request's caller may send as account.
+func maySendAs(r *http.Request, account string) bool {
+	v := r.Context().Value(sendAsKey{})
+	if v == nil {
+		return principalOf(r).Name != RoleRead // admin, or an in-process caller
+	}
+	return slices.Contains(v.([]string), account)
+}
+
+func (s *Server) sendAsRoutes() {
+	for _, action := range sendAsActions {
+		s.mux.HandleFunc("POST /accounts/{account}/"+action, s.handleSendAs)
+	}
+}
+
+func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
+	be, ok := s.be.(SendAsBackend)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, errors.New("sending as an account is not supported by this daemon"))
+		return
+	}
+	account, action, ok := sendAsPath(r)
+	if !ok || account != r.PathValue("account") {
+		writeErr(w, http.StatusNotFound, errors.New("unknown action"))
+		return
+	}
+	if !maySendAs(r, account) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("this credential may not send as %s (send_as)", account))
+		return
+	}
+	ctx := r.Context()
+	switch action {
+	case "send":
+		var body BotSendBody
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		switch {
+		case strings.TrimSpace(body.ChatID) == "" || strings.TrimSpace(body.Text) == "":
+			writeErr(w, http.StatusBadRequest, errors.New("chat_id and text required"))
+			return
+		case len(body.Text) > maxBotText:
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("text longer than %d bytes; split it", maxBotText))
+			return
+		case body.InThread && body.ReplyTo == "":
+			writeErr(w, http.StatusBadRequest, errors.New("in_thread needs reply_to"))
+			return
+		case body.AckFor != "":
+			writeErr(w, http.StatusBadRequest, errors.New("ack_for is for /bot/send"))
+			return
+		}
+		sent, err := be.SendAs(ctx, account, connectors.BotSendRequest{
+			ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key,
+		})
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, sent)
+	case "edit":
+		var body BotEditBody
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if body.MessageID == "" || strings.TrimSpace(body.Text) == "" || len(body.Text) > maxBotText {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("message_id and text (at most %d bytes) required", maxBotText))
+			return
+		}
+		if err := be.EditAs(ctx, account, body.MessageID, body.Text); err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, OKResult{OK: true})
+	case "react":
+		var body BotReactBody
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if body.MessageID == "" || body.Emoji == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("message_id and emoji required"))
+			return
+		}
+		if err := be.ReactAs(ctx, account, body.ChatID, body.MessageID, body.Emoji); err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, OKResult{OK: true})
+	case "file":
+		req, err := botFileRequest(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		sent, err := be.SendFileAs(ctx, account, req)
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, sent)
+	}
+}
+
+// botFileRequest reads a multipart file send (as POST /bot/file takes it).
+func botFileRequest(r *http.Request) (connectors.BotFileRequest, error) {
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		return connectors.BotFileRequest{}, fmt.Errorf("multipart form: %w", err)
+	}
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return connectors.BotFileRequest{}, fmt.Errorf("file: %w", err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, MaxBotFile+1))
+	if err != nil {
+		return connectors.BotFileRequest{}, fmt.Errorf("file: %w", err)
+	}
+	req := connectors.BotFileRequest{
+		ChatID:   r.FormValue("chat_id"),
+		ReplyTo:  r.FormValue("reply_to"),
+		InThread: r.FormValue("in_thread") == "true" || r.FormValue("in_thread") == "1",
+		Key:      r.FormValue("key"),
+		Name:     filepath.Base(header.Filename),
+		Data:     data,
+	}
+	switch {
+	case strings.TrimSpace(req.ChatID) == "":
+		return req, errors.New("chat_id required")
+	case len(data) == 0 || len(data) > MaxBotFile:
+		return req, fmt.Errorf("file empty or larger than %d bytes", MaxBotFile)
+	case req.Name == "" || req.Name == "." || req.Name == "/":
+		return req, errors.New("file name required")
+	case req.InThread && req.ReplyTo == "":
+		return req, errors.New("in_thread needs reply_to")
+	}
+	return req, nil
+}

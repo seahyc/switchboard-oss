@@ -43,7 +43,11 @@ func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, lim
 	if _, err := d.botOf(platform); err != nil {
 		return api.BotInboxResult{}, err
 	}
-	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0, Requests: d.requestsOn()})
+	from := store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0, Requests: d.requestsOn()}
+	if view, account, botID, ok := d.botViewAccount(platform); ok {
+		return d.botInboxView(ctx, platform, view, account, botID, after, limit, from) // botview.go
+	}
+	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, from)
 	if err != nil {
 		return api.BotInboxResult{}, err
 	}
@@ -80,6 +84,7 @@ func (d *Daemon) BotSend(ctx context.Context, req connectors.BotSendRequest) (co
 			ID:         sent.SentID,
 			Platform:   platform,
 			ChatID:     req.ChatID,
+			AccountID:  botAccountOf(platform, bot),
 			Sender:     event.Sender{PlatformUserID: bot.ID, DisplayName: bot.Name},
 			TS:         now,
 			Kind:       botKind(req),
@@ -161,6 +166,7 @@ func (d *Daemon) BotSendFile(ctx context.Context, req connectors.BotFileRequest)
 			ID:          sent.SentID,
 			Platform:    platform,
 			ChatID:      req.ChatID,
+			AccountID:   botAccountOf(platform, bot),
 			Sender:      event.Sender{PlatformUserID: bot.ID, DisplayName: bot.Name},
 			TS:          now,
 			Kind:        event.KindMedia,

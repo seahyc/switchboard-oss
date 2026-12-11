@@ -108,6 +108,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /accounts", s.handleAccounts)
 	s.watchRoutes()
 	s.botRoutes()
+	s.sendAsRoutes()
 }
 
 func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
