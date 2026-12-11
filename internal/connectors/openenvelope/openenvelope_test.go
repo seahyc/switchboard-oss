@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -217,5 +218,19 @@ func TestCursorStaysUntilEventsAreStored(t *testing.T) {
 	// Stored now: read again from the first page, and the cursor moves.
 	if again := drain(t, c); len(again) != 4 || again[0].ID != got[0].ID || c.state.Cursor == "" {
 		t.Fatalf("retry: %d messages, cursor %q", len(again), c.state.Cursor)
+	}
+}
+
+func TestAPageThatNeverStoresIsGivenUpAfterStoreTries(t *testing.T) {
+	srv, _ := fakeServer(t, feed(), []string{"events"})
+	c, _ := newTest(t, srv.URL)
+	for i := 1; i < connectors.StoreTries; i++ {
+		if _, err := drainWith(c, errors.New("constraint failed")); err == nil || c.state.Cursor != "" {
+			t.Fatalf("try %d: err %v, cursor %q: held while it may still be stored", i, err, c.state.Cursor)
+		}
+	}
+	// The third try gives the first page up: the cursor moves past it (the next page, failing too, starts its own tries).
+	if _, err := drainWith(c, errors.New("constraint failed")); c.state.Cursor == "" {
+		t.Fatalf("after %d tries: err %v: the connector must move past the page", connectors.StoreTries, err)
 	}
 }

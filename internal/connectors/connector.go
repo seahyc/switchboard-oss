@@ -6,6 +6,9 @@ package connectors
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
@@ -93,4 +96,44 @@ func EmitStored(ctx context.Context, out chan<- event.Message, msgs []event.Mess
 		}
 	}
 	return first
+}
+
+// StoreTries is how many ticks in a row a connector holds its cursor for
+// events that fail to store before it gives them up and moves on.
+const StoreTries = 3
+
+// StoreRetry keeps a connector's cursor from being stuck for good behind an
+// event that can never be stored (a constraint error, say): a storing error
+// for the same position holds the cursor for StoreTries ticks, then the
+// position is given up, logged as an error, and the connector moves past it.
+// A passing error (a full disk) clears itself within those ticks.
+type StoreRetry struct {
+	mu    sync.Mutex
+	at    string
+	tries int
+}
+
+// Settle returns err while the position at may still be retried, and nil once
+// it has failed StoreTries times in a row (the caller then moves past it).
+func (r *StoreRetry) Settle(log *slog.Logger, connector, at string, err error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if err == nil {
+			r.at, r.tries = "", 0
+		}
+		return err
+	}
+	if r.at != at {
+		r.at, r.tries = at, 0
+	}
+	r.tries++
+	if r.tries < StoreTries {
+		return err
+	}
+	r.at, r.tries = "", 0
+	if log != nil {
+		log.Error(connector+": events failed to store "+fmt.Sprint(StoreTries)+" times; moving past them", "at", at, "err", err)
+	}
+	return nil
 }

@@ -84,6 +84,7 @@ type Connector struct {
 	log  *slog.Logger
 
 	mu        sync.Mutex
+	retry     connectors.StoreRetry
 	state     stateFile
 	connected bool
 	lastErr   error
@@ -249,7 +250,7 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 		}
 		// The cursor moves past a page only once its events are stored: a restart
 		// in between reads the page again (ingest is idempotent by id).
-		if err := connectors.EmitStored(ctx, out, msgs); err != nil {
+		if err := c.retry.Settle(c.log, "openenvelope", cursor, connectors.EmitStored(ctx, out, msgs)); err != nil {
 			return err
 		}
 		if p.Next != "" && p.Next != cursor {
