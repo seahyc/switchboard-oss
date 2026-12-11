@@ -1,0 +1,335 @@
+package lark
+
+// The Lark app's own bot. The websocket that captures live events authenticates
+// as the app, so every im.message.receive_v1 it gets was delivered to the bot: a
+// direct chat with the bot, or a group message the bot may see. Those that
+// address the bot (any direct message; a group message that mentions it) go to
+// the bot inbox as well as the archive, for an agent that answers as the bot.
+// BotSend and BotReact act with the app's tenant token, so they always appear as
+// the bot and never as the user whose token the rest of this connector holds.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+
+	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/event"
+)
+
+// botInfoRetry is how long a failed bot-identity lookup is remembered before
+// the next message tries again.
+const botInfoRetry = time.Minute
+
+// SetBotInbox implements connectors.BotMessenger.
+func (c *Connector) SetBotInbox(fn func(context.Context, connectors.BotInboxItem)) {
+	c.mu.Lock()
+	c.botInbox = fn
+	c.mu.Unlock()
+}
+
+// BotIdentity implements connectors.BotMessenger: the bot's open_id and name,
+// fetched once from /bot/v3/info.
+func (c *Connector) BotIdentity(ctx context.Context) (connectors.BotIdentity, error) {
+	c.mu.Lock()
+	known, failedAt := c.bot, c.botFailedAt
+	c.mu.Unlock()
+	if known.ID != "" {
+		return known, nil
+	}
+	if !failedAt.IsZero() && c.now().Sub(failedAt) < botInfoRetry {
+		return connectors.BotIdentity{}, errors.New("lark bot info: unavailable (retrying shortly)")
+	}
+	id, err := c.fetchBotIdentity(ctx)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.botFailedAt = c.now()
+		return connectors.BotIdentity{}, err
+	}
+	c.bot = id
+	return id, nil
+}
+
+func (c *Connector) fetchBotIdentity(ctx context.Context) (connectors.BotIdentity, error) {
+	resp, err := c.client.Get(ctx, "/open-apis/bot/v3/info", nil, larkcore.AccessTokenTypeTenant)
+	if err != nil {
+		return connectors.BotIdentity{}, fmt.Errorf("lark bot info: %w", err)
+	}
+	return parseBotInfo(resp.RawBody)
+}
+
+// parseBotInfo reads the /bot/v3/info response.
+func parseBotInfo(body []byte) (connectors.BotIdentity, error) {
+	var r struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Bot  struct {
+			OpenID  string `json:"open_id"`
+			AppName string `json:"app_name"`
+		} `json:"bot"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return connectors.BotIdentity{}, fmt.Errorf("lark bot info: %w", err)
+	}
+	if r.Code != 0 || r.Bot.OpenID == "" {
+		return connectors.BotIdentity{}, fmt.Errorf("lark bot info: code=%d msg=%s", r.Code, r.Msg)
+	}
+	return connectors.BotIdentity{ID: r.Bot.OpenID, Name: r.Bot.AppName}, nil
+}
+
+// toBotInbox passes a live message to the bot inbox when it addresses the bot.
+func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV1) {
+	c.mu.Lock()
+	sink := c.botInbox
+	c.mu.Unlock()
+	if sink == nil {
+		return
+	}
+	bot, err := c.BotIdentity(ctx)
+	if err != nil {
+		// Without the bot's id a group mention cannot be recognised; direct
+		// messages still are.
+		c.log.Warn("lark bot identity unknown; group mentions are not recognised", "err", err)
+	}
+	if item, ok := botInboxItem(ev, bot.ID, bot.Name); ok {
+		sink(ctx, item)
+	}
+}
+
+// botInboxItem builds the inbox item for a live message, or false when the
+// message does not address the bot: not from a person, or a group message that
+// does not mention the bot (botID empty: no group message does).
+func botInboxItem(ev *larkim.P2MessageReceiveV1, botID, botName string) (connectors.BotInboxItem, bool) {
+	if ev == nil || ev.Event == nil || ev.Event.Message == nil || ev.Event.Sender == nil {
+		return connectors.BotInboxItem{}, false
+	}
+	sender := ev.Event.Sender
+	if deref(sender.SenderType) != "user" || sender.SenderId == nil || deref(sender.SenderId.OpenId) == "" {
+		return connectors.BotInboxItem{}, false
+	}
+	msg := ev.Event.Message
+	chatType := chatTypeFor(deref(msg.ChatType))
+	mentioned := false
+	for _, m := range msg.Mentions {
+		if m != nil && m.Id != nil && botID != "" && deref(m.Id.OpenId) == botID {
+			mentioned = true
+		}
+	}
+	if chatType != event.ChatDM && !mentioned {
+		return connectors.BotInboxItem{}, false
+	}
+	msgType := deref(msg.MessageType)
+	parsed := parseContent(msgType, deref(msg.Content))
+	item := connectors.BotInboxItem{
+		ID:       canonMsgID(deref(msg.MessageId)),
+		Platform: event.PlatformLark,
+		ChatID:   canonChatID(deref(msg.ChatId)),
+		ChatType: chatType,
+		ThreadID: deref(msg.ThreadId),
+		SenderID: deref(sender.SenderId.OpenId),
+		MsgType:  msgType,
+		Text:     readableText(parsed.Text, msg.Mentions, botID, botName),
+		TS:       parseMillis(deref(msg.CreateTime)).Format(time.RFC3339),
+	}
+	if root := deref(msg.RootId); root != "" {
+		item.RootID = canonMsgID(root)
+	}
+	if parent := deref(msg.ParentId); parent != "" {
+		item.ParentID = canonMsgID(parent)
+	}
+	for _, a := range parsed.Attachments {
+		item.Attachments = append(item.Attachments, connectors.BotAttachment{Type: a.Type, Name: a.Name})
+	}
+	return item, true
+}
+
+// readableText replaces Lark's mention placeholders ("@_user_1") with "@Name"
+// and drops the bot's own mention, which only says who the message is for.
+func readableText(text string, mentions []*larkim.MentionEvent, botID, botName string) string {
+	for _, m := range mentions {
+		if m == nil {
+			continue
+		}
+		key, name := deref(m.Key), deref(m.Name)
+		isBot := botID != "" && m.Id != nil && deref(m.Id.OpenId) == botID
+		with := ""
+		if !isBot {
+			with = "@" + name
+			if name == "" {
+				with = "@someone"
+			}
+		}
+		if key != "" {
+			// A post's at-element without a name flattens to "@" + key.
+			text = strings.ReplaceAll(text, "@"+key, with)
+			text = strings.ReplaceAll(text, key, with)
+		}
+		if isBot && name != "" {
+			text = strings.ReplaceAll(text, "@"+name, "")
+		}
+	}
+	if botName != "" {
+		text = strings.ReplaceAll(text, "@"+botName, "")
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.Join(strings.Fields(line), " ")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// BotSend implements connectors.BotMessenger: sends as the app's bot (tenant
+// token), as Markdown in a post message unless Plain is set. Markdown Lark
+// refuses is sent again as plain text.
+func (c *Connector) BotSend(ctx context.Context, req connectors.BotSendRequest) (connectors.BotSent, error) {
+	if !strings.HasPrefix(req.ChatID, event.PlatformLark+":") {
+		return connectors.BotSent{}, fmt.Errorf("lark bot send: chat %q is not a lark chat", req.ChatID)
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		return connectors.BotSent{}, errors.New("lark bot send: empty text")
+	}
+	if req.Card {
+		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Text), dedupeKey(req.Key, "card"))
+		if err != nil {
+			return connectors.BotSent{}, err
+		}
+		return connectors.BotSent{SentID: id, Format: "card"}, nil
+	}
+	if !req.Plain {
+		id, err := c.botSendOnce(ctx, req, "post", postContent(req.Text), dedupeKey(req.Key, "md"))
+		if err == nil {
+			return connectors.BotSent{SentID: id, Format: "markdown"}, nil
+		}
+		var refused *larkRefused
+		if !errors.As(err, &refused) {
+			return connectors.BotSent{}, err
+		}
+		c.log.Warn("lark bot send: markdown refused, sending plain text", "chat", req.ChatID, "err", err)
+	}
+	content, _ := json.Marshal(map[string]string{"text": req.Text})
+	id, err := c.botSendOnce(ctx, req, "text", string(content), dedupeKey(req.Key, "text"))
+	if err != nil {
+		return connectors.BotSent{}, err
+	}
+	return connectors.BotSent{SentID: id, Format: "text"}, nil
+}
+
+// larkRefused is Lark's answer that it will not take this content (a 4xx-like
+// business error), as opposed to a failure to reach it.
+type larkRefused struct {
+	code int
+	msg  string
+}
+
+func (e *larkRefused) Error() string { return fmt.Sprintf("code=%d msg=%s", e.code, e.msg) }
+
+func (c *Connector) botSendOnce(ctx context.Context, req connectors.BotSendRequest, msgType, content, uuid string) (string, error) {
+	if req.ReplyTo != "" {
+		b := larkim.NewReplyMessageReqBodyBuilder().MsgType(msgType).Content(content).ReplyInThread(req.InThread)
+		if uuid != "" {
+			b = b.Uuid(uuid)
+		}
+		resp, err := c.client.Im.Message.Reply(ctx, larkim.NewReplyMessageReqBuilder().
+			MessageId(stripPrefix(req.ReplyTo)).Body(b.Build()).Build())
+		if err != nil {
+			return "", fmt.Errorf("lark bot reply: %w", err)
+		}
+		if !resp.Success() {
+			return "", fmt.Errorf("lark bot reply: %w", &larkRefused{resp.Code, resp.Msg})
+		}
+		return canonMsgID(deref(resp.Data.MessageId)), nil
+	}
+	raw := stripPrefix(req.ChatID)
+	b := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(raw).MsgType(msgType).Content(content)
+	if uuid != "" {
+		b = b.Uuid(uuid)
+	}
+	resp, err := c.client.Im.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(larkReceiveIDType(raw)).Body(b.Build()).Build())
+	if err != nil {
+		return "", fmt.Errorf("lark bot send: %w", err)
+	}
+	if !resp.Success() {
+		return "", fmt.Errorf("lark bot send: %w", &larkRefused{resp.Code, resp.Msg})
+	}
+	return canonMsgID(deref(resp.Data.MessageId)), nil
+}
+
+// postContent is a post message holding one Markdown paragraph.
+func postContent(markdown string) string {
+	b, _ := json.Marshal(map[string]any{
+		"en_us": map[string]any{
+			"content": [][]map[string]string{{{"tag": "md", "text": markdown}}},
+		},
+	})
+	return string(b)
+}
+
+// cardContent is a card holding one Markdown block. update_multi lets the bot
+// edit it for everyone who sees it (BotEdit).
+func cardContent(markdown string) string {
+	b, _ := json.Marshal(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true, "update_multi": true},
+		"elements": []map[string]string{{"tag": "markdown", "content": markdown}},
+	})
+	return string(b)
+}
+
+// BotEdit implements connectors.BotMessenger: replaces the Markdown of a card
+// the bot sent. Lark lets an app update its cards for 14 days.
+func (c *Connector) BotEdit(ctx context.Context, msgID, text string) error {
+	if strings.TrimSpace(msgID) == "" || strings.TrimSpace(text) == "" {
+		return errors.New("lark bot edit: message and text required")
+	}
+	body := larkim.NewPatchMessageReqBodyBuilder().Content(cardContent(text)).Build()
+	resp, err := c.client.Im.Message.Patch(ctx, larkim.NewPatchMessageReqBuilder().
+		MessageId(stripPrefix(msgID)).Body(body).Build())
+	if err != nil {
+		return fmt.Errorf("lark bot edit: %w", err)
+	}
+	if !resp.Success() {
+		return fmt.Errorf("lark bot edit: %w", &larkRefused{resp.Code, resp.Msg})
+	}
+	return nil
+}
+
+// dedupeKey is Lark's uuid for a send (at most 50 characters): the caller's key
+// and the format, hashed, so the Markdown attempt and its plain-text fallback
+// are distinct sends.
+func dedupeKey(key, format string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key + "\x00" + format))
+	return hex.EncodeToString(sum[:])[:40]
+}
+
+// BotReact implements connectors.BotMessenger: the bot's reaction (a Lark
+// emoji_type such as "Get" or "THUMBSUP") on a message.
+func (c *Connector) BotReact(ctx context.Context, msgID, emoji string) error {
+	if strings.TrimSpace(emoji) == "" || strings.TrimSpace(msgID) == "" {
+		return errors.New("lark bot react: message and emoji required")
+	}
+	body := larkim.NewCreateMessageReactionReqBodyBuilder().
+		ReactionType(larkim.NewEmojiBuilder().EmojiType(emoji).Build()).Build()
+	resp, err := c.client.Im.MessageReaction.Create(ctx, larkim.NewCreateMessageReactionReqBuilder().
+		MessageId(stripPrefix(msgID)).Body(body).Build())
+	if err != nil {
+		return fmt.Errorf("lark bot react: %w", err)
+	}
+	if !resp.Success() {
+		return fmt.Errorf("lark bot react: %w", &larkRefused{resp.Code, resp.Msg})
+	}
+	return nil
+}
+
+var _ connectors.BotMessenger = (*Connector)(nil)

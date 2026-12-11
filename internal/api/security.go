@@ -20,20 +20,41 @@ type Policy struct {
 	// Outbound limits who can be written to and how often, once AllowOutbound is
 	// set. Nil applies no recipient list and no rate cap.
 	Outbound *OutboundGuard
+	// BotToken is the bot credential: it may only read the bot inbox and act as
+	// a connector's own bot (the /bot/ endpoints), never read the archive or act
+	// as the user. Empty disables it.
+	BotToken string
+	// BotOutbound caps what is sent as a bot (POST /bot/send, /bot/edit and /bot/react),
+	// separately from the user's own sends. Its recipient list is not used: a
+	// bot can only post where people added it. Nil applies no cap.
+	BotOutbound *OutboundGuard
 }
 
 // Capabilities is what GET /capabilities reports for the presented credential.
 // Clients use it to decide which actions to offer: the MCP adapter lists its
 // send tools only when Role is "admin" and Outbound is true.
 type Capabilities struct {
-	Role     string `json:"role"`     // "read" or "admin"
+	Role     string `json:"role"`     // "read", "admin" or "bot"
 	Outbound bool   `json:"outbound"` // the daemon accepts outbound actions from this credential
 }
 
 const (
 	RoleRead  = "read"
 	RoleAdmin = "admin"
+	RoleBot   = "bot"
 )
+
+// botPath reports whether a request is one of the bot endpoints, and whether
+// it acts (sends or reacts) rather than reads.
+func botPath(r *http.Request) (bot, acts bool) {
+	switch {
+	case r.Method == http.MethodGet && (r.URL.Path == "/bot/inbox" || r.URL.Path == "/bot/identity"):
+		return true, false
+	case r.Method == http.MethodPost && (r.URL.Path == "/bot/send" || r.URL.Path == "/bot/edit" || r.URL.Path == "/bot/react"):
+		return true, true
+	}
+	return false, false
+}
 
 func ValidateListenAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
@@ -87,8 +108,9 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		}
 		credential := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		admin := tokenEqual(credential, policy.AdminToken)
+		botCred := !admin && tokenEqual(credential, policy.BotToken)
 		reader := admin || tokenEqual(credential, policy.ReadToken)
-		if !reader || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		if !(reader || botCred) || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			http.Error(w, "API credential required", http.StatusUnauthorized)
 			return
 		}
@@ -96,8 +118,14 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 			caps := Capabilities{Role: RoleRead}
 			if admin {
 				caps = Capabilities{Role: RoleAdmin, Outbound: policy.AllowOutbound}
+			} else if botCred {
+				caps = Capabilities{Role: RoleBot}
 			}
 			writeJSON(w, caps)
+			return
+		}
+		if bot, acts := botPath(r); bot || botCred {
+			serveBot(w, r, next, policy, bot, acts, admin || botCred)
 			return
 		}
 		outbound := outboundPath(r)
@@ -132,6 +160,31 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// serveBot applies the bot credential's rules: it reaches the bot endpoints and
+// nothing else; acting as the bot needs the bot or administrator credential and
+// is rate-capped on its own.
+func serveBot(w http.ResponseWriter, r *http.Request, next http.Handler, policy Policy, bot, acts, mayAct bool) {
+	if !bot {
+		http.Error(w, "the bot credential reaches only the bot endpoints", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if acts {
+		if !mayAct {
+			http.Error(w, "bot or administrative credential required", http.StatusForbidden)
+			return
+		}
+		if policy.BotOutbound != nil {
+			if wait, ok := policy.BotOutbound.Take(); !ok {
+				w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+				http.Error(w, "bot rate cap reached", http.StatusTooManyRequests)
+				return
+			}
+		}
+	}
+	next.ServeHTTP(w, r)
 }
 
 // outboundRecipient names who an outbound request writes to: the chat id for

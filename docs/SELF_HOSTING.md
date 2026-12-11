@@ -93,6 +93,43 @@ chmod 600 "$HOME/.switchboard/outbound-allow.txt"
 
 These limits bound mistakes. They do not replace asking the person before each send: an agent that holds the administrator token should still confirm every message.
 
+## Answer people as a bot
+
+A connector can have a bot of its own, separate from your account: on Lark, the app whose credentials Switchboard
+uses has a bot. Messages people address to that bot (a direct chat with it, or a group message that @mentions it) are
+archived like any other and also filed in a bot inbox. An agent can read that inbox and reply as the bot, so people
+talk to the agent without anything being sent as you.
+
+Start the daemon with a bot credential:
+
+```sh
+~/.local/bin/switchboardd -bot-token-file "$HOME/.switchboard/bot.token"
+```
+
+The file is created (mode `600`) when it is missing. Give the agent this credential and nothing else. It can:
+
+| Call | What it does |
+|---|---|
+| `GET /bot/inbox?platform=lark&after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. Entries are kept 14 days. |
+| `GET /bot/identity?platform=lark` | The bot's id and name. |
+| `POST /bot/send` | `{chat_id, text, plain?, reply_to?, in_thread?, key?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. |
+| `POST /bot/send` with `card: true` | Sends `text` (Markdown) as a card the bot can edit later, for a message that shows progress. |
+| `POST /bot/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
+| `POST /bot/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
+
+Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
+id (a Lark `open_id`) and the text, with other people's mentions shown as `@Name` and the bot's own mention removed.
+Switchboard files every addressed message; deciding whom the agent obeys is the agent's job.
+
+- The bot credential is refused everywhere else: it cannot read the archive, search, stream events or send as you.
+  The read token can read the bot inbox but cannot send as the bot.
+- Sending as the bot does not need `-allow-outbound`, and the outbound allow list does not apply: the bot can only
+  post where people added it. `-bot-rate-per-min` (default 30) and `-bot-rate-per-day` (default 1000) cap it
+  separately from your own sends.
+- What the bot sends is archived as the bot's message, never as yours.
+- On Lark the bot receives group messages only when it is mentioned, unless the app has the permission to read every
+  group message; either way only mentions reach the inbox.
+
 ## Settings and secrets
 
 Every `switchboardd` flag can also be set through the environment as `SWITCHBOARD_<FLAG>`, with dashes turned into underscores: `-whatsapp-db` becomes `SWITCHBOARD_WHATSAPP_DB`, and `-allow-outbound` becomes `SWITCHBOARD_ALLOW_OUTBOUND=true`. A flag on the command line wins over the environment. [`.env.example`](../.env.example) lists the common ones.

@@ -95,6 +95,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /media/{id}/meta", s.handleMediaMeta)
 	s.mux.HandleFunc("GET /media/{id}", s.handleMediaStream)
 	s.mux.HandleFunc("GET /events", s.handleEvents)
+	s.botRoutes()
 }
 
 func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
