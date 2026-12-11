@@ -167,8 +167,10 @@ func (sc *Scope) exclusionSQL(accountCol, chatCol string) (string, []any) {
 	if sc == nil || len(sc.ExcludeDMAccounts) == 0 {
 		return "1", nil
 	}
+	// Fail closed: a chat counts as a DM unless the index gives it another
+	// type (an empty or missing type is a DM).
 	acc, args := patternSQL(sc.ExcludeDMAccounts, accountCol)
-	return "NOT (" + acc + " AND " + chatCol + " IN (SELECT chat_id FROM chats WHERE chat_type = 'dm'))", args
+	return "NOT (" + acc + " AND " + chatCol + " NOT IN (SELECT chat_id FROM chats WHERE chat_type NOT IN ('dm', '')))", args
 }
 
 // patternSQL matches column against account patterns; it never matches for

@@ -41,11 +41,12 @@ func ownerOnlyFixture(t *testing.T) *feedServer {
 	add("telegram", "u1:1", "telegram:owner", "telegram:dm-sis", event.ChatDM, "zebra see you at home")
 	add("whatsapp", "w1", "whatsapp:owner", "whatsapp:dm-friend", event.ChatDM, "zebra dinner tonight")
 	add("telegram", "u1:2", "telegram:owner", "telegram:team", event.ChatGroup, "zebra team standup")
+	add("whatsapp", "w2", "whatsapp:owner", "whatsapp:untyped", "", "zebra untyped chat whisper")
 	add("gmail", "b1@x", "gmail:bot@example.com", "gmail:bot@example.com:t9", event.ChatEmail, "zebra bot mailbox")
 	return f
 }
 
-var ownerOnlyTexts = []string{"clinic", "bank statement", "see you at home", "dinner tonight"}
+var ownerOnlyTexts = []string{"clinic", "bank statement", "see you at home", "dinner tonight", "untyped chat whisper"}
 
 func TestOwnerOnlyIsHiddenFromEveryNonOwnerRead(t *testing.T) {
 	f := ownerOnlyFixture(t)

@@ -736,21 +736,25 @@ func (s *Store) FeedRow(ctx context.Context, seq int64) (FeedEntry, bool, error)
 }
 
 // BindScope returns scope bound to the chat index: Allows then knows which
-// chats are direct messages (ExcludeDMAccounts). A chat the index lacks counts
-// as a DM. Types are cached; a chat's type does not change.
+// chats are direct messages (ExcludeDMAccounts). A chat the index lacks, or
+// whose type is empty, counts as a DM. Known types are cached.
 func (s *Store) BindScope(ctx context.Context, scope *Scope) *Scope {
 	if scope == nil || len(scope.ExcludeDMAccounts) == 0 {
 		return scope
 	}
 	return scope.Bind(func(chatID string) bool {
+		// Only a known type other than a DM lets the chat through: an empty
+		// or missing type counts as a DM (fail closed). Known types are cached.
 		if v, ok := s.chatTypes.Load(chatID); ok {
-			return v.(string) == event.ChatDM
+			return v.(string) == event.ChatDM || v.(string) == ""
 		}
 		var t string
 		if err := s.roDB.QueryRowContext(ctx, `SELECT chat_type FROM chats WHERE chat_id = ?`, chatID).Scan(&t); err != nil {
 			return true
 		}
-		s.chatTypes.Store(chatID, t)
-		return t == event.ChatDM
+		if t != "" {
+			s.chatTypes.Store(chatID, t)
+		}
+		return t == event.ChatDM || t == ""
 	})
 }
