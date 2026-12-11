@@ -207,8 +207,8 @@ func (f *docFetcher) extractBody(ctx context.Context, doc gdrive.Doc) (string, s
 	n, _ := io.ReadFull(hf, head)
 	hf.Close()
 	kind := extract.Classify("document", doc.MimeType, doc.Title, head[:n])
-	if kind == extract.KindUnsupported || kind == extract.KindAudio {
-		return "", "", fmt.Errorf("drive file of type %s not extracted", doc.MimeType)
+	if kind == extract.KindUnsupported || kind == extract.KindAudio || kind == extract.KindVideo {
+		return "", "", fmt.Errorf("drive file of type %s: %w", doc.MimeType, extract.ErrUnsupported)
 	}
 	res, err := extract.Extract(ctx, f.cfg, kind, tf.Name())
 	if err != nil {

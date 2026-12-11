@@ -303,3 +303,68 @@ func whisperText(s string) string {
 	}
 	return clean(strings.Join(out, "\n"))
 }
+
+// ocrListScript OCRs /in/0 .. /in/<n-1> in one tesseract run, so the language
+// models load once. Arguments: n, languages.
+const ocrListScript = `i=0; while [ "$i" -lt "$1" ]; do echo "/in/$i"; i=$((i+1)); done > /tmp/list.txt
+exec tesseract /tmp/list.txt - -l "$2" --psm 3 tsv`
+
+// OCRImages OCRs several images in one sandboxed tesseract run and returns
+// one text per image, in order. If the output cannot be split into exactly one
+// page per image (a file tesseract could not read, or one with several
+// frames), it returns an error and the caller reads them one at a time.
+func OCRImages(ctx context.Context, c Config, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	langs := c.OCRLangs
+	if !langsRe.MatchString(langs) {
+		langs = "eng"
+	}
+	out, trunc, err := c.Sandbox.RunMany(ctx, paths, time.Duration(len(paths))*time.Minute+2*time.Minute, nil,
+		"sh", "-c", ocrListScript, "sh", strconv.Itoa(len(paths)), langs)
+	if err != nil {
+		return nil, err
+	}
+	if trunc {
+		return nil, fmt.Errorf("output truncated")
+	}
+	pages, err := splitTSVPages(out, len(paths))
+	if err != nil {
+		return nil, err
+	}
+	texts := make([]string, len(paths))
+	for i, p := range pages {
+		texts[i] = OCRText(p, c.OCRMinConf)
+	}
+	return texts, nil
+}
+
+// splitTSVPages splits tesseract TSV by page_num into n pages, each with its
+// own rows. Every page has a level-1 row, so a count other than n means the
+// pages do not line up with the inputs.
+func splitTSVPages(tsv []byte, n int) ([][]byte, error) {
+	pages := make([][]byte, n)
+	seen := 0
+	for _, line := range bytes.Split(tsv, []byte("\n")) {
+		f := bytes.SplitN(line, []byte("\t"), 3)
+		if len(f) < 3 {
+			continue
+		}
+		pg, err := strconv.Atoi(string(f[1]))
+		if err != nil {
+			continue // the header
+		}
+		if pg < 1 || pg > n {
+			return nil, fmt.Errorf("page %d of %d", pg, n)
+		}
+		if string(f[0]) == "1" {
+			seen++
+		}
+		pages[pg-1] = append(append(pages[pg-1], line...), '\n')
+	}
+	if seen != n {
+		return nil, fmt.Errorf("%d pages for %d images", seen, n)
+	}
+	return pages, nil
+}
