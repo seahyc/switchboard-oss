@@ -131,7 +131,8 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		}
 		outbound := outboundPath(r)
 		readOnly := r.Method == http.MethodGet && r.URL.Path != "/auth/status"
-		if r.Method == http.MethodPost && r.URL.Path == "/query-sql" {
+		if r.Method == http.MethodPost && (r.URL.Path == "/query-sql" || r.URL.Path == "/feed/ack") {
+			// query-sql only reads; feed/ack writes only the caller's own cursor.
 			readOnly = true
 		}
 		if (!readOnly || outbound) && !admin {
@@ -143,6 +144,11 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		name := RoleRead
+		if admin {
+			name = RoleAdmin
+		}
+		r = r.WithContext(withPrincipal(r.Context(), principal{Name: name}))
 		if outbound && policy.Outbound != nil {
 			recipient, err := outboundRecipient(r)
 			if err != nil {

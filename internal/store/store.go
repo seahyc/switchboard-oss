@@ -51,6 +51,9 @@ type Store struct {
 	// dict is the zstd dictionary new rows are compressed with (0 = none yet).
 	dictMu sync.RWMutex
 	dict   uint32
+	// feedCh is closed at the next feed write (FeedChanged).
+	feedMu sync.Mutex
+	feedCh chan struct{}
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies the
@@ -316,6 +319,9 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(botInboxSchema); err != nil {
 		return fmt.Errorf("migrate bot inbox: %w", err)
 	}
+	if _, err := s.db.Exec(feedSchema); err != nil {
+		return fmt.Errorf("migrate feed: %w", err)
+	}
 	// Additive column migrations for databases created before the chat-metadata
 	// fields existed (task #11). SQLite lacks ADD COLUMN IF NOT EXISTS, so add
 	// only the columns that are missing.
@@ -427,12 +433,14 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 
 	// 0. Emails reach several mailboxes; keep one copy per RFC822 Message-ID.
 	if m.ChatType == event.ChatEmail && m.TargetID == "" {
-		dup, err := claimEmailKey(ctx, tx, m.ID)
+		owner, err := claimEmailKey(ctx, tx, m.ID)
 		if err != nil {
 			return AppendResult{}, err
 		}
-		if dup {
-			return AppendResult{Inserted: false}, tx.Commit()
+		if owner != m.ID {
+			// Stored once, under the mailbox that had it first; this mailbox's
+			// sighting makes it visible to this account's subscribers.
+			return s.commitSighting(ctx, tx, owner, m)
 		}
 	}
 
@@ -453,16 +461,18 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 			return AppendResult{}, err
 		}
 		if upgraded {
+			if err := requeueFirst(ctx, tx, m); err != nil {
+				return AppendResult{}, err
+			}
 			if err := tx.Commit(); err != nil {
 				return AppendResult{}, err
 			}
+			s.notifyFeed()
 			return AppendResult{Inserted: true}, nil
 		}
-		// Already ingested — idempotent no-op. Do not touch projections.
-		if err := tx.Commit(); err != nil {
-			return AppendResult{}, err
-		}
-		return AppendResult{Inserted: false}, nil
+		// Already ingested — idempotent no-op for the archive. Do not touch
+		// projections; only record a sighting through a further account.
+		return s.commitSighting(ctx, tx, m.ID, m)
 	}
 
 	if err := s.projectLifecycle(ctx, tx, m, selfIDs); err != nil {
@@ -471,11 +481,31 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 	if err := bumpCursor(ctx, tx, m, tsStr); err != nil {
 		return AppendResult{}, err
 	}
+	if _, err := recordSighting(ctx, tx, m.ID, m, true); err != nil {
+		return AppendResult{}, err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return AppendResult{}, err
 	}
+	s.notifyFeed()
 	return AppendResult{Inserted: true}, nil
+}
+
+// commitSighting records that the stored event id was seen again through m's
+// account and chat, and commits. Inserted stays false: the archive did not grow.
+func (s *Store) commitSighting(ctx context.Context, tx *sql.Tx, id string, m event.Message) (AppendResult, error) {
+	added, err := recordSighting(ctx, tx, id, m, false)
+	if err != nil {
+		return AppendResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AppendResult{}, err
+	}
+	if added {
+		s.notifyFeed()
+	}
+	return AppendResult{Inserted: false}, nil
 }
 
 // emailKey is an email event's cross-mailbox key: its id without the platform
@@ -487,18 +517,17 @@ func emailKey(eventID string) string {
 	return eventID
 }
 
-// claimEmailKey records eventID as the copy of its email. It reports dup when
-// another mailbox's event already holds the key.
-func claimEmailKey(ctx context.Context, tx *sql.Tx, eventID string) (dup bool, err error) {
+// claimEmailKey records eventID as the copy of its email and returns the event
+// id that holds it: eventID, or another mailbox's event that had it first.
+func claimEmailKey(ctx context.Context, tx *sql.Tx, eventID string) (owner string, err error) {
 	key := emailKey(eventID)
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO email_keys(key, event_id) VALUES (?,?)`, key, eventID); err != nil {
-		return false, fmt.Errorf("email key: %w", err)
+		return "", fmt.Errorf("email key: %w", err)
 	}
-	var owner string
 	if err := tx.QueryRowContext(ctx, `SELECT event_id FROM email_keys WHERE key = ?`, key).Scan(&owner); err != nil {
-		return false, fmt.Errorf("email key lookup: %w", err)
+		return "", fmt.Errorf("email key lookup: %w", err)
 	}
-	return owner != eventID, nil
+	return owner, nil
 }
 
 // projectMessage writes the messages row and its FTS entry. replacing reports
@@ -1091,10 +1120,20 @@ type ChatSummary struct {
 
 // ListChats returns chats from the index, newest activity first. platform=="" for all.
 func (s *Store) ListChats(ctx context.Context, platform string, since time.Time, limit int) ([]ChatSummary, error) {
+	return s.listChats(ctx, platform, since, limit, nil)
+}
+
+func (s *Store) listChats(ctx context.Context, platform string, since time.Time, limit int, scope *Scope) ([]ChatSummary, error) {
 	q := `SELECT chat_id, platform, chat_type, title, derived_name, last_ts, last_text, msg_count,
 	             archived, muted, pinned, labels, importance, importance_reason FROM chats`
 	var conds []string
 	var args []any
+	if scope != nil {
+		acc, accArgs := scope.accountSQL("ca.account_id")
+		chat, chatArgs := scope.chatSQL("platform", "chat_id")
+		conds = append(conds, "chat_id IN (SELECT ca.chat_id FROM chat_accounts ca WHERE "+acc+")", chat)
+		args = append(append(args, accArgs...), chatArgs...)
+	}
 	if platform != "" {
 		conds = append(conds, "platform = ?")
 		args = append(args, platform)

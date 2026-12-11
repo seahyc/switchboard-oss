@@ -1723,6 +1723,10 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	// gate's correctness still rests on the reprojectDone guarantee above, not the tick.
 	go d.runSalienceWorker(ctx)
 
+	// Which accounts have seen each chat (scoped reads): fill it for messages
+	// stored before it existed, in short batches that leave ingest room.
+	go d.backfillChatAccounts(ctx)
+
 	// Identity-matcher worker: off-ingest LLM adjudication sweep (#19), propose-only.
 	// Started only when enabled so the binary can deploy dormant.
 	if d.matchEnabled {
@@ -2051,4 +2055,28 @@ func platformOf(chatID string) string {
 		}
 	}
 	return ""
+}
+
+// backfillChatAccounts runs store.BackfillChatAccounts to completion, one short
+// batch at a time. Progress is kept in the store, so a restart resumes it.
+func (d *Daemon) backfillChatAccounts(ctx context.Context) {
+	for {
+		done, err := d.store.BackfillChatAccounts(ctx, 20000)
+		if err != nil {
+			d.log.Warn("chat accounts backfill", "err", err)
+			done = false
+		}
+		if done {
+			return
+		}
+		wait := 200 * time.Millisecond
+		if err != nil {
+			wait = time.Minute
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
