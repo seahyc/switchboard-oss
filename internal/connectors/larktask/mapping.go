@@ -98,6 +98,38 @@ func fields(t Task, names optionNames) map[string]string {
 	return f
 }
 
+// resolveOptions returns prev with option guids, recorded while their names
+// were unknown, replaced by the names now known, so learning a name is not a change.
+func resolveOptions(prev map[string]string, t Task, names optionNames) map[string]string {
+	if prev == nil {
+		return nil
+	}
+	out := make(map[string]string, len(prev))
+	for k, v := range prev {
+		out[k] = v
+	}
+	for _, cf := range t.CustomFields {
+		if cf.Type != "single_select" && cf.Type != "multi_select" {
+			continue
+		}
+		name := cf.Name
+		if name == "" {
+			name = cf.GUID
+		}
+		v := out["custom:"+name]
+		if v == "" {
+			continue
+		}
+		parts := strings.Split(v, ",")
+		for i, p := range parts {
+			parts[i] = names(cf.GUID, p)
+		}
+		sort.Strings(parts)
+		out["custom:"+name] = strings.Join(parts, ",")
+	}
+	return out
+}
+
 func fieldValue(cf FieldValue, names optionNames) string {
 	switch cf.Type {
 	case "single_select":
