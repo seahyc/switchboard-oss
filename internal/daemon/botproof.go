@@ -87,16 +87,19 @@ func BotRequestSigned(msgID, decision, at string) []byte {
 	return []byte("switchboard bot request\n" + msgID + "\n" + decision + "\n" + at)
 }
 
-// approvalWords are the owner's ways of saying yes to a request card.
+// approvalWords are the owner's ways of saying yes (or "reply only") to a
+// request card, after trailing ".!👍✅" and repeated spaces are removed.
 var approvalWords = map[string]bool{
-	"approve": true, "approved": true, "yes": true, "y": true, "ok": true, "okay": true, "go": true,
-	"go ahead": true, "reply only": true, "approve it": true, "yes please": true, "👍": true, "✅": true,
+	"1": true, "approve": true, "approved": true, "yes": true, "y": true, "ok": true, "okay": true, "go": true,
+	"go ahead": true, "lgtm": true, "do it": true, "sure": true, "answer it": true,
+	"2": true, "reply only": true, "reply-only": true, "approve as reply only": true, "approve reply only": true,
+	"answer only": true, "just reply": true,
 }
 
 func isApproval(text string) bool {
-	t := strings.ToLower(strings.TrimSpace(text))
-	t = strings.Trim(t, " .!,\"'“”«»")
-	return approvalWords[t]
+	t := strings.Join(strings.Fields(strings.ToLower(text)), " ")
+	t = strings.TrimRight(t, ".!👍✅")
+	return approvalWords[strings.TrimSpace(t)]
 }
 
 // proveApproval returns nil when the approval of item carries owner proof.

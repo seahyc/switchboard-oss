@@ -93,6 +93,19 @@ func TestOwnerReplyProvesApproval(t *testing.T) {
 	}
 }
 
+func TestApprovalWords(t *testing.T) {
+	for _, w := range []string{"approve", "Approve.", "yes!", "OK 👍", "reply only", "go  ahead", "1"} {
+		if !isApproval(w) {
+			t.Errorf("%q is an approval", w)
+		}
+	}
+	for _, w := range []string{"reject", "no", "approve someone else", "what?", ""} {
+		if isApproval(w) {
+			t.Errorf("%q is not an approval", w)
+		}
+	}
+}
+
 func TestSignedApproval(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	_, other, _ := ed25519.GenerateKey(nil)
