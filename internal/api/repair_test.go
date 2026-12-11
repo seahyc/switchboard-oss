@@ -120,3 +120,70 @@ func TestAPIRepairTelegramEdits(t *testing.T) {
 		t.Fatalf("bad body status = %d", bad.StatusCode)
 	}
 }
+
+func TestAPIRepairTelegramText(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+	// A made-up formatted reply, archived by a connector that could not read it.
+	m := event.Message{
+		Platform: event.PlatformTelegram, ChatID: "telegram:user:1", ChatType: event.ChatDM,
+		Sender: event.Sender{PlatformUserID: "u1", DisplayName: "Bot"},
+		TS:     time.Date(2026, 6, 9, 9, 0, 0, 0, time.UTC), Kind: event.KindMedia,
+		Source: event.SourceLive, Raw: json.RawMessage(`{"ID":11,"Message":"","Media":{}}`),
+	}
+	m.SetID("user:1:11")
+	if _, err := st.Append(context.Background(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+	fetches := 0
+	be := &fakeBackend{st: st, fetch: func(_ context.Context, chatID string, ids []string) ([]event.Message, error) {
+		fetches++
+		if chatID != m.ChatID || len(ids) != 1 || ids[0] != m.ID {
+			t.Errorf("fetch %s %v", chatID, ids)
+		}
+		f := m
+		f.Kind, f.Text = event.KindText, "- one\n- two"
+		return []event.Message{f}, nil
+	}}
+	hub := NewHub()
+	srv := httptest.NewServer(NewServer(be, hub).Handler())
+	defer srv.Close()
+	c := &Client{base: srv.URL, http: srv.Client()}
+	ctx := context.Background()
+	events, unsubscribe := hub.Subscribe()
+	defer unsubscribe()
+
+	rep, err := c.RepairTelegramText(ctx, store.TextRepairOptions{Samples: 1})
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if rep.Applied || rep.Unreadable != 1 || rep.Changes != 1 || len(rep.Samples) != 1 || fetches != 1 {
+		t.Fatalf("dry run report: %+v (fetches %d)", rep, fetches)
+	}
+	if got, _, _ := st.MessageByID(ctx, m.ID); got.Kind != event.KindMedia || got.Text != "" {
+		t.Fatal("dry run changed the archive")
+	}
+	rep, err = c.RepairTelegramText(ctx, store.TextRepairOptions{Apply: true})
+	if err != nil || !rep.Applied || rep.Changes != 1 {
+		t.Fatalf("apply: %+v %v", rep, err)
+	}
+	if got, _, _ := st.MessageByID(ctx, m.ID); got.Kind != event.KindText || got.Text != "- one\n- two" {
+		t.Fatalf("after repair: %+v", got)
+	}
+	select {
+	case e := <-events:
+		t.Fatalf("repair emitted an event to subscribers: %s", e.ID)
+	default:
+	}
+	bad, err := srv.Client().Post(srv.URL+"/repair/telegram-text", "application/json", strings.NewReader("{not json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad body status = %d", bad.StatusCode)
+	}
+}

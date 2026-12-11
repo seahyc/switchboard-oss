@@ -214,6 +214,30 @@ The report counts the misdirected edits per chat and what happens to each messag
 
 `--apply` writes in batches, one transaction each. If it stops part way, run it again; a second run after a complete one changes nothing. The log itself is never rewritten. Back up the database first (`sqlite3 switchboard.db ".backup backup.db"` works while the daemon runs).
 
+### A Telegram message is an empty "media" message
+
+Older versions could not read a Telegram rich message: the formatted kind a bot sends for headings, lists, tables and code blocks. Telegram delivered it to them as unsupported media with no text, so the archive holds it as kind `media` with empty text, and the logged payload has nothing to restore it from. They also filed messages with a link preview as `media`. New messages are stored as text; rows written before the fix stay as they were until you repair them.
+
+The repair reads each unreadable message again from Telegram through the daemon's own login (`messages.getMessages`, a few calls per hundred messages, paced) and writes its text to the row. It fixes link-preview rows from the archive alone. It sends nothing, marks nothing read, and emits nothing to subscribers, webhooks or workers. A dry run already reads from Telegram, so it can report what an apply would restore:
+
+```sh
+switchboard repair-telegram-text --admin
+switchboard repair-telegram-text --admin --apply
+```
+
+`--chat CHAT_ID`, `--samples N` and `--redact` work as for `repair-telegram-edits`. The report counts the unreadable rows and link previews, and what happens to each message per chat:
+
+| Outcome | Meaning |
+| --- | --- |
+| `restored` | Read again from Telegram; the row now has the message's text (and any attachments or buttons). |
+| `reclassified` | A link-preview message becomes kind `text`. |
+| `still_empty` | Telegram still sends the message without anything to show. The row is left alone. |
+| `gone` | Telegram no longer has the message (it was deleted). The row is left alone. |
+| `fetch_failed` | The chat could not be read (its error is in the chat's entry). The rows are left alone; run again later. |
+| `changed_meanwhile` | A live edit or deletion changed the row during the run; the newer event stands. |
+
+A restored row keeps who sent it, when, and what it replied to, and keeps the payload it was read with inline, since the log entry under its id holds the empty one. The log is not rewritten. `--apply` writes up to a hundred messages per transaction; a run that stops part way is finished by running again, and a second complete run changes nothing.
+
 To work on a database file without the daemon, add `--db PATH`. A dry run opens the file read-only and is safe while the daemon runs. `--db PATH --apply` needs the daemon stopped, like `purge-chat`.
 
 Other stores that copied message text before the repair (an optional integration, an export, an agent's notes) keep what they copied.

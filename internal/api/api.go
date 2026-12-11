@@ -32,6 +32,11 @@ type Backend interface {
 	SendMedia(ctx context.Context, req SendMediaBody) (sentID string, err error)
 	React(ctx context.Context, chatID, msgID, emoji string) error
 	Backfill(ctx context.Context, chatID string, since time.Time) error
+	// RepairTelegramText restores Telegram messages archived as empty media: it
+	// reads the unreadable ones again through the Telegram connector and writes
+	// them to the store directly, without the ingest pipeline. A dry run unless
+	// opts.Apply.
+	RepairTelegramText(ctx context.Context, opts store.TextRepairOptions) (store.TextRepairReport, error)
 	// Reproject rebuilds the gbrain identity registry from the durable store.
 	Reproject(ctx context.Context) (int, error)
 	// ReextractLIDPhones re-parses stored WhatsApp @lid message Raw to backfill the

@@ -62,3 +62,29 @@ func cmdRepairTelegramEdits(ctx context.Context, args []string) error {
 	}
 	return emit(rep)
 }
+
+// cmdRepairTelegramText restores Telegram messages that an old connector
+// archived as empty media: formatted messages it could not read, and link
+// previews it filed as media. The daemon reads the unreadable ones again from
+// Telegram and writes the result to its database; nothing is sent and no
+// subscriber is told. It is a dry run unless --apply is given. It needs the
+// running daemon (and its Telegram login), so there is no --db mode.
+func cmdRepairTelegramText(ctx context.Context, args []string) error {
+	fs, addr := newFS("repair-telegram-text")
+	chat := fs.String("chat", "", "limit the repair to one chat id")
+	apply := fs.Bool("apply", false, "write the repair; without it only a report is printed")
+	samples := fs.Int("samples", 5, "how many before/after samples to print")
+	redact := fs.Bool("redact", false, "leave message text out of the samples (lengths only)")
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if *samples < 0 {
+		return fmt.Errorf("--samples must not be negative")
+	}
+	rep, err := client(*addr).RepairTelegramText(ctx, store.TextRepairOptions{ChatID: *chat, Apply: *apply, Samples: *samples, Redact: *redact})
+	if err != nil {
+		return err
+	}
+	return emit(rep)
+}

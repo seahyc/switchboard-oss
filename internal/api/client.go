@@ -498,6 +498,23 @@ func (c *Client) RepairTelegramEdits(ctx context.Context, opts store.EditRepairO
 	return out, c.doWith(&slow, req, &out)
 }
 
+// RepairTelegramText → POST /repair/telegram-text. A dry run unless opts.Apply.
+func (c *Client) RepairTelegramText(ctx context.Context, opts store.TextRepairOptions) (store.TextRepairReport, error) {
+	var out store.TextRepairReport
+	slow := *c.http
+	slow.Timeout = repairTimeout
+	b, err := json.Marshal(opts)
+	if err != nil {
+		return out, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/repair/telegram-text", bytes.NewReader(b))
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return out, c.doWith(&slow, req, &out)
+}
+
 // Reproject → POST /reproject
 func (c *Client) Reproject(ctx context.Context) (int, error) {
 	var out struct {
