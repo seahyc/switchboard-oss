@@ -1272,7 +1272,63 @@ func (s *Store) listChats(ctx context.Context, platform string, since time.Time,
 		_ = json.Unmarshal([]byte(labels), &c.Labels)
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil || scope == nil {
+		return out, err
+	}
+	rows.Close()
+	return s.scopeChatSummaries(ctx, out, scope)
+}
+
+// scopeChatSummaries hides what a scoped caller may not see in a listed chat.
+// A chat seen by an account out of scope as well (a group two accounts are in)
+// keeps last_text, last_ts and msg_count across every account; for such a chat
+// they are taken from the newest message the scope admits instead (among the
+// last scopedSummaryScan), and msg_count is left out.
+func (s *Store) scopeChatSummaries(ctx context.Context, chats []ChatSummary, scope *Scope) ([]ChatSummary, error) {
+	for i := range chats {
+		whole, err := s.ChatWhollyInScope(ctx, chats[i].ChatID, scope)
+		if err != nil {
+			return nil, err
+		}
+		if whole {
+			continue
+		}
+		// The limit applies before the scope filter, so read a page.
+		last, err := s.ReadScoped(ctx, chats[i].ChatID, ReadOpts{Limit: scopedSummaryScan, Desc: true}, scope)
+		if err != nil {
+			return nil, err
+		}
+		chats[i].LastText, chats[i].LastTS, chats[i].MsgCount = "", time.Time{}, 0
+		if len(last) > 0 {
+			chats[i].LastText, chats[i].LastTS = last[0].Text, last[0].TS
+		}
+	}
+	return chats, nil
+}
+
+// scopedSummaryScan is how many of a shared chat's newest messages are read to
+// find the last one a scope admits; past that the summary shows none.
+const scopedSummaryScan = 50
+
+// ChatWhollyInScope reports whether every account that has seen the chat is in
+// scope, so its summary (last message, count, snippets) holds nothing from an
+// account the caller may not read.
+func (s *Store) ChatWhollyInScope(ctx context.Context, chatID string, scope *Scope) (bool, error) {
+	if scope == nil {
+		return true, nil
+	}
+	scope = s.BindScope(ctx, scope)
+	accounts, err := s.stringColumn(ctx, `SELECT account_id FROM chat_accounts WHERE chat_id = ?`, chatID)
+	if err != nil {
+		return false, err
+	}
+	platform, _, _ := strings.Cut(chatID, ":")
+	for _, acc := range accounts {
+		if !scope.Allows(platform, chatID, acc) {
+			return false, nil
+		}
+	}
+	return len(accounts) > 0, nil
 }
 
 // Read returns messages for a chat, oldest→newest, since the given time.

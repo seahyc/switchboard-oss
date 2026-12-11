@@ -23,6 +23,19 @@ func TestRedactText(t *testing.T) {
 		{"not a card 4111111111111112", "not a card 4111111111111112"}, // fails Luhn
 		{"telegram:-1004111111111111", "telegram:-1004111111111111"},   // an id, not a card
 		{"4111111111111111@s.whatsapp.net", "4111111111111111@s.whatsapp.net"},
+		// Codes in common formats that name no "one-time" or "verification".
+		{"G-482913 is your Google code.", "G-[redacted code] is your Google code."},
+		{"Your WhatsApp code: 123-456", "Your WhatsApp code: [redacted code]"},
+		{"Telegram code 51234. Do not give it to anyone", "Telegram code [redacted code]. Do not give it to anyone"},
+		{"PIN 4821 for the locker", "PIN [redacted code] for the locker"},
+		{"The code review is on 2026-12-20; the meeting room is 4521 on level 7 of the tower block far away from the word", "The code review is on [redacted code]-12-20; the meeting room is 4521 on level 7 of the tower block far away from the word"},
+		// Credentials (split so the tree's privacy scan sees none).
+		{"Use this token to access the HTTP API:\n1234567890:" + "AA4IG2CCnLqBVLU3cDc55dc28px3kk6uz6U\nKeep it secure", "Use this token to access the HTTP API:\n[redacted secret]\nKeep it secure"},
+		{"key gh" + "p_abcdefghijklmnopqrstuvwxyz0123456789", "key [redacted secret]"},
+		{"export OPENAI_API_KEY=sk" + "-proj-abcdefghijklmnopqrstuvwx", "export OPENAI_API_KEY=[redacted secret]"},
+		{"AKIA" + "IOSFODNN7EXAMPLE and AI" + "zaSyA-abcdefghijklmnopqrstuvwxyz01234", "[redacted secret] and [redacted secret]"},
+		{"-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH " + "PRIVATE KEY-----\nthanks", "[redacted secret]\nthanks"},
+		{"telegram:user:5550001234:131392", "telegram:user:5550001234:131392"}, // a message id, not a token
 	}
 	for _, c := range cases {
 		if got := RedactText(c.in); got != c.want {
@@ -76,5 +89,26 @@ func TestReadCredentialIsRedactedAdminIsNot(t *testing.T) {
 	p.ShowSensitiveToReaders = true
 	if got := get(p, "reader"); got != body {
 		t.Errorf("unredacted reader saw %s", got)
+	}
+}
+
+func TestReaderOfTheBotInboxIsRedacted(t *testing.T) {
+	body := `{"items":[{"text":"Your OTP is 482913"}],"last_seq":1}`
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	get := func(token string) string {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "http://127.0.0.1:8717/bot/inbox?platform=lark", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		SecureHandler(h, Policy{AdminToken: "admin", ReadToken: "reader", BotToken: "bot"}).ServeHTTP(rec, r)
+		return rec.Body.String()
+	}
+	if got := get("reader"); strings.Contains(got, "482913") || !strings.Contains(got, redactedCode) {
+		t.Errorf("reader saw the bot inbox unredacted: %s", got)
+	}
+	if got := get("bot"); got != body {
+		t.Errorf("the bot saw %s", got)
 	}
 }

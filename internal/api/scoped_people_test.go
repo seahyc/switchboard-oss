@@ -131,3 +131,41 @@ func TestScopedPeopleResolve(t *testing.T) {
 		t.Fatalf("reader hits = %s", got)
 	}
 }
+
+func TestScopedCardHidesWhatOtherAccountsSaw(t *testing.T) {
+	f := scopedFixture(t)
+	ctx := context.Background()
+	for _, m := range []event.Message{
+		{AccountID: "lark:bot", ChatID: "lark:oc_shared", Sender: event.Sender{PlatformUserID: "ou_erin"}, Text: "work hello"},
+		{AccountID: "lark:owner", ChatID: "lark:oc_shared", Sender: event.Sender{PlatformUserID: "ou_erin"}, Text: "owner-only reply"},
+		{AccountID: "lark:bot", ChatID: "lark:oc_bot", Sender: event.Sender{PlatformUserID: "ou_erin"}, Text: "bot dm"},
+	} {
+		m.Platform, m.ChatType, m.TS, m.Kind, m.Source = "lark", event.ChatGroup, time.Now().UTC(), event.KindText, event.SourceLive
+		m.SetID(m.Text)
+		if _, err := f.st.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.be.resolved = []PersonCard{{CanonicalID: "erin", Name: "Erin", Source: "graph",
+		Identities:    []CardIdentity{{Platform: "lark", UserID: "ou_erin"}},
+		SalienceScore: 0.9, SalienceTier: "inner", LastInteraction: 1700000000,
+		RecentChats: []ChatRef{{ChatID: "lark:oc_shared", LastTS: 1700000000, Snippet: "owner-only reply"},
+			{ChatID: "lark:oc_bot", LastTS: 1700000000, Snippet: "bot dm"}}}}
+	code, body := f.do(http.MethodGet, "/people/resolve?q=erin", "work-token", "")
+	if code != 200 {
+		t.Fatalf("resolve = %d %s", code, body)
+	}
+	if strings.Contains(body, "owner-only") || strings.Contains(body, "inner") {
+		t.Fatalf("work saw what the owner's account saw: %s", body)
+	}
+	var r ResolveResult
+	json.Unmarshal([]byte(body), &r)
+	if len(r.Hits) != 1 || len(r.Hits[0].RecentChats) != 2 || r.Hits[0].RecentChats[1].Snippet != "bot dm" ||
+		r.Hits[0].SalienceScore != 0 || r.Hits[0].LastInteraction != 0 {
+		t.Fatalf("work card = %+v", r.Hits)
+	}
+	_, body = f.do(http.MethodGet, "/chats", "work-token", "")
+	if strings.Contains(body, "owner-only") || !strings.Contains(body, "work hello") {
+		t.Fatalf("work chats = %s", body)
+	}
+}

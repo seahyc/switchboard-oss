@@ -11,7 +11,8 @@ import (
 // person appears only when an in-scope message is from them or mentions them,
 // and the card keeps only that evidence. Identities with no in-scope message,
 // and the contact details that came from them, are removed; recent chats are
-// limited to chats in scope. A directory card (an organisation's directory,
+// limited to chats in scope, without snippets from a chat an account out of
+// scope also saw. Scores worked out over every account are removed. A directory card (an organisation's directory,
 // Source "lark") is kept when the scope holds an account of that platform with
 // no chat filter.
 func scopeCards(ctx context.Context, st *store.Store, cards []PersonCard, scope *store.Scope) ([]PersonCard, error) {
@@ -61,12 +62,24 @@ func scopeCards(ctx context.Context, st *store.Store, cards []PersonCard, scope 
 			if err != nil {
 				return nil, err
 			}
-			if ok {
-				chats = append(chats, rc)
+			if !ok {
+				continue
 			}
+			// The snippet is the person's last message there, which an account
+			// out of scope may have seen; keep it only when every account that
+			// saw the chat is in scope.
+			if whole, err := st.ChatWhollyInScope(ctx, rc.ChatID, scope); err != nil {
+				return nil, err
+			} else if !whole {
+				rc.Snippet, rc.LastTS = "", 0
+			}
+			chats = append(chats, rc)
 		}
 		c.RecentChats = chats
 		c.MemberIDs = nil
+		// Salience and last interaction are worked out over every
+		// account (the core network, which a scoped credential may not read).
+		c.SalienceScore, c.SalienceTier, c.LastInteraction = 0, "", 0
 		out = append(out, c)
 	}
 	return out, nil
