@@ -143,3 +143,30 @@ func inList(list []string, s string) bool {
 	}
 	return false
 }
+
+// Unrestricted reports whether the scope admits every event: all accounts and
+// no platform or chat filter. A nil scope is unrestricted.
+func (sc *Scope) Unrestricted() bool {
+	if sc == nil {
+		return true
+	}
+	return inList(sc.Accounts, "*") && len(sc.Platforms) == 0 && len(sc.Chats) == 0 && len(sc.ExcludeChats) == 0
+}
+
+// HasPlatformAccount reports whether the scope admits some account of platform
+// with no chat filter: what a platform-wide view (an organisation's directory)
+// needs.
+func (sc *Scope) HasPlatformAccount(platform string) bool {
+	if sc == nil {
+		return true
+	}
+	if len(sc.Chats) > 0 || (len(sc.Platforms) > 0 && !inList(sc.Platforms, platform)) {
+		return false
+	}
+	for _, a := range sc.Accounts {
+		if a == "*" || strings.HasPrefix(a, platform+":") {
+			return true
+		}
+	}
+	return false
+}

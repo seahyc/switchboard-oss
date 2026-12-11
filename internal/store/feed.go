@@ -257,6 +257,12 @@ type FeedCursorInfo struct {
 	Seq        int64  `json:"seq"`
 	Lag        int64  `json:"lag"`
 	UpdatedAt  string `json:"updated_at"`
+	// BehindSeconds is how long ago the oldest feed row the cursor has not
+	// reached was written: 0 when caught up. A reader that stopped shows here
+	// before its row count grows.
+	BehindSeconds int64 `json:"behind_seconds"`
+	// OldestUnreadAt is when that row was written ("" when caught up).
+	OldestUnreadAt string `json:"oldest_unread_at,omitempty"`
 }
 
 // FeedCursors lists stored cursors (of one subscriber, or all when empty) with
@@ -286,7 +292,29 @@ func (s *Store) FeedCursors(ctx context.Context, subscriber string) ([]FeedCurso
 		c.Lag = max(head-c.Seq, 0)
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	now := time.Now().UTC()
+	for i := range out {
+		if out[i].Lag == 0 {
+			continue
+		}
+		var at string
+		err := s.roDB.QueryRowContext(ctx, `SELECT at FROM event_feed WHERE seq > ? ORDER BY seq LIMIT 1`, out[i].Seq).Scan(&at)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[i].OldestUnreadAt = at
+		if t, perr := time.Parse(time.RFC3339Nano, at); perr == nil {
+			out[i].BehindSeconds = max(int64(now.Sub(t).Seconds()), 0)
+		}
+	}
+	return out, nil
 }
 
 // Sighting is one account an event was seen through, and the chat it was in there.

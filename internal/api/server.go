@@ -224,7 +224,14 @@ func (s *Server) handleGrep(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("pattern required"))
 		return
 	}
-	res, err := s.be.Grep(r.Context(), pattern, q.Get("platform"), q.Get("person"), parseTime(q.Get("since")), parseInt(q.Get("limit"), 50))
+	limit := parseInt(q.Get("limit"), 50)
+	scope := principalOf(r).Scope
+	fetch := limit
+	if !scope.Unrestricted() {
+		// Matches are filtered after the scan, so ask for more to fill the page.
+		fetch = min(max(limit, 1)*4, 1000)
+	}
+	res, err := s.be.Grep(r.Context(), pattern, q.Get("platform"), q.Get("person"), parseTime(q.Get("since")), fetch)
 	if err != nil {
 		// A bad user regex is a 400, not a 500.
 		if errors.Is(err, store.ErrInvalidPattern) {
@@ -233,6 +240,15 @@ func (s *Server) handleGrep(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if !scope.Unrestricted() {
+		if res.Matches, err = s.be.Store().ScopeMessages(r.Context(), res.Matches, scope); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if limit > 0 && len(res.Matches) > limit {
+			res.Matches = res.Matches[:limit]
+		}
 	}
 	s.writeGrep(w, r, res)
 }
@@ -312,10 +328,25 @@ func (s *Server) handleConnectorHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMentions(w http.ResponseWriter, r *http.Request) {
-	msgs, err := s.be.Store().Mentions(r.Context(), parseTime(r.URL.Query().Get("since")), parseInt(r.URL.Query().Get("limit"), 100))
+	limit := parseInt(r.URL.Query().Get("limit"), 100)
+	scope := principalOf(r).Scope
+	fetch := limit
+	if !scope.Unrestricted() {
+		fetch = min(max(limit, 1)*4, 1000)
+	}
+	msgs, err := s.be.Store().Mentions(r.Context(), parseTime(r.URL.Query().Get("since")), fetch)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if !scope.Unrestricted() {
+		if msgs, err = s.be.Store().ScopeMessages(r.Context(), msgs, scope); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if limit > 0 && len(msgs) > limit {
+			msgs = msgs[:limit]
+		}
 	}
 	s.writeMessages(w, r, msgs)
 }
@@ -791,6 +822,12 @@ func (s *Server) handleResolvePerson(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if scope := principalOf(r).Scope; !scope.Unrestricted() {
+		if hits, err = scopeCards(r.Context(), s.be.Store(), hits, scope); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
 	if hits == nil {
 		hits = []PersonCard{} // emit [] not null
 	}
@@ -817,7 +854,26 @@ func (s *Server) handleMediaReproject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]int{"enqueued": n})
 }
 
+// mediaInScope reports whether the caller's scope admits the attachment: its
+// event must be in scope.
+func (s *Server) mediaInScope(r *http.Request, id string) bool {
+	scope := principalOf(r).Scope
+	if scope.Unrestricted() {
+		return true
+	}
+	row, found, err := s.be.Store().MediaByID(r.Context(), id)
+	if err != nil || !found {
+		return false
+	}
+	ok, err := s.be.Store().EventInScope(r.Context(), row.EventID, scope)
+	return err == nil && ok
+}
+
 func (s *Server) handleMediaMeta(w http.ResponseWriter, r *http.Request) {
+	if !s.mediaInScope(r, r.PathValue("id")) {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("media not found"))
+		return
+	}
 	meta, err := s.be.MediaInfo(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
@@ -827,6 +883,10 @@ func (s *Server) handleMediaMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaStream(w http.ResponseWriter, r *http.Request) {
+	if !s.mediaInScope(r, r.PathValue("id")) {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("media not found"))
+		return
+	}
 	rc, meta, err := s.be.MediaStream(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)

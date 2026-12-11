@@ -192,8 +192,24 @@ func TestFeedCursorsAndNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs, _ := s.FeedCursors(ctx, "bot")
-	if len(cs) != 1 || cs[0].Seq != 0 || cs[0].Lag != 1 {
+	if len(cs) != 1 || cs[0].Seq != 0 || cs[0].Lag != 1 || cs[0].OldestUnreadAt == "" {
 		t.Fatalf("cursors = %+v", cs)
+	}
+	// Time behind: the oldest unread row's age.
+	if _, err := s.db.ExecContext(ctx, `UPDATE event_feed SET at = ? WHERE seq = 1`, time.Now().Add(-2*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ = s.FeedCursors(ctx, "bot")
+	if cs[0].BehindSeconds < 7100 || cs[0].BehindSeconds > 7300 {
+		t.Fatalf("behind = %d", cs[0].BehindSeconds)
+	}
+	// Caught up: nothing behind.
+	if err := s.SetFeedCursor(ctx, "bot", "main", 1); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ = s.FeedCursors(ctx, "bot")
+	if cs[0].BehindSeconds != 0 || cs[0].OldestUnreadAt != "" {
+		t.Fatalf("caught up = %+v", cs[0])
 	}
 }
 

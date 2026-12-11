@@ -63,12 +63,16 @@ credentials. The daemon refuses to start otherwise.
 | `GET /chats` | only chats an account in scope has seen |
 | `GET /read` | only a chat in scope; only messages seen through an account in scope |
 | `GET /message` | 404 when out of scope |
-| `GET /search` | only matches in scope |
+| `GET /search`, `GET /grep` | only matches in scope |
+| `GET /mentions` | only mentions in scope |
+| `GET /people/resolve` | a person only when an in-scope message is from them or mentions them; the card keeps only those identities, the contact details that came from them, and recent chats in scope. Directory results (the Lark organisation directory) need an account of that platform in scope and no chat filter |
+| `GET /media/{id}`, `GET /media/{id}/meta` | 404 unless the attachment's message is in scope |
 | `GET /accounts` | only its accounts |
 
-Every other endpoint answers 403 for a subscriber, including people, mentions,
-grep, SQL, media, administration, sends and the bot endpoints. It stays 403
-until that endpoint applies a scope.
+Every other endpoint answers 403 for a subscriber, including the core network,
+SQL, coverage, administration, sends and the bot endpoints. It stays 403 until
+that endpoint applies a scope. `/query-sql` stays administrator and read
+credential only: arbitrary SQL cannot be scoped.
 
 ## One message, several accounts
 
@@ -94,6 +98,8 @@ POST /feed/ack {"cursor":"main","seq":<next>}
   Delivery is at least once; use the event `id` to deduplicate.
 - When nothing is new, `wait` long-polls for up to 30 seconds.
 - To replay, acknowledge an earlier seq.
-- `GET /feed/cursors` shows each cursor's lag behind the head.
+- `GET /feed/cursors` shows each cursor's lag behind the head: `lag` in rows,
+  and `behind_seconds`, the age of the oldest row it has not reached (0 when
+  caught up). A reader that stopped shows up here within the hour.
 - The feed starts when this version is first deployed. Earlier history is
   available through `/read` and `/search`.
