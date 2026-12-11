@@ -22,6 +22,8 @@ const (
 	PlatformInstagram = "instagram"
 	PlatformX         = "x"
 	PlatformSlack     = "slack"
+	// PlatformGDrive is Google Drive comments: a file is a chat, a comment thread a thread in it.
+	PlatformGDrive = "gdrive"
 )
 
 // Chat types.
