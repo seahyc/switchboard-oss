@@ -41,6 +41,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/igweb"
 	"github.com/seahyc/switchboard-oss/internal/media"
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
+	"github.com/seahyc/switchboard-oss/internal/store"
 	"github.com/seahyc/switchboard-oss/internal/xweb"
 )
 
@@ -262,11 +263,14 @@ func main() {
 		logger.Info("bot credential enabled", "per_min", *botPerMin, "per_day", *botPerDay)
 	}
 	var subscribers []api.Subscriber
+	var dataClasses []store.DataClass
 	if *subscribersFile != "" {
-		if subscribers, err = api.LoadSubscribers(*subscribersFile); err != nil {
+		sf, err := api.LoadSubscribersFile(*subscribersFile)
+		if err != nil {
 			logger.Error("subscribers", "err", err)
 			os.Exit(1)
 		}
+		subscribers, dataClasses = sf.Subscribers, sf.OwnerOnly.Classes
 		for _, sub := range subscribers {
 			for _, other := range []string{adminToken, readToken, botToken} {
 				if sum := sha256.Sum256([]byte(other)); other != "" && strings.EqualFold(hex.EncodeToString(sum[:]), sub.TokenSHA256) {
@@ -330,6 +334,7 @@ func main() {
 	media.SetMinFree(*mediaMinPct/100, int64(*mediaMinGB*1024*1024*1024))
 
 	d, err := daemon.New(daemon.Config{
+		DataClasses:         dataClasses,
 		DBPath:              *dbPath,
 		BotAllow:            botAllow,
 		BotGroupWindow:      *botGroupWindow,

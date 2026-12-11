@@ -159,6 +159,9 @@ func TestWorkerLinksNotStarvedByBacklog(t *testing.T) {
 // once: the second copy takes the first's text. The sandbox always fails, so
 // the second copy can only be done by reuse, and its path holds other bytes.
 func TestWorkerReadsAFileOnceAcrossMailboxes(t *testing.T) {
+	// The host's memory pressure must not pause this test's worker.
+	memPressure = func() (float64, bool) { return 0, false }
+	t.Cleanup(func() { memPressure = readMemPressure })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))

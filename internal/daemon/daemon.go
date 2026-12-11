@@ -109,6 +109,9 @@ type Daemon struct {
 // Config configures a Daemon.
 type Config struct {
 	APIPolicy api.Policy
+	// DataClasses classify events by kind of data (store.DataClass), from
+	// the subscribers file's owner_only.classes; none: no classification.
+	DataClasses []store.DataClass
 	// Watch, when set, runs subscribers' watchers and decision models
 	// (internal/watch) over their scoped feeds.
 	Watch *WatchConfig
@@ -178,6 +181,17 @@ func New(cfg Config) (*Daemon, error) {
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		return nil, err
+	}
+	if len(cfg.DataClasses) > 0 {
+		fn, platforms, err := watch.CompileClasses(cfg.DataClasses)
+		if err != nil {
+			st.Close()
+			return nil, err
+		}
+		if err := st.SetClassifier(context.Background(), store.ClassesHash(cfg.DataClasses), platforms, fn); err != nil {
+			st.Close()
+			return nil, fmt.Errorf("data classes: %w", err)
+		}
 	}
 	hub := api.NewHub()
 
@@ -1866,6 +1880,17 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 		go d.extract.Run(ctx)
 	}
 	go d.buildGrepIndex(ctx)
+	go func() {
+		// Events stored before the data classes (or before they changed) are
+		// classified in the background; until then they re-open nothing.
+		start := time.Now()
+		n, err := d.store.BackfillClasses(ctx, 500)
+		if err != nil && ctx.Err() == nil {
+			d.log.Warn("data classes: backfill stopped; the next start resumes", "classified", n, "err", err)
+		} else if n > 0 {
+			d.log.Info("data classes: stored events classified", "events", n, "took", time.Since(start).Round(time.Second).String())
+		}
+	}()
 
 	// Salience tick worker (#59/#15): periodically recomputes tiers so they SELF-HEAL
 	// after an interrupted startup reproject (the only other periodic RecomputeSalience

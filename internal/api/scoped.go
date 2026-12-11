@@ -67,68 +67,91 @@ var reservedNames = map[string]bool{RoleAdmin: true, RoleRead: true, RoleBot: tr
 
 // LoadSubscribers reads and checks a private subscribers file.
 func LoadSubscribers(path string) ([]Subscriber, error) {
+	f, err := LoadSubscribersFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return f.Subscribers, nil
+}
+
+// LoadSubscribersFile reads and checks a private subscribers file, keeping
+// its owner-only marking (the data classes the daemon classifies events by).
+func LoadSubscribersFile(path string) (SubscribersFile, error) {
 	b, err := privatefs.ReadSecret(path)
 	if err != nil {
-		return nil, fmt.Errorf("subscribers %s: %w", path, err)
+		return SubscribersFile{}, fmt.Errorf("subscribers %s: %w", path, err)
 	}
-	return ParseSubscribers(b)
+	return ParseSubscribersFile(b)
 }
 
 // ParseSubscribers parses and checks a subscribers file's content: names are
 // unique cursor-safe words, hashes are unique hex SHA-256 values, and every
 // scope names its accounts.
 func ParseSubscribers(b []byte) ([]Subscriber, error) {
+	f, err := ParseSubscribersFile(b)
+	if err != nil {
+		return nil, err
+	}
+	return f.Subscribers, nil
+}
+
+// ParseSubscribersFile is ParseSubscribers keeping the whole file.
+func ParseSubscribersFile(b []byte) (SubscribersFile, error) {
 	var f SubscribersFile
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
-		return nil, fmt.Errorf("subscribers: %w", err)
+		return SubscribersFile{}, fmt.Errorf("subscribers: %w", err)
 	}
 	if err := f.OwnerOnly.Validate(); err != nil {
-		return nil, fmt.Errorf("subscribers: %w", err)
+		return SubscribersFile{}, fmt.Errorf("subscribers: %w", err)
+	}
+	if _, _, err := watch.CompileClasses(f.OwnerOnly.Classes); err != nil {
+		return SubscribersFile{}, fmt.Errorf("subscribers: owner_only: %w", err)
 	}
 	names, hashes := map[string]bool{}, map[string]bool{}
 	for i, s := range f.Subscribers {
 		if !validName(s.Name) || reservedNames[s.Name] {
-			return nil, fmt.Errorf("subscribers[%d]: name %q: 1-64 letters, digits, '.', '_' or '-', and not a role name", i, s.Name)
+			return SubscribersFile{}, fmt.Errorf("subscribers[%d]: name %q: 1-64 letters, digits, '.', '_' or '-', and not a role name", i, s.Name)
 		}
 		h, err := hex.DecodeString(s.TokenSHA256)
 		if err != nil || len(h) != sha256.Size {
-			return nil, fmt.Errorf("subscribers[%d] %s: token_sha256 must be 64 hex digits", i, s.Name)
+			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: token_sha256 must be 64 hex digits", i, s.Name)
 		}
 		f.Subscribers[i].TokenSHA256 = strings.ToLower(s.TokenSHA256)
 		if names[s.Name] || hashes[f.Subscribers[i].TokenSHA256] {
-			return nil, fmt.Errorf("subscribers[%d] %s: duplicate name or credential", i, s.Name)
+			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: duplicate name or credential", i, s.Name)
 		}
 		names[s.Name], hashes[f.Subscribers[i].TokenSHA256] = true, true
 		if err := s.Scope.Validate(); err != nil {
-			return nil, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
+			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
 		}
 		if s.Owner && len(s.Audiences) > 0 {
-			return nil, fmt.Errorf("subscribers[%d] %s: audiences is for credentials that are not the owner's", i, s.Name)
+			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: audiences is for credentials that are not the owner's", i, s.Name)
 		}
 		if !s.Owner {
 			hidden, err := f.OwnerOnly.For(s.Audiences)
 			if err != nil {
-				return nil, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
 			}
 			f.Subscribers[i].Scope = s.Scope.Hidden(hidden)
+			f.Subscribers[i].Scope.Reopen = f.OwnerOnly.Reopens(s.Audiences)
 		}
 		if b := s.Budget; b != nil && (b.CallsPerMinute < 0 || b.CallsPerDay < 0 || b.USDPerDay < 0) {
-			return nil, fmt.Errorf("subscribers[%d] %s: budget values are not negative", i, s.Name)
+			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: budget values are not negative", i, s.Name)
 		}
 		for _, pat := range s.ContextFiles {
 			if _, err := path.Match(pat, ""); err != nil || pat == "" || strings.HasPrefix(pat, "/") || strings.Contains(pat, "..") {
-				return nil, fmt.Errorf("subscribers[%d] %s: context_files %q: a relative path pattern", i, s.Name, pat)
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: context_files %q: a relative path pattern", i, s.Name, pat)
 			}
 		}
 		for _, a := range s.SendAs {
 			if p, id, ok := strings.Cut(a, ":"); !ok || p == "" || id == "" || strings.ContainsAny(a, "*/ ") {
-				return nil, fmt.Errorf("subscribers[%d] %s: send_as %q: an exact account id, <platform>:<id>", i, s.Name, a)
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: send_as %q: an exact account id, <platform>:<id>", i, s.Name, a)
 			}
 		}
 	}
-	return f.Subscribers, nil
+	return f, nil
 }
 
 func validName(name string) bool {

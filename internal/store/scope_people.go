@@ -87,7 +87,7 @@ func (s *Store) EventInScope(ctx context.Context, eventID string, scope *Scope) 
 	if err != nil || !ok {
 		return false, err
 	}
-	if scope.Allows(m.Platform, m.ChatID, m.AccountID) {
+	if scope.AllowsEvent(eventID, m.Platform, m.ChatID, m.AccountID) {
 		return true, nil
 	}
 	seen, err := s.Sightings(ctx, []string{eventID})
@@ -95,7 +95,7 @@ func (s *Store) EventInScope(ctx context.Context, eventID string, scope *Scope) 
 		return false, err
 	}
 	for _, sg := range seen[eventID] {
-		if scope.Allows(sg.Platform, sg.ChatID, sg.AccountID) {
+		if scope.AllowsEvent(eventID, sg.Platform, sg.ChatID, sg.AccountID) {
 			return true, nil
 		}
 	}
