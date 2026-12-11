@@ -31,6 +31,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larktask"
 	"github.com/seahyc/switchboard-oss/internal/connectors/meta"
+	"github.com/seahyc/switchboard-oss/internal/connectors/openenvelope"
 	"github.com/seahyc/switchboard-oss/internal/connectors/slack"
 	"github.com/seahyc/switchboard-oss/internal/connectors/telegram"
 	"github.com/seahyc/switchboard-oss/internal/connectors/whatsapp"
@@ -97,6 +98,10 @@ func main() {
 		larkTaskState    = flag.String("larktask-state", "", "Lark Tasks state file (default: ~/.switchboard/larktask-state.json)")
 		larkTaskPoll     = flag.Duration("larktask-poll-interval", larktask.DefaultPollInterval, "how often Lark Tasks listings and recently active tasks are polled (at least 5s)")
 		larkTaskWarm     = flag.Duration("larktask-warm-interval", larktask.DefaultWarmInterval, "how often other open tasks are read in full and their comments listed")
+		oeURL            = flag.String("openenvelope-url", "", "OpenEnvelope base URL whose change feed (/api/agent/events) is archived, e.g. http://127.0.0.1:3101 (OpenEnvelope connector; read-only)")
+		oeTokenFile      = flag.String("openenvelope-token-file", "", "private file holding an OpenEnvelope read token with the events scope")
+		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
+		oePoll           = flag.Duration("openenvelope-poll-interval", openenvelope.DefaultPollInterval, "how often the OpenEnvelope feed is polled (at least 5s)")
 		gmailKeyring     = flag.String("gmail-keyring", "", "keyrings.alt PlaintextKeyring path (default: ~/.local/share/python_keyring/keyring_pass.cfg)")
 		gmailState       = flag.String("gmail-state", "", "Gmail historyId cursor file (default: ~/.switchboard/gmail-state.json)")
 		gmailAccts       = flag.String("gmail-accounts", "", "comma-separated allow-list of Gmail addresses (default: all gmail-scoped accounts)")
@@ -396,6 +401,21 @@ func main() {
 					logger.Info("registered connector", "platform", "larktask", "tasklists", len(splitNonEmpty(*larkTaskLists)), "my_tasks", *larkTaskMine)
 				}
 			}
+		}
+	}
+	if *oeURL != "" {
+		oe, err := openenvelope.New(openenvelope.Config{
+			BaseURL:      *oeURL,
+			TokenFile:    *oeTokenFile,
+			StatePath:    *oeState,
+			PollInterval: *oePoll,
+			Logger:       logger,
+		})
+		if err != nil {
+			logger.Error("openenvelope connector init failed — skipping", "err", err)
+		} else {
+			d.Register(oe)
+			logger.Info("registered connector", "platform", "openenvelope")
 		}
 	}
 	if *gmailOn {

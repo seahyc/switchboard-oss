@@ -26,6 +26,9 @@ const (
 	PlatformGDrive = "gdrive"
 	// PlatformLarkTask is Lark Tasks: a task is a chat, its changes and comments the messages in it.
 	PlatformLarkTask = "larktask"
+	// PlatformOpenEnvelope is an OpenEnvelope server's change feed: its owner's arrivals,
+	// departures and movements, and answers to questions asked on their phone.
+	PlatformOpenEnvelope = "openenvelope"
 )
 
 // Chat types.
@@ -43,6 +46,9 @@ const (
 	// ChatTask is a task-as-chat (Lark Tasks): the task's changes are system
 	// messages and its comments text messages.
 	ChatTask = "task"
+	// ChatContext is a stream of facts about the owner (location, phone answers), not a
+	// conversation with anyone.
+	ChatContext = "context"
 )
 
 // Message kinds.
