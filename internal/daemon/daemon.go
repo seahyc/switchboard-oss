@@ -698,6 +698,23 @@ func (d *Daemon) BackfillBefore(ctx context.Context, chatID string, before time.
 	return d.safeAnchoredBackfill(bctx, c.Name(), ab, chatID, id, fromMe, ts, 200)
 }
 
+// RepairTelegramText restores Telegram messages archived as empty media (see
+// store.RepairTelegramText), reading the unreadable ones again through the
+// Telegram connector. The result goes straight to the store: the pipeline,
+// subscribers and outbound sends are not involved.
+func (d *Daemon) RepairTelegramText(ctx context.Context, opts store.TextRepairOptions) (store.TextRepairReport, error) {
+	var fetch store.TelegramFetcher
+	if c, ok := d.connectors[event.PlatformTelegram]; ok {
+		if f, ok := c.(connectors.MessageFetcher); ok {
+			fetch = f.FetchMessages
+		}
+	}
+	if fetch == nil {
+		return store.TextRepairReport{}, fmt.Errorf("telegram text repair: %w %q", connectors.ErrNoConnector, event.PlatformTelegram)
+	}
+	return d.store.RepairTelegramText(ctx, opts, fetch)
+}
+
 // safeAnchoredBackfill runs a connector's anchored backfill under recover().
 func (d *Daemon) safeAnchoredBackfill(ctx context.Context, name string, ab connectors.AnchoredBackfiller, chatID, oldestID string, fromMe bool, oldestTS time.Time, count int) (err error) {
 	defer func() {

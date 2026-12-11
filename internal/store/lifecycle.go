@@ -34,7 +34,14 @@ func projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Message, selfIDs 
 		if m.EditedTS != nil {
 			changed = *m.EditedTS
 		}
-		if m.Kind != event.KindDelete && !changed.After(old) {
+		// Edits are ordered by edit time, then by arrival. Telegram's edit time has
+		// one-second resolution and a bot streams its answer by editing several
+		// times a second, so edits of the same second are told apart by the order
+		// they reached the log: this event was appended after the one that set the
+		// stored version, so at an equal edit time it is the newer state. Only an
+		// edit from an earlier second is stale. (A repeat of an edit already applied
+		// has the same id and never gets this far.)
+		if m.Kind != event.KindDelete && changed.Before(old) {
 			return nil
 		}
 	}

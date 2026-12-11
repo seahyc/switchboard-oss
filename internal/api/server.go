@@ -71,6 +71,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /reproject", s.handleReproject)
 	s.mux.HandleFunc("POST /reextract-lid-phones", s.handleReextractLIDPhones)
 	s.mux.HandleFunc("POST /repair/telegram-edits", s.handleRepairTelegramEdits)
+	s.mux.HandleFunc("POST /repair/telegram-text", s.handleRepairTelegramText)
 	s.mux.HandleFunc("POST /media/reextract-refs", s.handleReextractMediaRefs)
 	s.mux.HandleFunc("POST /media/revalidate", s.handleRevalidateMedia)
 	s.mux.HandleFunc("POST /social/ingest", s.handleSocialIngest)
@@ -837,6 +838,28 @@ func (s *Server) handleRepairTelegramEdits(w http.ResponseWriter, r *http.Reques
 	}
 	slog.Info("telegram edit repair", "apply", opts.Apply, "misdirected_events", rep.MisdirectedEvents,
 		"messages", rep.Messages, "changes", rep.Changes, "elapsed_ms", rep.ElapsedMs)
+	writeJSON(w, rep)
+}
+
+// handleRepairTelegramText restores Telegram messages that an older connector
+// archived as empty media (POST /repair/telegram-text, body:
+// store.TextRepairOptions). A dry run unless apply is set; even a dry run reads
+// the affected messages from Telegram, which changes nothing there. Nothing is
+// ingested, emitted to subscribers or sent.
+func (s *Server) handleRepairTelegramText(w http.ResponseWriter, r *http.Request) {
+	var opts store.TextRepairOptions
+	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	rep, err := s.be.RepairTelegramText(r.Context(), opts)
+	if err != nil {
+		slog.Error("API telegram text repair failed", "apply", opts.Apply, "changes_so_far", rep.Changes, "err", err)
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	slog.Info("telegram text repair", "apply", opts.Apply, "unreadable", rep.Unreadable,
+		"link_previews", rep.LinkPreviews, "changes", rep.Changes, "elapsed_ms", rep.ElapsedMs)
 	writeJSON(w, rep)
 }
 

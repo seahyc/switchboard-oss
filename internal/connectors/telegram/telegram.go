@@ -101,6 +101,7 @@ type Connector struct {
 var (
 	_ connectors.Connector            = (*Connector)(nil)
 	_ connectors.ButtonTapper         = (*Connector)(nil)
+	_ connectors.MessageFetcher       = (*Connector)(nil)
 	_ connectors.PollVoter            = (*Connector)(nil)
 	_ connectors.ChatMetadataProvider = (*Connector)(nil)
 	_ connectors.InteractiveAuth      = (*Connector)(nil)
@@ -876,6 +877,67 @@ func (c *Connector) TapButton(ctx context.Context, chatID, msgID, buttonID strin
 		return "", fmt.Errorf("telegram: getBotCallbackAnswer: %w", err)
 	}
 	return ans.Message, nil
+}
+
+// fetchMessagesChunk is the most ids one getMessages call takes.
+const fetchMessagesChunk = 100
+
+// FetchMessages re-reads messages of one chat by id (messages.getMessages, or
+// channels.getMessages for a channel) and maps them like a backfill. Messages
+// Telegram no longer has come back empty and are left out. Nothing is marked
+// read and nothing is emitted: the caller decides what to do with the result.
+func (c *Connector) FetchMessages(ctx context.Context, chatID string, msgIDs []string) ([]event.Message, error) {
+	api, err := c.awaitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	peer, err := c.peers.resolve(chatID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]tg.InputMessageClass, 0, len(msgIDs))
+	for _, id := range msgIDs {
+		n, err := localMsgID(id)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, &tg.InputMessageID{ID: n})
+	}
+	var out []event.Message
+	for from := 0; from < len(ids); from += fetchMessagesChunk {
+		chunk := ids[from:min(from+fetchMessagesChunk, len(ids))]
+		var res tg.MessagesMessagesClass
+		if ch, ok := peer.(*tg.InputPeerChannel); ok {
+			res, err = api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+				Channel: &tg.InputChannel{ChannelID: ch.ChannelID, AccessHash: ch.AccessHash},
+				ID:      chunk,
+			})
+		} else {
+			// Outside channels a message id is unique to the account, so the
+			// request names no chat; the chat check below keeps strays out.
+			res, err = api.MessagesGetMessages(ctx, chunk)
+		}
+		if err != nil {
+			return out, fmt.Errorf("telegram: getMessages: %w", err)
+		}
+		msgs, users, chats := extractMessages(res)
+		c.peers.learnFromClasses(users, chats)
+		ix := entityIndex{
+			selfID:   c.selfID(),
+			users:    indexUsers(users),
+			chats:    indexChats(chats),
+			channels: indexChannels(chats),
+			cache:    c.peers,
+		}
+		for _, mc := range msgs {
+			m, ok := mc.(*tg.Message)
+			if !ok || canonicalChatID(m.PeerID) != chatID {
+				continue
+			}
+			out = append(out, mapMessage(m, ix, event.SourceBackfill, time.Now()))
+		}
+	}
+	return out, nil
 }
 
 // VotePoll casts a vote in a poll via messages.sendVote. option is the base64 of

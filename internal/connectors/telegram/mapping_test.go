@@ -240,10 +240,10 @@ func TestMapMessage_InlineButtons(t *testing.T) {
 		Date:    int(time.Now().Unix()),
 		Message: "confirm?",
 		ReplyMarkup: &tg.ReplyInlineMarkup{
-			Rows: []tg.KeyboardButtonRow{{
-				Buttons: []tg.KeyboardButtonClass{
-					&tg.KeyboardButtonCallback{Text: "Yes", Data: []byte("confirm_yes")},
-					&tg.KeyboardButtonURL{Text: "Docs", URL: "https://x"},
+			Rows: []tg.KeyboardInlineButtonRow{{
+				Buttons: []tg.KeyboardInlineButton{
+					{Text: "Yes", Type: &tg.InlineButtonTypeCallback{Data: []byte("confirm_yes")}},
+					{Text: "Docs", Type: &tg.InlineButtonTypeURL{URL: "https://x"}},
 				},
 			}},
 		},

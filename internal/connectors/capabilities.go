@@ -15,6 +15,14 @@ import (
 // (WhatsApp polls vs Lark card actions vs Telegram inline keyboards) out of the
 // base interface.
 
+// MessageFetcher re-reads messages from the platform by id, mapped like a
+// backfill. It returns the messages the platform still has; one it no longer
+// has (deleted) is left out. Repairs use it to restore archived rows whose
+// content an older connector could not read.
+type MessageFetcher interface {
+	FetchMessages(ctx context.Context, chatID string, msgIDs []string) ([]event.Message, error)
+}
+
 // ButtonTapper taps an inline/card button. Returns an optional result id.
 type ButtonTapper interface {
 	TapButton(ctx context.Context, chatID, msgID, buttonID string) (string, error)

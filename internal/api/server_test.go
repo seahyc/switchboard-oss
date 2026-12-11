@@ -22,6 +22,7 @@ import (
 // fakeBackend implements Backend over a real store with stubbed write actions.
 type fakeBackend struct {
 	st        *store.Store
+	fetch     store.TelegramFetcher // for the text repair; nil = no Telegram connection
 	lastSend  connectors.SendRequest
 	sendErr   error // when set, Send returns it (for status-classification tests)
 	lastMedia SendMediaBody
@@ -41,6 +42,9 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) Store() *store.Store { return f.st }
+func (f *fakeBackend) RepairTelegramText(ctx context.Context, opts store.TextRepairOptions) (store.TextRepairReport, error) {
+	return f.st.RepairTelegramText(ctx, opts, f.fetch)
+}
 func (f *fakeBackend) Send(_ context.Context, req connectors.SendRequest) (string, error) {
 	f.lastSend = req
 	if f.sendErr != nil {
