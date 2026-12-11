@@ -40,12 +40,24 @@ func (d *Daemon) botOf(platform string) (connectors.BotMessenger, error) {
 
 // BotInbox implements api.Backend.
 func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, limit int) (api.BotInboxResult, error) {
-	if _, err := d.botOf(platform); err != nil {
+	bm, err := d.botOf(platform)
+	if err != nil {
 		return api.BotInboxResult{}, err
 	}
+	// The connector may learn its bot only on the first message after a
+	// restart; ask now (cached once known), so the inbox does not fall back to
+	// the old table, and its seqs, until a message arrives.
+	_, idErr := bm.BotIdentity(ctx)
 	from := store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0, Requests: d.requestsOn()}
 	if view, account, botID, ok := d.botViewAccount(platform); ok {
 		return d.botInboxView(ctx, platform, view, account, botID, after, limit, from) // botview.go
+	}
+	if after >= botViewBase {
+		// A view cursor: never read it against the old table, which it is far past.
+		if idErr == nil {
+			idErr = fmt.Errorf("%w: %s bot inbox view unavailable", connectors.ErrNoBot, platform)
+		}
+		return api.BotInboxResult{}, idErr
 	}
 	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, from)
 	if err != nil {

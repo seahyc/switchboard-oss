@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -127,5 +128,66 @@ func TestOldBotInboxCursorMovesToTheFeed(t *testing.T) {
 	got := itemIDs(t, res.Items)
 	if len(got) != 2 || got[0] != "lark:om_2/" || got[1] != "lark:om_3/" || res.Items[0].Seq < botViewBase {
 		t.Fatalf("items = %v (%+v)", got, res.Items)
+	}
+}
+
+// lazyBotConnector learns its bot's id only when asked (as Lark does after a
+// restart), and can be told the lookup fails.
+type lazyBotConnector struct {
+	viewBotConnector
+	known, down bool
+}
+
+func (l *lazyBotConnector) BotIdentity(context.Context) (connectors.BotIdentity, error) {
+	if l.down {
+		return connectors.BotIdentity{}, errors.New("bot info unavailable")
+	}
+	l.known = true
+	return connectors.BotIdentity{ID: "ou_bot"}, nil
+}
+
+func (l *lazyBotConnector) AccountIDs() []string {
+	if !l.known {
+		return []string{"lark:ou_me"}
+	}
+	return l.viewBotConnector.AccountIDs()
+}
+
+func (l *lazyBotConnector) BotAccountIDs() []string {
+	if !l.known {
+		return nil
+	}
+	return l.viewBotConnector.BotAccountIDs()
+}
+
+// After a restart, before any message has made the connector look its bot up,
+// the inbox is still the view: a reader's view cursor keeps working, and while
+// the bot cannot be looked up a view cursor is never read against the old
+// table (whose seqs it is far past).
+func TestBotInboxStaysAViewAfterARestart(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &lazyBotConnector{viewBotConnector: viewBotConnector{fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}}}
+	d.Register(fc)
+	ctx := context.Background()
+	ingestLark(t, d, "om_1", "lark:ou_bot", event.ChatDM, "ou_ann", "hello")
+
+	fc.down = true
+	res, err := d.BotInbox(ctx, event.PlatformLark, botViewBase+1, 10)
+	if err == nil && (len(res.Items) != 0 || res.LastSeq < botViewBase) {
+		t.Fatalf("bot unknown: a view cursor got %+v", res)
+	}
+
+	fc.down = false
+	start, err := d.BotInbox(ctx, event.PlatformLark, -1, 10)
+	if err != nil || start.LastSeq < botViewBase {
+		t.Fatalf("after a restart the inbox left the view: %+v, %v", start, err)
+	}
+	ingestLark(t, d, "om_2", "lark:ou_bot", event.ChatDM, "ou_ann", "again")
+	res, err = d.BotInbox(ctx, event.PlatformLark, start.LastSeq, 10)
+	if err != nil || len(res.Items) != 1 {
+		t.Fatalf("read on = %+v, %v", res, err)
 	}
 }
