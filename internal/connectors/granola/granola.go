@@ -7,11 +7,16 @@
 //     with the note's summary ("granola:<note id>:summary") and one message per
 //     speaker turn of its transcript ("granola:<note id>:t<n>"), so a meeting is
 //     searchable and replayable like any conversation.
-//   - The account is the key's owner, "granola:<owner email>", learned from the notes.
+//   - The account is the key's owner, "granola:<owner email>", configured (-granola-owner):
+//     the key also lists notes colleagues shared with its owner, so a note's own owner
+//     is not the account. Only notes the configured owner owns speak as self; a shared
+//     note's summary and its "me" turns are the colleague's. Without an owner the
+//     connector does not start.
 //   - Polling asks for notes updated after the last one seen (with an overlap), so a
 //     note recorded while the recording machine was offline arrives when it is
 //     summarised, whenever that is. A note is fetched again only when its updated_at
-//     changed; ids are stable, so a refetched note replaces its earlier events.
+//     changed; ids are stable, so a refetched note replaces its earlier events (the
+//     summary, and the turns when the transcript changed, are sent as edits).
 //   - The key lives in a 0600 file, read per request and never logged. The state file
 //     (cursor and the updated_at of each note seen) is private too.
 //   - Read-only: Send and React are unsupported.
@@ -55,8 +60,11 @@ const (
 
 // Config configures the connector.
 type Config struct {
-	BaseURL      string // default DefaultBaseURL
-	TokenFile    string // file holding the personal API key
+	BaseURL   string // default DefaultBaseURL
+	TokenFile string // file holding the personal API key
+	// Owner is the email of the key's owner (required): the account, and the
+	// only note owner whose words are self.
+	Owner        string
 	StatePath    string // default ~/.switchboard/granola-state.json
 	PollInterval time.Duration
 	// Lookback is how far back the first run (no cursor yet) and Backfill reach.
@@ -70,6 +78,8 @@ type stateFile struct {
 	Cursor string            `json:"cursor,omitempty"` // newest updated_at handled, RFC 3339
 	Seen   map[string]string `json:"seen,omitempty"`   // note id -> updated_at handled
 	Titles map[string]string `json:"titles,omitempty"` // note id -> chat title
+	// Transcripts: note id -> signature of the transcript sent (see transcriptSig).
+	Transcripts map[string]string `json:"transcripts,omitempty"`
 }
 
 // Connector is the Granola implementation of connectors.Connector.
@@ -108,6 +118,12 @@ func New(cfg Config) (*Connector, error) {
 	if cfg.TokenFile == "" {
 		return nil, errors.New("granola: token file is required")
 	}
+	cfg.Owner = strings.TrimSpace(cfg.Owner)
+	if cfg.Owner == "" || !strings.Contains(cfg.Owner, "@") {
+		// Shared notes are listed too: without knowing whose key it is, a
+		// colleague's note would be filed as the owner's own words.
+		return nil, errors.New("granola: the key owner's email is required (-granola-owner)")
+	}
 	if cfg.StatePath == "" {
 		cfg.StatePath = DefaultStatePath()
 	}
@@ -136,6 +152,7 @@ func New(cfg Config) (*Connector, error) {
 			return nil, fmt.Errorf("granola: parse state: %w", err)
 		}
 	}
+	c.state.Owner = cfg.Owner
 	return c, nil
 }
 
@@ -318,33 +335,41 @@ func (c *Connector) takeIn(ctx context.Context, after time.Time, source string, 
 			continue
 		}
 		if s.DeletedAt != nil {
-			c.markSeen(s, "")
+			c.markSeen(s, "", "")
 			continue
 		}
 		n, err := c.fetch(ctx, s.ID)
 		if errors.Is(err, errGone) {
-			c.markSeen(s, "")
+			c.markSeen(s, "", "")
 			continue
 		}
 		if err != nil {
 			return err
 		}
 		done++
-		for _, m := range toMessages(n, source) {
+		msgs, sig := toMessages(n, source, c.cfg.Owner, c.sentSig(n.ID))
+		for _, m := range msgs {
 			select {
 			case out <- m:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
-		if err := c.markSeen(s, chatTitle(n)); err != nil {
+		if err := c.markSeen(s, chatTitle(n), sig); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *Connector) markSeen(s NoteSummary, title string) error {
+// sentSig is the transcript signature last sent for a note ("" if none).
+func (c *Connector) sentSig(id string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state.Transcripts[id]
+}
+
+func (c *Connector) markSeen(s NoteSummary, title, sig string) error {
 	c.mu.Lock()
 	if c.state.Seen == nil || len(c.state.Seen) > maxSeen {
 		c.state.Seen = map[string]string{}
@@ -352,12 +377,15 @@ func (c *Connector) markSeen(s NoteSummary, title string) error {
 	if c.state.Titles == nil || len(c.state.Titles) > maxSeen {
 		c.state.Titles = map[string]string{}
 	}
+	if c.state.Transcripts == nil || len(c.state.Transcripts) > maxSeen {
+		c.state.Transcripts = map[string]string{}
+	}
 	c.state.Seen[s.ID] = s.UpdatedAt
 	if title != "" {
 		c.state.Titles[s.ID] = title
 	}
-	if s.Owner.Email != "" {
-		c.state.Owner = s.Owner.Email
+	if sig != "" {
+		c.state.Transcripts[s.ID] = sig
 	}
 	if t, err := time.Parse(time.RFC3339Nano, s.UpdatedAt); err == nil {
 		if cur, err := time.Parse(time.RFC3339, c.state.Cursor); err != nil || t.After(cur) {
@@ -383,13 +411,20 @@ func (c *Connector) Backfill(ctx context.Context, chatID string, since time.Time
 		if err != nil {
 			return err
 		}
-		for _, m := range toMessages(n, event.SourceBackfill) {
+		msgs, sig := toMessages(n, event.SourceBackfill, c.cfg.Owner, c.sentSig(n.ID))
+		for _, m := range msgs {
 			select {
 			case out <- m:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
+		c.mu.Lock()
+		if c.state.Transcripts == nil {
+			c.state.Transcripts = map[string]string{}
+		}
+		c.state.Transcripts[n.ID] = sig
+		c.mu.Unlock()
 		return nil
 	}
 	if since.IsZero() {

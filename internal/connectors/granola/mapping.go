@@ -1,6 +1,8 @@
 package granola
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -163,16 +165,34 @@ func turns(items []TranscriptItem) []turn {
 	return out
 }
 
-// toMessages maps a note to its summary message and one message per speaker turn.
-func toMessages(n Note, source string) []event.Message {
+// transcriptSig identifies a transcript's turns ("<hash>:<turn count>"), so a
+// refetched note whose transcript changed re-sends its turns as edits.
+func transcriptSig(trs []turn) string {
+	h := sha256.New()
+	for _, tr := range trs {
+		fmt.Fprintf(h, "%s\x00%t\x00%s\x00%s\x00", tr.name, tr.self, tr.start, strings.Join(tr.parts, " "))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8]) + ":" + fmt.Sprint(len(trs))
+}
+
+// toMessages maps a note to its summary message and one message per speaker
+// turn. self is the configured owner of the API key: the account is
+// granola:<self> for every note, and only a note self owns speaks as self.
+// The key also lists notes colleagues shared with its owner; those are the
+// colleague's words ("me" in their transcript is them). prevSig is the
+// transcript signature sent last time ("" for a note not seen before): when it
+// differs, the turns go out as edits of the turns already stored. It returns
+// the messages and the transcript's signature now.
+func toMessages(n Note, source, self, prevSig string) ([]event.Message, string) {
 	if n.ID == "" {
-		return nil
+		return nil, prevSig
 	}
 	now := time.Now().UTC()
-	account := event.PlatformGranola + ":" + n.Owner.Email
+	account := AccountID(self)
 	chat := chatID(n.ID)
 	began := start(n)
-	owner := event.Sender{PlatformUserID: n.Owner.Email, DisplayName: str(n.Owner.Name), Email: n.Owner.Email, IsSelf: true}
+	mine := strings.EqualFold(strings.TrimSpace(n.Owner.Email), strings.TrimSpace(self))
+	owner := event.Sender{PlatformUserID: n.Owner.Email, DisplayName: str(n.Owner.Name), Email: n.Owner.Email, IsSelf: mine}
 
 	var head []string
 	head = append(head, "Meeting notes: "+chatTitle(n))
@@ -205,7 +225,11 @@ func toMessages(n Note, source string) []event.Message {
 	}
 	text := strings.Join(head, "\n") + "\n\n" + body
 	if p := strings.TrimSpace(str(n.PrivateNotes)); p != "" {
-		text += "\n\nMy notes:\n" + p
+		label := "My notes:"
+		if !mine {
+			label = "Notes by " + noteOwnerName(n) + ":"
+		}
+		text += "\n\n" + label + "\n" + p
 	}
 	summaryRaw := n
 	summaryRaw.Transcript = nil
@@ -227,12 +251,26 @@ func toMessages(n Note, source string) []event.Message {
 	if t, ok := parseTime(n.UpdatedAt); ok && !t.Equal(began) && t.After(began) {
 		msgs[0].EditedTS = &t
 	}
-	for i, tr := range turns(n.Transcript) {
+	trs := turns(n.Transcript)
+	sig := transcriptSig(trs)
+	// Turn ids are positions, and the store keeps the first message under an
+	// id: a changed transcript is therefore sent as edits (at the note's
+	// update time), which replace the stored turns' text.
+	var editedAt *time.Time
+	if prevSig != "" && prevSig != sig {
+		t := now
+		if u, ok := parseTime(n.UpdatedAt); ok {
+			t = u
+		}
+		editedAt = &t
+	}
+	for i, tr := range trs {
 		ts, ok := parseTime(tr.start)
 		if !ok {
 			ts = began.Add(time.Duration(i) * time.Second)
 		}
-		sender := event.Sender{DisplayName: tr.name, IsSelf: tr.self}
+		// "me" is whoever recorded the note: its owner, self only if that is us.
+		sender := event.Sender{DisplayName: tr.name}
 		if tr.self {
 			sender = owner
 		}
@@ -248,10 +286,26 @@ func toMessages(n Note, source string) []event.Message {
 			Kind:       event.KindText,
 			Text:       strings.Join(tr.parts, " "),
 			ReplyTo:    chat + ":summary",
+			EditedTS:   editedAt,
 			Source:     source,
 			IngestedAt: now,
 			Raw:        raw,
 		})
 	}
-	return msgs
+	return msgs, sig
+}
+
+// AccountID is the account a key's notes are filed under.
+func AccountID(owner string) string {
+	return event.PlatformGranola + ":" + strings.ToLower(strings.TrimSpace(owner))
+}
+
+func noteOwnerName(n Note) string {
+	if nm := strings.TrimSpace(str(n.Owner.Name)); nm != "" {
+		return nm
+	}
+	if n.Owner.Email != "" {
+		return n.Owner.Email
+	}
+	return "the note's owner"
 }

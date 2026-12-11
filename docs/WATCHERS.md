@@ -42,6 +42,22 @@ A watcher is declarative JSON:
   (`$ENV` and `env` are empty), no `input`, no modules, a 100 ms limit, and
   only the event as input. A watcher can only narrow what the scope admits.
   A match that errors on an event is noted on the outcome and skipped.
+- jq runs inside the daemon on every event, so it is held to limits. When
+  written: at most 4000 characters, no `+=` or `*=`, no functions whose names
+  start with `_`, and no literal count over 100000 (`range(1e9)`,
+  `"x" * 1e9`). When run: one value may hold at most 8 MB of text and 262144
+  values (a value that refers to itself counts every reference), integers at
+  most 65536 bits, and a run may allocate at most 128 MB besides its 100 ms.
+  Built-ins that can build values are checked after each call, except those
+  that only select (`select`, `first`, `last`, `limit`, `recurse`, `getpath`,
+  `values`, `objects`, …), so other functions cannot stand in a path
+  expression (`del(f)`, `path(f)`, the left of `|=`).
+- A watcher whose `match` or `transform` overruns (time, memory or size) three
+  runs in a row is **disabled by switchboard**: a new version with
+  `"enabled": false`, written `by` `switchboard` with the reason as its `note`
+  (both shown by `GET /watchers`). A stored watcher that no longer passes the
+  checks is disabled the same way when loaded. Disabled watchers never run;
+  write the watcher again to turn it back on.
 - `action` is `wake`, `digest`, `drop`, or `decide:<model>`.
 - `jev` is an inline yes/no question (`{"instructions", "criteria",
   "threshold"}`): below the threshold, evaluation goes on to the next watcher.

@@ -112,6 +112,7 @@ func main() {
 		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
 		oePoll           = flag.Duration("openenvelope-poll-interval", openenvelope.DefaultPollInterval, "how often the OpenEnvelope feed is polled (at least 5s)")
 		granolaKeyFile   = flag.String("granola-key-file", "", "private file holding a Granola personal API key (Granola app: Connect > Personal API keys); turns on the read-only Granola connector")
+		granolaOwner     = flag.String("granola-owner", "", "email of the Granola key's owner (required with -granola-key-file): the account, and the only note owner whose words are self (notes colleagues share are listed too)")
 		granolaState     = flag.String("granola-state", "", "Granola cursor file (default: ~/.switchboard/granola-state.json)")
 		granolaPoll      = flag.Duration("granola-poll-interval", granola.DefaultPollInterval, "how often Granola is asked for changed notes (at least 1m)")
 		granolaLookback  = flag.Duration("granola-lookback", granola.DefaultLookback, "how far back the first Granola poll and a Granola backfill reach")
@@ -424,6 +425,7 @@ func main() {
 	if *granolaKeyFile != "" {
 		gr, err := granola.New(granola.Config{
 			TokenFile:    *granolaKeyFile,
+			Owner:        *granolaOwner,
 			StatePath:    *granolaState,
 			PollInterval: *granolaPoll,
 			Lookback:     *granolaLookback,

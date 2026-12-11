@@ -208,16 +208,21 @@ func (s *Store) WatchAudit(ctx context.Context, sub, actor, kind, name, action s
 // WatchObjects lists a subscriber's current objects of kind (with deleted ones
 // when all), by name. An empty subscriber lists every subscriber's.
 func (s *Store) WatchObjects(ctx context.Context, sub, kind string, all bool) ([]WatchObject, error) {
-	q := `SELECT subscriber, kind, name, version, spec, deleted, updated_at, updated_by FROM watch_objects WHERE kind = ?`
+	// The current version's note travels with it: it says why switchboard
+	// disabled a watcher.
+	q := `SELECT o.subscriber, o.kind, o.name, o.version, o.spec, o.deleted, o.updated_at, o.updated_by, COALESCE(v.note, '')
+		FROM watch_objects o LEFT JOIN watch_versions v
+		ON v.subscriber = o.subscriber AND v.kind = o.kind AND v.name = o.name AND v.version = o.version
+		WHERE o.kind = ?`
 	args := []any{kind}
 	if sub != "" {
-		q += ` AND subscriber = ?`
+		q += ` AND o.subscriber = ?`
 		args = append(args, sub)
 	}
 	if !all {
-		q += ` AND deleted = 0`
+		q += ` AND o.deleted = 0`
 	}
-	rows, err := s.roDB.QueryContext(ctx, q+` ORDER BY subscriber, name`, args...)
+	rows, err := s.roDB.QueryContext(ctx, q+` ORDER BY o.subscriber, o.name`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +232,7 @@ func (s *Store) WatchObjects(ctx context.Context, sub, kind string, all bool) ([
 		var o WatchObject
 		var spec string
 		var d int
-		if err := rows.Scan(&o.Subscriber, &o.Kind, &o.Name, &o.Version, &spec, &d, &o.At, &o.By); err != nil {
+		if err := rows.Scan(&o.Subscriber, &o.Kind, &o.Name, &o.Version, &spec, &d, &o.At, &o.By, &o.Note); err != nil {
 			return nil, err
 		}
 		o.Spec, o.Deleted = json.RawMessage(spec), d != 0
