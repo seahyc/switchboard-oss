@@ -422,6 +422,18 @@ type FeedCursorInfo struct {
 	OldestUnreadAt string `json:"oldest_unread_at,omitempty"`
 }
 
+// DeleteFeedCursor retires a reader's cursor (one that nothing reads any
+// more, so it no longer counts as lagging). It reports whether one existed. A
+// reader that comes back starts again at the feed head, as a new cursor does.
+func (s *Store) DeleteFeedCursor(ctx context.Context, subscriber, name string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM feed_cursors WHERE subscriber = ? AND name = ?`, subscriber, name)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // FeedCursors lists stored cursors (of one subscriber, or all when empty) with
 // their lag behind the feed head.
 func (s *Store) FeedCursors(ctx context.Context, subscriber string) ([]FeedCursorInfo, error) {

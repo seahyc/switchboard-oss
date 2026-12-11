@@ -217,5 +217,9 @@ POST /feed/ack {"cursor":"main","seq":<next>}
 - `GET /feed/cursors` shows each cursor's lag behind the head: `lag` in rows,
   and `behind_seconds`, the age of the oldest row it has not reached (0 when
   caught up). A reader that stopped shows up here within the hour.
+- A cursor nothing reads any more (a reader retired or moved to watcher
+  outcomes) still shows as lag. The administrator retires it:
+  `DELETE /feed/cursors?subscriber=<name>&name=<cursor>`. A reader that comes
+  back under that name starts again at the head, as a new cursor does.
 - The feed starts when this version is first deployed. Earlier history is
   available through `/read` and `/search`.
