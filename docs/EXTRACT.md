@@ -103,8 +103,8 @@ attachment carries `matched_in`:
 ```
 
 `switchboard media-text MEDIA_ID` (`GET /media/{id}/text`) returns the whole
-text, `switchboard extract-now MEDIA_ID` (`POST /extract/now?id=`, administrator) reads one
-attachment at once, ahead of the queue, and `switchboard extract-status` (`GET /extract/status`) the worker's state
+text, `switchboard extract-now ID` (`POST /extract/now?id=`, administrator) reads one
+attachment at once, ahead of the queue (or, given a message id, the documents that message links), and `switchboard extract-status` (`GET /extract/status`) the worker's state
 and counts. Scoped credentials see attachment hits and text only for events in
 their scope, and the read credential gets the same redaction as message text.
 

@@ -37,6 +37,9 @@ type DocFetcher interface {
 // ErrNoAccess means no connected account can read a linked document.
 var ErrNoAccess = errors.New("no account can read this document")
 
+// ErrUnsupported means a linked file is of a kind that is not read (an archive, a recording).
+var ErrUnsupported = errors.New("not a kind of file that is read")
+
 // WorkerConfig paces the worker.
 type WorkerConfig struct {
 	Extract Config
@@ -59,6 +62,9 @@ type WorkerConfig struct {
 	MaxLoadPerCPU float64
 	// RetryAfter is how long a failure waits before it is tried again.
 	RetryAfter time.Duration
+	// Batch is how many stored attachments are taken at once; the images
+	// among them are OCR'd in one run.
+	Batch int
 }
 
 // Worker extracts text from attachments and linked documents in the
@@ -102,6 +108,9 @@ func NewWorker(st *store.Store, src MediaSource, docs DocFetcher, cfg WorkerConf
 	}
 	if cfg.MaxRecordingBytes <= 0 {
 		cfg.MaxRecordingBytes = 512 << 20
+	}
+	if cfg.Batch <= 0 {
+		cfg.Batch = 1
 	}
 	if cfg.RetryAfter <= 0 {
 		cfg.RetryAfter = time.Hour
@@ -223,17 +232,19 @@ func (w *Worker) documents(ctx context.Context) {
 				nextLink = time.Now().Add(30 * time.Minute) // all done; look for new links later
 			}
 		}
-		// Stored attachments: new ones as they arrive, then the backlog.
+		// Stored attachments: new ones as they arrive, then the backlog, a
+		// few at a time (images among them are OCR'd in one run).
+		n := 1
 		if !did {
-			rows, err := w.st.MediaTextCandidates(ctx, store.CandidateQuery{AV: -1, RetryAfter: w.cfg.RetryAfter, Limit: 1})
+			rows, err := w.st.MediaTextCandidates(ctx, store.CandidateQuery{AV: -1, RetryAfter: w.cfg.RetryAfter, Limit: w.cfg.Batch})
 			if err != nil {
 				w.log.Warn("extract: candidates", "err", err)
 			} else if len(rows) > 0 {
-				w.attachment(ctx, rows[0])
-				did = true
+				w.batch(ctx, rows)
+				did, n = true, len(rows)
 			}
 		}
-		wait := gap
+		wait := gap * time.Duration(n)
 		if !did {
 			wait = 30 * time.Second
 		}
@@ -338,7 +349,7 @@ func (w *Worker) ExtractNow(ctx context.Context, id string) (store.MediaTextRow,
 		return store.MediaTextRow{}, err
 	}
 	if !ok {
-		return store.MediaTextRow{}, fmt.Errorf("media %q not found", id)
+		return w.linksNow(ctx, id)
 	}
 	w.now.Lock()
 	w.attachment(ctx, row)
@@ -347,93 +358,191 @@ func (w *Worker) ExtractNow(ctx context.Context, id string) (store.MediaTextRow,
 	return t, err
 }
 
+// job is an attachment on its way through the worker.
+type job struct {
+	row  store.MediaRow
+	rec  store.MediaText
+	path string
+	kind Kind
+}
+
+// save records an outcome for the job.
+func (w *Worker) save(ctx context.Context, j *job, status, extractor, text, errText string) {
+	rec := j.rec
+	rec.Status, rec.Extractor, rec.Text, rec.Err = status, extractor, text, errText
+	if err := w.st.SaveMediaText(ctx, rec); err != nil {
+		w.log.Warn("extract: save", "id", j.row.ID, "err", err)
+		return
+	}
+	w.mu.Lock()
+	if status == store.TextFailed {
+		w.status.Failed++
+	} else {
+		w.status.Done++
+	}
+	w.status.Last, w.status.LastAt = j.row.ID, time.Now()
+	w.mu.Unlock()
+	w.log.Info("extract: attachment", "id", j.row.ID, "status", status, "extractor", extractor, "chars", len([]rune(text)), "err", errText)
+}
+
+// linksNow reads, at once, the documents linked from one message, and
+// returns the result for its first link.
+func (w *Worker) linksNow(ctx context.Context, eventID string) (store.MediaTextRow, error) {
+	msg, ok, err := w.st.MessageByID(ctx, eventID)
+	if err != nil {
+		return store.MediaTextRow{}, err
+	}
+	if !ok {
+		return store.MediaTextRow{}, fmt.Errorf("no attachment or message %q", eventID)
+	}
+	if w.docs == nil {
+		return store.MediaTextRow{}, fmt.Errorf("no account to read linked documents")
+	}
+	links := w.docs.Links(msg.Text, 5)
+	if len(links) == 0 {
+		return store.MediaTextRow{}, fmt.Errorf("message %q links no document", eventID)
+	}
+	w.now.Lock()
+	defer w.now.Unlock()
+	m := store.LinkCandidate{EventID: msg.ID, ChatID: msg.ChatID, Platform: msg.Platform, TS: msg.TS, Text: msg.Text}
+	for i, l := range links {
+		w.link(ctx, m, i, l)
+	}
+	t, _, err := w.st.MediaTextByID(ctx, eventID+"@link:0")
+	return t, err
+}
+
 // attachment extracts one attachment and records the outcome.
 func (w *Worker) attachment(ctx context.Context, row store.MediaRow) {
-	rec := store.MediaText{
-		ID: row.ID, Source: store.SourceAttachment, EventID: row.EventID, ChatID: row.ChatID,
-		Platform: row.Platform, Name: row.Name, MsgTS: row.MsgTS, Hash: row.Hash,
+	if j := w.prepare(ctx, row); j != nil {
+		w.read(ctx, j)
 	}
-	save := func(status, extractor, text, errText string) {
-		rec.Status, rec.Extractor, rec.Text, rec.Err = status, extractor, text, errText
-		if err := w.st.SaveMediaText(ctx, rec); err != nil {
-			w.log.Warn("extract: save", "id", row.ID, "err", err)
+}
+
+// batch extracts several attachments, OCR'ing the images among them in one
+// run, and records each outcome.
+func (w *Worker) batch(ctx context.Context, rows []store.MediaRow) {
+	var images []*job
+	for _, row := range rows {
+		if ctx.Err() != nil {
 			return
 		}
-		w.mu.Lock()
-		if status == store.TextFailed {
-			w.status.Failed++
-		} else {
-			w.status.Done++
+		j := w.prepare(ctx, row)
+		switch {
+		case j == nil:
+		case j.kind == KindImage:
+			images = append(images, j)
+		default:
+			w.read(ctx, j)
 		}
-		w.status.Last, w.status.LastAt = row.ID, time.Now()
-		w.mu.Unlock()
-		w.log.Info("extract: attachment", "id", row.ID, "status", status, "extractor", extractor, "chars", len([]rune(text)), "err", errText)
 	}
+	if len(images) < 2 {
+		for _, j := range images {
+			w.read(ctx, j)
+		}
+		return
+	}
+	paths := make([]string, len(images))
+	for i, j := range images {
+		paths[i] = j.path
+	}
+	texts, err := OCRImages(ctx, w.cfg.Extract, paths)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// One of them spoiled the batch: read each on its own.
+		w.log.Info("extract: image batch read one by one", "n", len(images), "err", short(err.Error()))
+		for _, j := range images {
+			w.read(ctx, j)
+		}
+		return
+	}
+	for i, j := range images {
+		w.save(ctx, j, store.TextDone, "tesseract", texts[i], "")
+	}
+}
+
+// prepare finds the attachment's bytes and decides how to read it. It returns
+// nil when it has already recorded an outcome (skipped, too large, a copy of
+// bytes already read, or a failure to fetch).
+func (w *Worker) prepare(ctx context.Context, row store.MediaRow) *job {
+	j := &job{row: row, rec: store.MediaText{
+		ID: row.ID, Source: store.SourceAttachment, EventID: row.EventID, ChatID: row.ChatID,
+		Platform: row.Platform, Name: row.Name, MsgTS: row.MsgTS, Hash: row.Hash,
+	}}
 	switch strings.ToLower(row.Type) {
 	case "sticker", "carousel":
-		save(store.TextUnsupported, "", "", row.Type)
-		return
+		w.save(ctx, j, store.TextUnsupported, "", "", row.Type)
+		return nil
 	}
 	maxBytes := w.cfg.MaxBytes
 	if isRecording(row) {
 		maxBytes = max(maxBytes, w.cfg.MaxRecordingBytes)
 	}
 	if row.Size > maxBytes {
-		save(store.TextUnsupported, "", "", "too large")
-		return
+		w.save(ctx, j, store.TextUnsupported, "", "", "too large")
+		return nil
 	}
 	_, path, err := w.src.LocalPath(ctx, row.ID)
 	if err != nil {
-		save(store.TextFailed, "", "", "fetch: "+short(err.Error()))
-		return
+		w.save(ctx, j, store.TextFailed, "", "", "fetch: "+short(err.Error()))
+		return nil
 	}
 	if st, err := os.Stat(path); err != nil {
-		save(store.TextFailed, "", "", "stat: "+short(err.Error()))
-		return
+		w.save(ctx, j, store.TextFailed, "", "", "stat: "+short(err.Error()))
+		return nil
 	} else if st.Size() > maxBytes {
-		save(store.TextUnsupported, "", "", "too large")
-		return
+		w.save(ctx, j, store.TextUnsupported, "", "", "too large")
+		return nil
 	}
+	j.path = path
 	// The row may have been fetched just now: take its hash from the store.
 	if fresh, ok, _ := w.st.MediaByID(ctx, row.ID); ok {
-		rec.Hash = fresh.Hash
+		j.rec.Hash = fresh.Hash
 	}
-	if status, extractor, text, ok, _ := w.st.MediaTextByHash(ctx, rec.Hash); ok {
-		save(status, extractor, text, "")
-		return
+	if status, extractor, text, ok, _ := w.st.MediaTextByHash(ctx, j.rec.Hash); ok {
+		w.save(ctx, j, status, extractor, text, "")
+		return nil
 	}
 	head, err := readHead(path, 512)
 	if err != nil {
-		save(store.TextFailed, "", "", "read: "+short(err.Error()))
-		return
+		w.save(ctx, j, store.TextFailed, "", "", "read: "+short(err.Error()))
+		return nil
 	}
-	kind := Classify(row.Type, row.MIME, row.Name, head)
-	if kind == KindUnsupported {
-		save(store.TextUnsupported, "", "", "no extractor")
-		return
+	j.kind = Classify(row.Type, row.MIME, row.Name, head)
+	if j.kind == KindUnsupported {
+		w.save(ctx, j, store.TextUnsupported, "", "", "no extractor")
+		return nil
 	}
-	if kind == KindAudio && w.cfg.Extract.WhisperBin == "" {
-		save(store.TextUnsupported, "", "", "transcription not configured")
-		return
+	if j.kind == KindAudio && w.cfg.Extract.WhisperBin == "" {
+		w.save(ctx, j, store.TextUnsupported, "", "", "transcription not configured")
+		return nil
 	}
+	return j
+}
+
+// read extracts one prepared attachment and records the outcome.
+func (w *Worker) read(ctx context.Context, j *job) {
 	var res Result
-	if kind == KindAudio || kind == KindVideo {
-		res, err = w.transcribe(ctx, row, kind, path)
+	var err error
+	if j.kind == KindAudio || j.kind == KindVideo {
+		res, err = w.transcribe(ctx, j.row, j.kind, j.path)
 	} else {
-		res, err = Extract(ctx, w.cfg.Extract, kind, path)
+		res, err = Extract(ctx, w.cfg.Extract, j.kind, j.path)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return // shutting down: leave it for next time
 		}
-		save(store.TextFailed, string(kind), "", short(err.Error()))
+		w.save(ctx, j, store.TextFailed, string(j.kind), "", short(err.Error()))
 		return
 	}
 	extractor := res.Extractor
 	if res.Note != "" {
 		extractor += " (" + res.Note + ")"
 	}
-	save(store.TextDone, extractor, res.Text, "")
+	w.save(ctx, j, store.TextDone, extractor, res.Text, "")
 }
 
 // transcribe reads a recording, resuming from saved progress and saving
@@ -507,25 +616,12 @@ func (w *Worker) links(ctx context.Context, cursor time.Time) (int, time.Time) {
 			if ok, err := w.st.MediaTextExists(ctx, id, w.cfg.RetryAfter); err != nil || ok {
 				continue
 			}
-			rec := store.MediaText{ID: id, Source: store.SourceLink, EventID: m.EventID, ChatID: m.ChatID,
-				Platform: m.Platform, Ref: link, MsgTS: m.TS}
-			title, text, extractor, err := w.docs.FetchText(ctx, link)
-			switch {
-			case errors.Is(err, ErrNoAccess):
-				rec.Status, rec.Err = store.TextUnsupported, "no access"
-			case err != nil:
+			if !w.link(ctx, m, i, link) {
 				if ctx.Err() != nil {
 					return fetched, cursor
 				}
-				rec.Status, rec.Err = store.TextFailed, short(err.Error())
-			default:
-				rec.Status, rec.Name, rec.Text, rec.Extractor = store.TextDone, title, clean(text), extractor
-			}
-			if err := w.st.SaveMediaText(ctx, rec); err != nil {
-				w.log.Warn("extract: save link", "id", id, "err", err)
 				continue
 			}
-			w.log.Info("extract: link", "id", id, "status", rec.Status, "extractor", rec.Extractor, "chars", len([]rune(rec.Text)), "err", rec.Err)
 			fetched++
 			if fetched >= 3 {
 				// Keep the pace: a few per turn. Come back to this message's other links.
@@ -551,4 +647,32 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// link exports one linked document and records the outcome. It reports
+// whether an outcome was recorded.
+func (w *Worker) link(ctx context.Context, m store.LinkCandidate, i int, link string) bool {
+	id := fmt.Sprintf("%s@link:%d", m.EventID, i)
+	rec := store.MediaText{ID: id, Source: store.SourceLink, EventID: m.EventID, ChatID: m.ChatID,
+		Platform: m.Platform, Ref: link, MsgTS: m.TS}
+	title, text, extractor, err := w.docs.FetchText(ctx, link)
+	switch {
+	case errors.Is(err, ErrNoAccess):
+		rec.Status, rec.Err = store.TextUnsupported, "no access"
+	case errors.Is(err, ErrUnsupported):
+		rec.Status, rec.Err = store.TextUnsupported, short(err.Error())
+	case err != nil:
+		if ctx.Err() != nil {
+			return false
+		}
+		rec.Status, rec.Err = store.TextFailed, short(err.Error())
+	default:
+		rec.Status, rec.Name, rec.Text, rec.Extractor = store.TextDone, title, clean(text), extractor
+	}
+	if err := w.st.SaveMediaText(ctx, rec); err != nil {
+		w.log.Warn("extract: save link", "id", id, "err", err)
+		return false
+	}
+	w.log.Info("extract: link", "id", id, "status", rec.Status, "extractor", rec.Extractor, "chars", len([]rune(rec.Text)), "err", rec.Err)
+	return true
 }

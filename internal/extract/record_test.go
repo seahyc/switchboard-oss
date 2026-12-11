@@ -95,3 +95,25 @@ func TestTranscribeInChunks(t *testing.T) {
 		t.Fatalf("silent video: %+v %v", res4, err)
 	}
 }
+
+func TestSplitTSVPages(t *testing.T) {
+	tsv := "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n" +
+		"1\t1\t0\t0\t0\t0\t0\t0\t10\t10\t-1\t\n" +
+		"5\t1\t1\t1\t1\t1\t0\t0\t1\t1\t96\talpha\n" +
+		"1\t2\t0\t0\t0\t0\t0\t0\t10\t10\t-1\t\n" +
+		"1\t3\t0\t0\t0\t0\t0\t0\t10\t10\t-1\t\n" +
+		"5\t3\t1\t1\t1\t1\t0\t0\t1\t1\t96\tgamma\n"
+	pages, err := splitTSVPages([]byte(tsv), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(pages[0]), "alpha") || strings.Contains(string(pages[1]), "\t5\t") || !strings.Contains(string(pages[2]), "gamma") {
+		t.Fatalf("pages %q", pages)
+	}
+	if _, err := splitTSVPages([]byte(tsv), 4); err == nil {
+		t.Fatal("a missing page must not line up")
+	}
+	if _, err := splitTSVPages([]byte(tsv), 2); err == nil {
+		t.Fatal("an extra page must not line up")
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"syscall"
 	"time"
@@ -55,15 +56,38 @@ const Input = "/in/f"
 // Run runs argv over input inside the sandbox and returns what it printed,
 // truncated to MaxOutput. env adds variables (the environment is otherwise empty).
 func (s *Sandbox) Run(ctx context.Context, input string, timeout time.Duration, env map[string]string, argv ...string) (out []byte, truncated bool, err error) {
+	return s.run(ctx, map[string]string{Input: input}, timeout, env, argv...)
+}
+
+// InputN is where the n-th input of RunMany appears inside the sandbox.
+func InputN(n int) string { return "/in/" + strconv.Itoa(n) }
+
+// RunMany is Run over several inputs, at /in/0, /in/1, ... (InputN).
+func (s *Sandbox) RunMany(ctx context.Context, inputs []string, timeout time.Duration, env map[string]string, argv ...string) (out []byte, truncated bool, err error) {
+	binds := make(map[string]string, len(inputs))
+	for i, in := range inputs {
+		binds[InputN(i)] = in
+	}
+	return s.run(ctx, binds, timeout, env, argv...)
+}
+
+func (s *Sandbox) run(ctx context.Context, inputs map[string]string, timeout time.Duration, env map[string]string, argv ...string) (out []byte, truncated bool, err error) {
 	if s.Bwrap == "" {
 		return nil, false, ErrNoSandbox
 	}
-	abs, err := filepath.Abs(input)
-	if err != nil {
-		return nil, false, err
+	if len(inputs) == 0 {
+		return nil, false, fmt.Errorf("extract: no input")
 	}
-	if st, err := os.Stat(abs); err != nil || !st.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("extract: input is not a regular file")
+	binds := make(map[string]string, len(inputs))
+	for dst, in := range inputs {
+		abs, err := filepath.Abs(in)
+		if err != nil {
+			return nil, false, err
+		}
+		if st, err := os.Stat(abs); err != nil || !st.Mode().IsRegular() {
+			return nil, false, fmt.Errorf("extract: input is not a regular file")
+		}
+		binds[dst] = abs
 	}
 	cmdline := append([]string{}, s.Wrap...)
 	if s.Prlimit != "" {
@@ -81,7 +105,7 @@ func (s *Sandbox) Run(ctx context.Context, input string, timeout time.Duration, 
 		cmdline = append(cmdline, "--fsize="+strconv.FormatInt(fsize, 10), "--nofile=256", "--core=0", "--")
 	}
 	cmdline = append(cmdline, s.Bwrap)
-	cmdline = append(cmdline, s.bwrapArgs(abs, env)...)
+	cmdline = append(cmdline, s.bwrapArgs(binds, env)...)
 	cmdline = append(cmdline, "--")
 	cmdline = append(cmdline, argv...)
 
@@ -120,7 +144,7 @@ func (s *Sandbox) Run(ctx context.Context, input string, timeout time.Duration, 
 	return stdout.Bytes(), stdout.over, nil
 }
 
-func (s *Sandbox) bwrapArgs(input string, env map[string]string) []string {
+func (s *Sandbox) bwrapArgs(inputs map[string]string, env map[string]string) []string {
 	a := []string{
 		"--unshare-all", // network, ipc, pid, uts, user, cgroup
 		"--die-with-parent",
@@ -147,7 +171,14 @@ func (s *Sandbox) bwrapArgs(input string, env map[string]string) []string {
 		tmp = 512 << 20
 	}
 	a = append(a, "--size", strconv.FormatInt(tmp, 10), "--tmpfs", "/tmp")
-	a = append(a, "--ro-bind", input, Input)
+	dsts := make([]string, 0, len(inputs))
+	for dst := range inputs {
+		dsts = append(dsts, dst)
+	}
+	sort.Strings(dsts)
+	for _, dst := range dsts {
+		a = append(a, "--ro-bind", inputs[dst], dst)
+	}
 	if s.Helper != "" {
 		h, _ := filepath.Abs(s.Helper)
 		a = append(a, "--ro-bind", h, "/sbx/helper")

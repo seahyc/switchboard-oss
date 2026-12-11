@@ -27,6 +27,7 @@ var (
 	extractFrames      = flag.Int("extract-video-frames", 3, "frames of a video OCR'd for on-screen text (0 = none)")
 	extractMaxMB       = flag.Int("extract-max-file-mb", 64, "larger files are not read")
 	extractMaxRecMB    = flag.Int("extract-max-recording-mb", 512, "larger recordings (voice, audio, video) are not read")
+	extractBatch       = flag.Int("extract-batch", 8, "stored attachments taken at once; the images among them are OCR'd in one run")
 	extractMinMemMB    = flag.Int("extract-min-mem-mb", 1536, "pause while less memory than this is available")
 	extractMaxLoadCPU  = flag.Float64("extract-max-load-per-cpu", 8, "pause while the 1-minute load average per CPU is above this")
 	extractMemLimitMB  = flag.Int("extract-mem-limit-mb", 3072, "address-space limit of a parser")
@@ -92,6 +93,7 @@ func extractConfig(logger *slog.Logger) *extract.WorkerConfig {
 		LinksPerHour:      *extractLinks,
 		MaxBytes:          int64(*extractMaxMB) << 20,
 		MaxRecordingBytes: int64(*extractMaxRecMB) << 20,
+		Batch:             *extractBatch,
 		MinMemAvailMB:     int64(*extractMinMemMB),
 		MaxLoadPerCPU:     *extractMaxLoadCPU,
 		RetryAfter:        time.Hour,

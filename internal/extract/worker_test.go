@@ -144,4 +144,13 @@ func TestWorkerLinksNotStarvedByBacklog(t *testing.T) {
 	if left, _ := st.MediaTextCandidates(ctx, store.CandidateQuery{RetryAfter: time.Hour, Limit: 500}); len(left) == 0 {
 		t.Fatal("backlog finished first: the test did not exercise starvation")
 	}
+	cancel()
+	// A message id reads the documents it links at once.
+	r, err := w.ExtractNow(context.Background(), "telegram:l")
+	if err != nil || r.ID != "telegram:l@link:0" || r.Status != store.TextDone {
+		t.Fatalf("extract now on a message = %+v %v", r, err)
+	}
+	if _, err := w.ExtractNow(context.Background(), "telegram:n0"); err == nil {
+		t.Fatal("a message without links must say so")
+	}
 }
