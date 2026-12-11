@@ -82,6 +82,7 @@ func (s *Store) EventInScope(ctx context.Context, eventID string, scope *Scope) 
 	if scope.Unrestricted() {
 		return true, nil
 	}
+	scope = s.BindScope(ctx, scope)
 	m, ok, err := s.MessageByID(ctx, eventID)
 	if err != nil || !ok {
 		return false, err

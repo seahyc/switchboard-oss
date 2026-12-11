@@ -1202,7 +1202,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch, cancel := s.hub.Subscribe()
 	defer cancel()
-	scope := principalOf(r).Scope
+	scope := s.be.Store().BindScope(r.Context(), principalOf(r).Scope)
 
 	enc := json.NewEncoder(w)
 	flusher.Flush()

@@ -32,11 +32,26 @@ type Subscriber struct {
 	// ContextFiles are the context files (path patterns relative to the
 	// daemon's -watch-context-dir) its decision models may be given.
 	ContextFiles []string `json:"context_files,omitempty"`
+	// Owner marks a credential only the owner's own turns hold: it alone sees
+	// what the file's owner_only names. Every other credential has those
+	// events excluded from its scope (store.Scope.Hidden), whatever its
+	// accounts say.
+	Owner bool `json:"owner,omitempty"`
+	// Watch false keeps the credential off the watch endpoints and out of the
+	// broker's grants: a lane's read credential, which must neither edit
+	// watchers nor spend decision budget. Absent: allowed.
+	Watch *bool `json:"watch,omitempty"`
 }
+
+// watchAllowed reports whether the subscriber may use watchers and models.
+func (s *Subscriber) watchAllowed() bool { return s.Watch == nil || *s.Watch }
 
 // SubscribersFile is the -subscribers-file format.
 type SubscribersFile struct {
-	Subscribers []Subscriber `json:"subscribers"`
+	// OwnerOnly names the accounts, and the accounts' direct messages, that
+	// only owner credentials may read.
+	OwnerOnly   store.OwnerOnly `json:"owner_only,omitempty"`
+	Subscribers []Subscriber    `json:"subscribers"`
 }
 
 var reservedNames = map[string]bool{RoleAdmin: true, RoleRead: true, RoleBot: true, RoleScoped: true, "local": true}
@@ -60,6 +75,9 @@ func ParseSubscribers(b []byte) ([]Subscriber, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("subscribers: %w", err)
 	}
+	if err := f.OwnerOnly.Validate(); err != nil {
+		return nil, fmt.Errorf("subscribers: %w", err)
+	}
 	names, hashes := map[string]bool{}, map[string]bool{}
 	for i, s := range f.Subscribers {
 		if !validName(s.Name) || reservedNames[s.Name] {
@@ -76,6 +94,9 @@ func ParseSubscribers(b []byte) ([]Subscriber, error) {
 		names[s.Name], hashes[f.Subscribers[i].TokenSHA256] = true, true
 		if err := s.Scope.Validate(); err != nil {
 			return nil, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
+		}
+		if !s.Owner {
+			f.Subscribers[i].Scope = s.Scope.Hidden(f.OwnerOnly)
 		}
 		if b := s.Budget; b != nil && (b.CallsPerMinute < 0 || b.CallsPerDay < 0 || b.USDPerDay < 0) {
 			return nil, fmt.Errorf("subscribers[%d] %s: budget values are not negative", i, s.Name)
@@ -150,11 +171,14 @@ func scopedPath(r *http.Request) bool {
 // serveScoped applies a subscriber credential's rules.
 func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub *Subscriber) {
 	if r.Method == http.MethodGet && r.URL.Path == "/capabilities" {
+		// The owner-only exclusions are not shown: a guest need not learn which
+		// accounts the owner keeps to himself.
 		scope := sub.Scope
-		writeJSON(w, Capabilities{Role: RoleScoped, Subscriber: sub.Name, Scope: &scope})
+		scope.ExcludeAccounts, scope.ExcludeDMAccounts = nil, nil
+		writeJSON(w, Capabilities{Role: RoleScoped, Subscriber: sub.Name, Scope: &scope, OwnerOnlyHidden: !sub.Owner})
 		return
 	}
-	if !scopedPath(r) {
+	if !scopedPath(r) || (watchPath(r) && !sub.watchAllowed()) {
 		http.Error(w, "a subscriber credential reaches only the scoped read endpoints", http.StatusForbidden)
 		return
 	}
@@ -168,6 +192,9 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 func WatchGrants(subs []Subscriber) map[string]watch.Grant {
 	out := map[string]watch.Grant{}
 	for _, s := range subs {
+		if !s.watchAllowed() {
+			continue
+		}
 		scope := s.Scope
 		g := watch.Grant{Scope: &scope, ContextFiles: s.ContextFiles}
 		if s.Budget != nil {

@@ -53,6 +53,41 @@ file (mode 0600):
 A subscriber credential must differ from the administrator, read and bot
 credentials. The daemon refuses to start otherwise.
 
+### Owner-only accounts and DMs
+
+Some events belong to the owner alone: a location feed, a personal mailbox,
+direct messages. Mark them once, at the top of the file, and every credential
+that is not marked `"owner": true` loses them, whatever its `accounts` say:
+
+```json
+{
+  "owner_only": {
+    "accounts": ["openenvelope:*", "gmail:me@example.com"],
+    "dm_accounts": ["*"]
+  },
+  "subscribers": [
+    {"name": "assistant", "owner": true, "token_sha256": "…", "scope": {"accounts": ["*"]}},
+    {"name": "assistant-lane", "watch": false, "token_sha256": "…", "scope": {"accounts": ["*"]}}
+  ]
+}
+```
+
+- `accounts`: every event seen through these accounts is owner-only.
+  `dm_accounts`: direct-message chats (`chat_type` `dm`) seen through these
+  accounts are. Patterns are as in a scope.
+- A non-owner credential has them excluded from every scoped read: `/feed`,
+  `/events`, `/search`, `/grep`, `/mentions`, `/chats`, `/read`, `/message`,
+  `/accounts`, `/people/resolve`, `/media`, and its watchers. A message also
+  seen through an account that is not owner-only (a group the owner and the
+  bot are both in) stays visible as that account saw it.
+- Default deny: a credential is the owner's only when the file says so.
+  `/capabilities` tells a non-owner credential `owner_only_hidden`, never which
+  accounts.
+- Give each lane that acts for someone other than the owner its own
+  non-owner credential, never the owner's or the read credential (which
+  reads everything). `"watch": false` keeps such a credential off the watcher
+  endpoints and out of the decision-model budget.
+
 ## What a subscriber can reach
 
 | endpoint | scoped behaviour |
