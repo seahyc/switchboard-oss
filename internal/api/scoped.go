@@ -103,9 +103,9 @@ func matchSubscriber(credential string, subs []Subscriber) (*Subscriber, bool) {
 }
 
 // scopedPath reports whether a scoped credential may reach a request. Every
-// endpoint listed here applies the caller's scope; anything else (people,
-// mentions, grep, SQL, media, coverage, administration, sends, the bot
-// endpoints) is refused until it does.
+// endpoint listed here applies the caller's scope; anything else (SQL, core
+// network, coverage, administration, sends, the bot endpoints) is refused until
+// it does.
 func scopedPath(r *http.Request) bool {
 	if r.Method == http.MethodPost {
 		return r.URL.Path == "/feed/ack"
@@ -114,8 +114,14 @@ func scopedPath(r *http.Request) bool {
 		return false
 	}
 	switch r.URL.Path {
-	case "/feed", "/feed/cursors", "/accounts", "/events", "/chats", "/read", "/message", "/search":
+	case "/feed", "/feed/cursors", "/accounts", "/events", "/chats", "/read", "/message", "/search",
+		"/grep", "/mentions", "/people/resolve":
 		return true
+	}
+	// /media/{id} and /media/{id}/meta check that the attachment's event is in scope.
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/media/"); ok && rest != "" {
+		id, tail, _ := strings.Cut(rest, "/")
+		return id != "" && (tail == "" || tail == "meta")
 	}
 	return false
 }

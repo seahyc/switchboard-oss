@@ -72,7 +72,7 @@ func TestScopedCredentialReachesOnlyScopedEndpoints(t *testing.T) {
 	if code != 200 || !strings.Contains(body, `"role":"scoped"`) || !strings.Contains(body, `"subscriber":"work"`) {
 		t.Fatalf("capabilities = %d %s", code, body)
 	}
-	for _, path := range []string{"/grep?pattern=x", "/mentions", "/people/resolve?q=x", "/media/1", "/coverage", "/social/activity", "/bot/inbox?after=0", "/auth/status"} {
+	for _, path := range []string{"/people/core_network", "/media/1/other", "/coverage", "/social/activity", "/bot/inbox?after=0", "/auth/status"} {
 		if code, _ := f.do(http.MethodGet, path, "work-token", ""); code != http.StatusForbidden {
 			t.Errorf("GET %s = %d, want 403", path, code)
 		}

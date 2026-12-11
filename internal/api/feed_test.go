@@ -26,6 +26,7 @@ type feedServer struct {
 	t   *testing.T
 	st  *store.Store
 	hub *Hub
+	be  *fakeBackend
 	url string
 }
 
@@ -37,13 +38,14 @@ func newFeedServer(t *testing.T, policy Policy) *feedServer {
 	}
 	t.Cleanup(func() { st.Close() })
 	hub := NewHub()
-	h := NewServer(&fakeBackend{st: st}, hub).Handler()
+	be := &fakeBackend{st: st}
+	h := NewServer(be, hub).Handler()
 	if policy.AdminToken != "" {
 		h = SecureHandler(h, policy)
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return &feedServer{t: t, st: st, hub: hub, url: srv.URL}
+	return &feedServer{t: t, st: st, hub: hub, be: be, url: srv.URL}
 }
 
 func (f *feedServer) do(method, path, token, body string) (int, string) {
