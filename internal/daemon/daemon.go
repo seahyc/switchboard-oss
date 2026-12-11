@@ -372,6 +372,9 @@ func (d *Daemon) RegisterAs(name string, c connectors.Connector) {
 		return
 	}
 	d.instances[name] = c
+	if d.media != nil {
+		d.media.SetDownloaderResolver(d.mediaDownloaderFor) // media_accounts.go
+	}
 	if _, primary := d.connectors[c.Name()]; primary {
 		return
 	}

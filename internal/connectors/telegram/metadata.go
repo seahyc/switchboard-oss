@@ -90,7 +90,7 @@ func (c *Connector) chatMetaForFolder(ctx context.Context, api *tg.Client, folde
 			}
 			seen[cid] = true
 			out = append(out, connectors.ChatMeta{
-				ChatID:   cid,
+				ChatID:   c.qualifyChat(cid),
 				Title:    titleForPeer(d.Peer, usersIdx, chatsIdx, chanIdx),
 				Archived: folder == 1,
 				Muted:    isMuted(d.NotifySettings, nowUnix),

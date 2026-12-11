@@ -197,3 +197,10 @@ type ChatStarter interface {
 type ParticipantReactor interface {
 	ReactAs(ctx context.Context, chatID, msgID, senderID, emoji string) error
 }
+
+// AccountMediaDownloader is a connector that reads as several accounts with
+// different credentials (a Lark app's user and its bot): it fetches an
+// attachment as the account that saw it.
+type AccountMediaDownloader interface {
+	DownloadMediaAs(ctx context.Context, accountID, fetchRef string) (io.ReadCloser, int64, error)
+}

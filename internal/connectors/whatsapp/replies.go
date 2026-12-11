@@ -17,6 +17,12 @@ func (c *Connector) replyContext(chatID, replyTo string, target *event.Message) 
 	if replyTo == "" {
 		return nil, nil
 	}
+	_, chatID = splitQualified(chatID)
+	if target != nil {
+		t := *target
+		_, t.ChatID = splitQualified(t.ChatID)
+		target = &t
+	}
 	id := stripPlatformPrefix(replyTo)
 	if id == "" || target == nil || target.Platform != event.PlatformWhatsApp || stripPlatformPrefix(target.ID) != id || stripPlatformPrefix(target.ChatID) != stripPlatformPrefix(chatID) || target.Deleted {
 		return nil, fmt.Errorf("whatsapp: reply target %q missing or invalid for chat %q", replyTo, chatID)

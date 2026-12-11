@@ -12,7 +12,10 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
+	"github.com/seahyc/switchboard-oss/internal/connectors/telegram"
+	"github.com/seahyc/switchboard-oss/internal/connectors/whatsapp"
 	"github.com/seahyc/switchboard-oss/internal/daemon"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 // legacyInstances is what the per-platform flags already configure, so the
@@ -24,6 +27,12 @@ type legacyInstances struct {
 	gmailAll   bool     // -gmail without an allow-list: every keyring account
 	gdrive     []string
 	gdrivePoll time.Duration
+	// Telegram's app credentials serve every Telegram account; the flags'
+	// session and WhatsApp database are the legacy instances' own.
+	tgAppID   int
+	tgAppHash string
+	tgSession string
+	waDB      string
 }
 
 func hasFold(list []string, s string) bool {
@@ -124,6 +133,37 @@ func registerAccounts(ctx context.Context, d *daemon.Daemon, accs []accounts.Acc
 			}
 			d.RegisterAs(a.ID, gd)
 			log.Info("registered connector instance", "instance", a.ID, "platform", "gdrive", "owner", a.IsOwner())
+
+		case a.Platform == "telegram":
+			session := a.StatePath(stateDir)
+			if legacy.tgSession != "" && cleanDir(session) == cleanDir(legacy.tgSession) {
+				log.Warn("account is the -telegram-session instance — skipping", "instance", a.ID)
+				continue
+			}
+			if legacy.tgAppID == 0 || legacy.tgAppHash == "" {
+				log.Error("telegram instance needs -telegram-app-id and the app hash — skipping", "instance", a.ID)
+				continue
+			}
+			// Ids Telegram counts per account carry this account (telegram/ids.go).
+			d.RegisterAs(a.ID, telegram.New(telegram.Config{
+				AppID: legacy.tgAppID, AppHash: legacy.tgAppHash, SessionPath: session, QualifyIDs: true,
+			}))
+			log.Info("registered connector instance", "instance", a.ID, "platform", "telegram")
+
+		case a.Platform == "whatsapp":
+			db := a.StatePath(stateDir)
+			if legacy.waDB != "" && cleanDir(db) == cleanDir(legacy.waDB) {
+				log.Warn("account is the -whatsapp-db instance — skipping", "instance", a.ID)
+				continue
+			}
+			wa, err := whatsapp.New(ctx, db, waLog.Stdout(a.ID, "INFO", true))
+			if err != nil {
+				log.Error("whatsapp instance init failed — skipping", "instance", a.ID, "err", err)
+				continue
+			}
+			wa.SetQualifiedIDs() // whatsapp/ids.go
+			d.RegisterAs(a.ID, wa)
+			log.Info("registered connector instance", "instance", a.ID, "platform", "whatsapp")
 		}
 	}
 	// A Lark app's bot reads through its app's instance.

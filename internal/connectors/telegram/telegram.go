@@ -322,6 +322,7 @@ func (c *Connector) handleMessage(ctx context.Context, e tg.Entities, mc tg.Mess
 		return // MessageService / MessageEmpty: skip non-content updates for now
 	}
 	ix := newEntityIndex(e, c.selfID(), c.peers)
+	ix.qual = c.qualifier()
 	// Also cache the message's own peer so replies/sends can target it.
 	c.learnMessagePeer(ix, msg.PeerID)
 
@@ -409,11 +410,15 @@ func (c *Connector) Backfill(ctx context.Context, chatID string, since time.Time
 		return c.backfillAll(ctx, api, since, out)
 	}
 
-	peer, err := c.peers.resolve(chatID)
+	local, err := c.localChat(chatID)
 	if err != nil {
 		return err
 	}
-	_, err = c.backfillChat(ctx, api, chatID, peer, since, out)
+	peer, err := c.peers.resolve(local)
+	if err != nil {
+		return err
+	}
+	_, err = c.backfillChat(ctx, api, local, peer, since, out)
 	return err
 }
 
@@ -573,6 +578,7 @@ func (c *Connector) backfillChat(ctx context.Context, api *tg.Client, chatID str
 		c.peers.learnFromClasses(users, chats)
 		ix := entityIndex{
 			selfID:   c.selfID(),
+			qual:     c.qualifier(),
 			users:    indexUsers(users),
 			chats:    indexChats(chats),
 			channels: indexChannels(chats),
@@ -675,7 +681,11 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 		if err != nil {
 			return "", err
 		}
-		chatID, err := botChatID(req.ChatID)
+		local, err := c.localChat(req.ChatID)
+		if err != nil {
+			return "", err
+		}
+		chatID, err := botChatID(local)
 		if err != nil {
 			return "", err
 		}
@@ -683,7 +693,7 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 		if err != nil {
 			return "", err
 		}
-		return botSentID(req.ChatID, mid), nil
+		return botSentID(local, mid), nil
 	}
 
 	// Normal path: userbot.
@@ -691,7 +701,11 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 	if err != nil {
 		return "", err
 	}
-	peer, err := c.peers.resolve(req.ChatID)
+	local, err := c.localChat(req.ChatID)
+	if err != nil {
+		return "", err
+	}
+	peer, err := c.peers.resolve(local)
 	if err != nil {
 		return "", err
 	}
@@ -711,8 +725,8 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 	if err != nil {
 		return "", fmt.Errorf("telegram: sendMessage: %w", err)
 	}
-	if id, ok := sentMessageID(req.ChatID, updResp); ok {
-		return id, nil
+	if id, ok := sentMessageID(local, updResp); ok {
+		return c.qualifyMsg(id), nil
 	}
 	// Fall back to a deterministic-ish id if the update shape is unexpected.
 	return "", nil
@@ -724,7 +738,11 @@ func (c *Connector) React(ctx context.Context, chatID, msgID, emoji string) erro
 	if err != nil {
 		return err
 	}
-	peer, err := c.peers.resolve(chatID)
+	local, err := c.localChat(chatID)
+	if err != nil {
+		return err
+	}
+	peer, err := c.peers.resolve(local)
 	if err != nil {
 		return err
 	}
@@ -788,7 +806,8 @@ func isFileRefExpired(err error) bool {
 // refreshMediaRef re-fetches the source message to obtain a fresh file_reference for
 // an expired ref: resolve the peer, pull the single message, re-extract its media ref.
 func (c *Connector) refreshMediaRef(ctx context.Context, api *tg.Client, r tgMediaRef) (tgMediaRef, error) {
-	peer, err := c.peers.resolve(r.Chat)
+	_, local := splitQualified(r.Chat)
+	peer, err := c.peers.resolve(local)
 	if err != nil {
 		return r, err
 	}
@@ -858,7 +877,11 @@ func (c *Connector) TapButton(ctx context.Context, chatID, msgID, buttonID strin
 	if err != nil {
 		return "", err
 	}
-	peer, err := c.peers.resolve(chatID)
+	local, err := c.localChat(chatID)
+	if err != nil {
+		return "", err
+	}
+	peer, err := c.peers.resolve(local)
 	if err != nil {
 		return "", err
 	}
@@ -891,7 +914,11 @@ func (c *Connector) FetchMessages(ctx context.Context, chatID string, msgIDs []s
 	if err != nil {
 		return nil, err
 	}
-	peer, err := c.peers.resolve(chatID)
+	local, err := c.localChat(chatID)
+	if err != nil {
+		return nil, err
+	}
+	peer, err := c.peers.resolve(local)
 	if err != nil {
 		return nil, err
 	}
@@ -924,6 +951,7 @@ func (c *Connector) FetchMessages(ctx context.Context, chatID string, msgIDs []s
 		c.peers.learnFromClasses(users, chats)
 		ix := entityIndex{
 			selfID:   c.selfID(),
+			qual:     c.qualifier(),
 			users:    indexUsers(users),
 			chats:    indexChats(chats),
 			channels: indexChannels(chats),
@@ -931,7 +959,7 @@ func (c *Connector) FetchMessages(ctx context.Context, chatID string, msgIDs []s
 		}
 		for _, mc := range msgs {
 			m, ok := mc.(*tg.Message)
-			if !ok || canonicalChatID(m.PeerID) != chatID {
+			if !ok || canonicalChatID(m.PeerID) != local {
 				continue
 			}
 			out = append(out, mapMessage(m, ix, event.SourceBackfill, time.Now()))
@@ -947,7 +975,11 @@ func (c *Connector) VotePoll(ctx context.Context, chatID, msgID, option string) 
 	if err != nil {
 		return err
 	}
-	peer, err := c.peers.resolve(chatID)
+	local, err := c.localChat(chatID)
+	if err != nil {
+		return err
+	}
+	peer, err := c.peers.resolve(local)
 	if err != nil {
 		return err
 	}

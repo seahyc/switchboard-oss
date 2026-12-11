@@ -29,6 +29,11 @@ type Config struct {
 	// SessionPath is the file where the portable MTProto session string is
 	// stored so the userbot survives restarts without re-auth.
 	SessionPath string
+
+	// QualifyIDs makes this a further account's instance: ids that Telegram
+	// counts per account carry the account (ids.go). The legacy instance
+	// leaves it false and keeps bare ids.
+	QualifyIDs bool
 }
 
 // ConfigFromEnv loads Config from environment variables. It does not fail when
