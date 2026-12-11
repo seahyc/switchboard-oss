@@ -68,6 +68,8 @@ func main() {
 		subscribersFile       = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
 		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
 		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /bot/send with ack_for), and after the owner's approval (POST /bot/request) reply to that request for this long (e.g. 2h; 0 = off)")
+		botRequestOwnerChats  = flag.String("bot-request-owner-chats", "", "with -bot-request-window, comma-separated chat ids (the owner's own direct chats with the bot, archived from the owner's account) where the owner approves requests: POST /bot/request approve then needs the owner's own \"approve\" there, replying to the bot's message that names the request id. Without this or -bot-request-signers the bot credential alone approves")
+		botRequestSigners     = flag.String("bot-request-signers", "", "with -bot-request-window, a file of Ed25519 public keys (base64, one per line) whose signature over \"switchboard bot request\\n<id>\\napprove\\n<at>\" also proves an approval (an owner console the bot cannot reach)")
 		botRequestAcksPerChat = flag.Int("bot-request-chat-acks", 3, "with -bot-request-window, the most requests acknowledged in one chat in 24 hours")
 		botRequestAcksPerDay  = flag.Int("bot-request-daily-acks", 20, "with -bot-request-window, the most requests acknowledged in all chats in 24 hours")
 		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
@@ -275,6 +277,11 @@ func main() {
 		}
 		logger.Info("scoped subscriber credentials enabled", "subscribers", len(subscribers))
 	}
+	requestSigners, err := daemon.LoadBotRequestSigners(*botRequestSigners)
+	if err != nil {
+		logger.Error("bot request signers", "err", err)
+		os.Exit(1)
+	}
 	var botAllow []string
 	if *botAllowFile != "" {
 		if botAllow, err = api.LoadBotAllow(*botAllowFile); err != nil {
@@ -282,7 +289,11 @@ func main() {
 			os.Exit(1)
 		}
 		logger.Info("bots serve only the people on the allow list", "people", len(botAllow), "group_window", botGroupWindow.String(),
-			"request_window", botRequestWindow.String(), "request_chat_acks", *botRequestAcksPerChat, "request_daily_acks", *botRequestAcksPerDay)
+			"request_window", botRequestWindow.String(), "request_chat_acks", *botRequestAcksPerChat, "request_daily_acks", *botRequestAcksPerDay,
+			"request_owner_chats", len(splitNonEmpty(*botRequestOwnerChats)), "request_signers", len(requestSigners))
+		if *botRequestWindow > 0 && *botRequestOwnerChats == "" && len(requestSigners) == 0 {
+			logger.Warn("the bot credential alone approves requests; set -bot-request-owner-chats or -bot-request-signers")
+		}
 	} else if botToken != "" {
 		logger.Warn("bots read and write every chat people opened with them; set -bot-allow-file to restrict them")
 	}
@@ -323,6 +334,7 @@ func main() {
 		BotAllow:            botAllow,
 		BotGroupWindow:      *botGroupWindow,
 		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
+		BotRequestProof:     daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
 		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),
 		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
 		SelfIDs:             splitNonEmpty(*selfIDs),

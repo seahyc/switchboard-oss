@@ -101,6 +101,7 @@ type Daemon struct {
 	botAllow       map[string][]string // platform → allowed senders; nil = unrestricted (bot.go)
 	botGroupWindow time.Duration       // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
 	botRequests    BotRequests         // with botAllow, requests from everyone else (botrequests.go)
+	botProof       BotRequestProof     // what an approval needs besides the bot credential (botproof.go)
 	sendAs         sendAsRegistry      // per-account send policies (sendas.go)
 	salienceMu     sync.Mutex          // guards against overlapping salience recomputes — tick vs reproject vs on-demand (#59)
 }
@@ -127,12 +128,16 @@ type Config struct {
 	// on the list as requests for the bot's owner to approve (botrequests.go).
 	// Off when its Window is zero.
 	BotRequests BotRequests
-	DBPath      string            // SQLite path (":memory:" for tests)
-	SelfIDs     []string          // user's own platform_user_ids (mentions / @me)
-	GBrain      gbrainfeed.Client // gbrain client (NopClient if unset)
-	QRDir       string            // dir to write <platform>-qr.png for QR-based auth (empty = don't)
-	Logger      *slog.Logger
-	Version     string // build version (git SHA), surfaced by /healthz for deploy verification
+	// BotRequestProof, when set, is what an approval of a request needs
+	// besides the bot credential: the owner's own message, or a signer's
+	// signature (botproof.go).
+	BotRequestProof BotRequestProof
+	DBPath          string            // SQLite path (":memory:" for tests)
+	SelfIDs         []string          // user's own platform_user_ids (mentions / @me)
+	GBrain          gbrainfeed.Client // gbrain client (NopClient if unset)
+	QRDir           string            // dir to write <platform>-qr.png for QR-based auth (empty = don't)
+	Logger          *slog.Logger
+	Version         string // build version (git SHA), surfaced by /healthz for deploy verification
 
 	// Media store (importance-gated attachment download). Disabled when MediaRoot
 	// is empty. Zero numeric values fall back to the media package defaults
@@ -316,6 +321,7 @@ func New(cfg Config) (*Daemon, error) {
 		botAllow:       botAllowMap(cfg.BotAllow),
 		botGroupWindow: cfg.BotGroupWindow,
 		botRequests:    cfg.BotRequests.withDefaults(),
+		botProof:       cfg.BotRequestProof,
 		events:         make(chan event.Message, 4096), // buffer so the live socket never blocks on projection
 		connectors:     map[string]connectors.Connector{},
 		instances:      map[string]connectors.Connector{},
