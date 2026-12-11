@@ -27,6 +27,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
+	"github.com/seahyc/switchboard-oss/internal/connectors/granola"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larktask"
@@ -102,6 +103,10 @@ func main() {
 		oeTokenFile      = flag.String("openenvelope-token-file", "", "private file holding an OpenEnvelope read token with the events scope")
 		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
 		oePoll           = flag.Duration("openenvelope-poll-interval", openenvelope.DefaultPollInterval, "how often the OpenEnvelope feed is polled (at least 5s)")
+		granolaKeyFile   = flag.String("granola-key-file", "", "private file holding a Granola personal API key (Granola app: Connect > Personal API keys); turns on the read-only Granola connector")
+		granolaState     = flag.String("granola-state", "", "Granola cursor file (default: ~/.switchboard/granola-state.json)")
+		granolaPoll      = flag.Duration("granola-poll-interval", granola.DefaultPollInterval, "how often Granola is asked for changed notes (at least 1m)")
+		granolaLookback  = flag.Duration("granola-lookback", granola.DefaultLookback, "how far back the first Granola poll and a Granola backfill reach")
 		gmailKeyring     = flag.String("gmail-keyring", "", "keyrings.alt PlaintextKeyring path (default: ~/.local/share/python_keyring/keyring_pass.cfg)")
 		gmailState       = flag.String("gmail-state", "", "Gmail historyId cursor file (default: ~/.switchboard/gmail-state.json)")
 		gmailAccts       = flag.String("gmail-accounts", "", "comma-separated allow-list of Gmail addresses (default: all gmail-scoped accounts)")
@@ -401,6 +406,21 @@ func main() {
 					logger.Info("registered connector", "platform", "larktask", "tasklists", len(splitNonEmpty(*larkTaskLists)), "my_tasks", *larkTaskMine)
 				}
 			}
+		}
+	}
+	if *granolaKeyFile != "" {
+		gr, err := granola.New(granola.Config{
+			TokenFile:    *granolaKeyFile,
+			StatePath:    *granolaState,
+			PollInterval: *granolaPoll,
+			Lookback:     *granolaLookback,
+			Logger:       logger,
+		})
+		if err != nil {
+			logger.Error("granola connector init failed — skipping", "err", err)
+		} else {
+			d.Register(gr)
+			logger.Info("registered connector", "platform", "granola")
 		}
 	}
 	if *oeURL != "" {
