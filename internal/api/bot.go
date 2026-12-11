@@ -47,6 +47,11 @@ type BotFileBackend interface {
 // BotRequestBackend is what POST /bot/request needs: the owner's decision on a
 // request (a bot inbox entry of class needs_approval). It returns how long an
 // approval keeps the request open. A backend without it answers 501.
+// BotTaskBackend is a daemon whose bots can be given tasks (POST /bot/task).
+type BotTaskBackend interface {
+	BotTask(ctx context.Context, req connectors.BotTaskRequest) (connectors.BotTaskResult, error)
+}
+
 type BotRequestBackend interface {
 	BotDecide(ctx context.Context, msgID, decision string) (time.Time, error)
 }
@@ -112,6 +117,35 @@ func (s *Server) botRoutes() {
 	s.mux.HandleFunc("POST /bot/react", s.handleBotReact)
 	s.mux.HandleFunc("POST /bot/file", s.handleBotFile)
 	s.mux.HandleFunc("POST /bot/request", s.handleBotRequest)
+	s.mux.HandleFunc("POST /bot/task", s.handleBotTask)
+}
+
+// handleBotTask: one write by the bot on a task given to it (a comment, the
+// agent status, the step log, an execution's state).
+func (s *Server) handleBotTask(w http.ResponseWriter, r *http.Request) {
+	tb, ok := s.be.(BotTaskBackend)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, errors.New("bot tasks are not supported by this daemon"))
+		return
+	}
+	var body connectors.BotTaskRequest
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.Platform == "" || body.TaskGUID == "" || body.Op == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("platform, task_guid and op required"))
+		return
+	}
+	res, err := tb.BotTask(r.Context(), body)
+	if err != nil {
+		writeErr(w, botStatus(err), err)
+		return
+	}
+	writeJSON(w, struct {
+		OK bool `json:"ok"`
+		connectors.BotTaskResult
+	}{true, res})
 }
 
 func (s *Server) handleBotRequest(w http.ResponseWriter, r *http.Request) {

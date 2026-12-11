@@ -76,24 +76,29 @@ type TasklistRef struct {
 
 // Task is a Lark task (the fields the connector reads; Raw keeps all of it).
 type Task struct {
-	GUID           string          `json:"guid"`
-	TaskID         string          `json:"task_id,omitempty"`
-	Summary        string          `json:"summary"`
-	Description    string          `json:"description,omitempty"`
-	Status         string          `json:"status,omitempty"`
-	CompletedAt    string          `json:"completed_at,omitempty"`
-	CreatedAt      string          `json:"created_at,omitempty"`
-	UpdatedAt      string          `json:"updated_at,omitempty"`
-	Creator        Member          `json:"creator"`
-	Members        []Member        `json:"members,omitempty"`
-	Due            *TimePoint      `json:"due,omitempty"`
-	Start          *TimePoint      `json:"start,omitempty"`
-	CustomFields   []FieldValue    `json:"custom_fields,omitempty"`
-	Tasklists      []TasklistRef   `json:"tasklists,omitempty"`
-	ParentTaskGUID string          `json:"parent_task_guid,omitempty"`
-	SubtaskCount   int             `json:"subtask_count,omitempty"`
-	URL            string          `json:"url,omitempty"`
-	Raw            json.RawMessage `json:"-"`
+	GUID           string        `json:"guid"`
+	TaskID         string        `json:"task_id,omitempty"`
+	Summary        string        `json:"summary"`
+	Description    string        `json:"description,omitempty"`
+	Status         string        `json:"status,omitempty"`
+	CompletedAt    string        `json:"completed_at,omitempty"`
+	CreatedAt      string        `json:"created_at,omitempty"`
+	UpdatedAt      string        `json:"updated_at,omitempty"`
+	Creator        Member        `json:"creator"`
+	Members        []Member      `json:"members,omitempty"`
+	Due            *TimePoint    `json:"due,omitempty"`
+	Start          *TimePoint    `json:"start,omitempty"`
+	CustomFields   []FieldValue  `json:"custom_fields,omitempty"`
+	Tasklists      []TasklistRef `json:"tasklists,omitempty"`
+	ParentTaskGUID string        `json:"parent_task_guid,omitempty"`
+	SubtaskCount   int           `json:"subtask_count,omitempty"`
+	URL            string        `json:"url,omitempty"`
+	// A task assigned to an app (Lark's task agents): the status and progress
+	// line the agent shows on it (1 not started, 2 running, 3 waiting for a
+	// person, 4 done).
+	AgentTaskStatus   int             `json:"agent_task_status,omitempty"`
+	AgentTaskProgress string          `json:"agent_task_progress,omitempty"`
+	Raw               json.RawMessage `json:"-"`
 }
 
 // Comment is a comment on a task.

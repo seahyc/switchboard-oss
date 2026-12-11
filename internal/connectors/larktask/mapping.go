@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,7 +42,7 @@ type Change struct {
 // Raw is the raw payload of a task event: the whole task as Lark returned it,
 // what kind of change it is, and the fields that changed.
 type Raw struct {
-	Type     string            `json:"type"`             // "task" or "comment"
+	Type     string            `json:"type"`             // "task", "comment" or "agent"
 	Change   string            `json:"change,omitempty"` // created, updated, completed, reopened, deleted, snapshot
 	Changes  []Change          `json:"changes,omitempty"`
 	Fields   map[string]string `json:"fields,omitempty"` // the task's current fields, by name (custom fields as "custom:<Name>")
@@ -53,6 +54,9 @@ type Raw struct {
 	Actor   string          `json:"actor,omitempty"`
 	Task    json.RawMessage `json:"task,omitempty"`
 	Comment json.RawMessage `json:"comment,omitempty"`
+	// Agent: Lark's task agent event (Type "agent"), for a task assigned to an
+	// app in Config.AgentApps, as the app's connection received it.
+	Agent json.RawMessage `json:"agent,omitempty"`
 }
 
 // optionNames resolves a custom field's option guid to its name.
@@ -88,6 +92,12 @@ func fields(t Task, names optionNames) map[string]string {
 	}
 	sort.Strings(lists)
 	f["tasklists"] = strings.Join(lists, ",")
+	if t.AgentTaskStatus != 0 {
+		f["agent_status"] = strconv.Itoa(t.AgentTaskStatus)
+	}
+	if t.AgentTaskProgress != "" {
+		f["agent_progress"] = t.AgentTaskProgress
+	}
 	for _, cf := range t.CustomFields {
 		name := cf.Name
 		if name == "" {
@@ -366,6 +376,27 @@ func commentEvent(self string, t Task, c Comment, edit bool, source string, at t
 		}
 	}
 	r := Raw{Type: "comment", TaskGUID: t.GUID, Summary: t.Summary, URL: t.URL, Actor: c.Creator.ID, Comment: c.Raw}
+	m.Raw, _ = json.Marshal(r)
+	return m
+}
+
+// agentMessage maps a task agent event (Lark's task.task.update_user_access_v2,
+// for a task assigned to an agent app) as a system event on the task.
+func agentMessage(self string, a agentEvent) event.Message {
+	m := event.Message{
+		Platform:   event.PlatformLarkTask,
+		AccountID:  accountID(self),
+		ChatID:     chatID(a.task),
+		ChatType:   event.ChatTask,
+		TS:         a.at,
+		Kind:       event.KindSystem,
+		Text:       "task agent event",
+		ThreadID:   chatID(a.task),
+		Source:     event.SourceLive,
+		IngestedAt: a.at,
+	}
+	m.SetID("agent:" + a.id)
+	r := Raw{Type: "agent", TaskGUID: a.task, Actor: "unknown", Agent: a.raw}
 	m.Raw, _ = json.Marshal(r)
 	return m
 }

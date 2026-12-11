@@ -382,3 +382,53 @@ func TestChatGUID(t *testing.T) {
 		t.Fatal("ChatGUID")
 	}
 }
+
+// A task given to an agent app is watched wherever it lives, and an agent event
+// for it is archived and makes the next tick read it at once.
+func TestAgentTasks(t *testing.T) {
+	f := newFake()
+	c, ck := setup(t, f, false)
+	c.cfg.AgentApps = []string{"cli_bot"}
+	tick(t, c)
+	given := task("ag1", "Pull the churn numbers", "1", "")
+	given.Tasklists = nil
+	given.Members = []Member{{ID: "cli_bot", Type: "app", Role: "assignee"}, {ID: me, Type: "user", Role: "follower"}}
+	f.put(given, false, false)
+	ck.t = ck.t.Add(20 * time.Second)
+	ms := tick(t, c)
+	if len(ms) != 1 || !strings.Contains(string(ms[0].Raw), `"change":"created"`) || !strings.Contains(string(ms[0].Raw), `"assignees":"cli_bot"`) {
+		t.Fatalf("given task = %+v", ms)
+	}
+	// A listing does not drop it (no listed source names it).
+	ck.t = ck.t.Add(DefaultListInterval)
+	tick(t, c)
+	f.comments["ag1"] = []Comment{{ID: "k1", Content: "use net churn", Creator: Member{ID: me}, CreatedAt: "1796970001000", UpdatedAt: "5"}}
+	ck.t = ck.t.Add(20 * time.Second)
+	if ms := tick(t, c); len(ms) != 1 || ms[0].Text != "use net churn" {
+		t.Fatalf("comment on a given task = %+v", ms)
+	}
+	// The agent status is a field: a change of it is seen.
+	f.tasks["ag1"].AgentTaskStatus, f.tasks["ag1"].UpdatedAt = 2, "9"
+	f.nseq++
+	f.seq["ag1"] = f.nseq
+	ck.t = ck.t.Add(20 * time.Second)
+	if ms := tick(t, c); len(ms) != 1 || !strings.Contains(string(ms[0].Raw), `"field":"agent_status"`) {
+		t.Fatalf("agent status change = %+v", ms)
+	}
+	// An agent event is archived and the task read in the same tick.
+	reads := f.reads
+	c.AgentEvent("ev1", "ag1", json.RawMessage(`{"event_types":["task_agent_stop"],"action":"STOP","execution_id":"x1"}`))
+	select {
+	case <-c.wake:
+	default:
+		t.Fatal("an agent event does not wake the poller")
+	}
+	ck.t = ck.t.Add(time.Second)
+	ms = tick(t, c)
+	if len(ms) == 0 || ms[0].ID != event.MakeID(event.PlatformLarkTask, "agent:ev1") || !strings.Contains(string(ms[0].Raw), `"action":"STOP"`) {
+		t.Fatalf("agent event = %+v", ms)
+	}
+	if f.reads == reads {
+		t.Fatal("the task was not read after its agent event")
+	}
+}

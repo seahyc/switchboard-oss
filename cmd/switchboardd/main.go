@@ -102,6 +102,7 @@ func main() {
 		larkMailAcct     = flag.String("larkmail-account", "", "your Lark Mail address, used in Lark Mail account and chat ids")
 		larkTaskLists    = flag.String("larktask-tasklists", "", "comma-separated Lark tasklist guids whose tasks are archived (Lark Tasks connector; shares the Lark connector's user session)")
 		larkTaskMine     = flag.Bool("larktask-my-tasks", false, "archive the Lark user's own open tasks, including ones colleagues assign (Lark Tasks connector)")
+		larkTaskAgent    = flag.Bool("larktask-agent", false, "the Lark app's bot is a task agent: archive the tasks assigned to the app, and Lark's task agent events for them from the app's connection (Lark Tasks connector; the bot works on them with POST /bot/task)")
 		larkTaskState    = flag.String("larktask-state", "", "Lark Tasks state file (default: ~/.switchboard/larktask-state.json)")
 		larkTaskPoll     = flag.Duration("larktask-poll-interval", larktask.DefaultPollInterval, "how often Lark Tasks are asked what changed (one call; at least 5s)")
 		larkTaskComments = flag.Duration("larktask-comment-interval", 0, "how often each open task's comments are listed (default: the poll interval)")
@@ -401,11 +402,17 @@ func main() {
 					logger.Info("registered connector", "platform", "larkmail")
 				}
 			}
-			if *larkTaskLists != "" || *larkTaskMine {
+			if *larkTaskLists != "" || *larkTaskMine || *larkTaskAgent {
+				var agentApps []string
+				if *larkTaskAgent {
+					// Tasks given to the app's bot (Lark task agents) are watched too.
+					agentApps = []string{lk.AppID()}
+				}
 				lt, err := larktask.New(larktask.Config{
 					Token:           lk.UserAccessToken,
 					Tasklists:       splitNonEmpty(*larkTaskLists),
 					MyTasks:         *larkTaskMine,
+					AgentApps:       agentApps,
 					StatePath:       *larkTaskState,
 					PollInterval:    *larkTaskPoll,
 					CommentInterval: *larkTaskComments,
@@ -417,6 +424,9 @@ func main() {
 					logger.Error("lark tasks connector init failed — skipping", "err", err)
 				} else {
 					d.Register(lt)
+					if *larkTaskAgent {
+						lk.SetAgentTasks(func(ev lark.AgentTaskEvent) { lt.AgentEvent(ev.EventID, ev.TaskGUID, ev.Raw) })
+					}
 					logger.Info("registered connector", "platform", "larktask", "tasklists", len(splitNonEmpty(*larkTaskLists)), "my_tasks", *larkTaskMine)
 				}
 			}

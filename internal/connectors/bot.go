@@ -143,3 +143,36 @@ type BotMessenger interface {
 type BotInboxView interface {
 	BotInboxItemFromArchive(ctx context.Context, m event.Message) (BotInboxItem, bool)
 }
+
+// BotTasker is a bot connector whose bot can be given tasks (Lark's task
+// agents: a task with the app as its assignee). The bot works on such a task
+// as itself: it comments, sets the agent status shown on the task, appends to
+// the task's step log and reports an execution's state.
+type BotTasker interface {
+	// BotTask does one write on a task assigned to the bot. mayAsk reports
+	// whether a person may give the bot work (the bot allow list); a task made by
+	// anyone else is refused, as is one not assigned to this bot.
+	BotTask(ctx context.Context, req BotTaskRequest, mayAsk func(userID string) bool) (BotTaskResult, error)
+}
+
+// BotTaskRequest is one write on a task assigned to the bot.
+type BotTaskRequest struct {
+	Platform string `json:"platform"`
+	TaskGUID string `json:"task_guid"`
+	// Op: "comment" (Text), "status" (Status 1-4: not started, running,
+	// waiting for a person, done; Progress a short line), "steps" (Steps, the
+	// step log) or "report" (State: running, blocked, completed, stopped,
+	// failed, for the execution ExecutionID that started the work).
+	Op          string   `json:"op"`
+	Text        string   `json:"text,omitempty"`
+	Status      int      `json:"status,omitempty"`
+	Progress    string   `json:"progress,omitempty"`
+	Steps       []string `json:"steps,omitempty"`
+	State       string   `json:"state,omitempty"`
+	ExecutionID string   `json:"execution_id,omitempty"`
+}
+
+// BotTaskResult is what a task write made.
+type BotTaskResult struct {
+	CommentID string `json:"comment_id,omitempty"`
+}
