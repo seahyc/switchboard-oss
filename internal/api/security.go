@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
 // Policy separates archive readers from administration and outbound actions.
@@ -29,14 +31,21 @@ type Policy struct {
 	// recipient list is not used: who a bot may write to is the daemon's bot
 	// allow list (daemon.Config.BotAllow, -bot-allow-file). Nil applies no cap.
 	BotOutbound *OutboundGuard
+	// Subscribers are scoped read credentials (scoped.go): each reads only the
+	// events of its accounts, platforms and chats, through the endpoints that
+	// apply a scope, and nothing else.
+	Subscribers []Subscriber
 }
 
 // Capabilities is what GET /capabilities reports for the presented credential.
 // Clients use it to decide which actions to offer: the MCP adapter lists its
 // send tools only when Role is "admin" and Outbound is true.
 type Capabilities struct {
-	Role     string `json:"role"`     // "read", "admin" or "bot"
+	Role     string `json:"role"`     // "read", "admin", "bot" or "scoped"
 	Outbound bool   `json:"outbound"` // the daemon accepts outbound actions from this credential
+	// Subscriber and Scope name a scoped credential and what it may read.
+	Subscriber string       `json:"subscriber,omitempty"`
+	Scope      *store.Scope `json:"scope,omitempty"`
 }
 
 const (
@@ -111,6 +120,12 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		admin := tokenEqual(credential, policy.AdminToken)
 		botCred := !admin && tokenEqual(credential, policy.BotToken)
 		reader := admin || tokenEqual(credential, policy.ReadToken)
+		if !(reader || botCred) && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			if sub, ok := matchSubscriber(credential, policy.Subscribers); ok {
+				serveScoped(w, r, next, sub)
+				return
+			}
+		}
 		if !(reader || botCred) || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			http.Error(w, "API credential required", http.StatusUnauthorized)
 			return
