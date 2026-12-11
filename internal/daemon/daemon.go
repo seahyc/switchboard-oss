@@ -85,20 +85,27 @@ type Daemon struct {
 	version       string        // build version (git SHA)
 	apiPolicy     api.Policy
 
-	larkDiscoverMu sync.Mutex // guards against overlapping Lark p2p discovery runs (#31)
-	sweepMu        sync.Mutex // guards against overlapping salience backfill sweeps (#13)
-	salienceMu     sync.Mutex // guards against overlapping salience recomputes — tick vs reproject vs on-demand (#59)
+	larkDiscoverMu sync.Mutex          // guards against overlapping Lark p2p discovery runs (#31)
+	sweepMu        sync.Mutex          // guards against overlapping salience backfill sweeps (#13)
+	botAllow       map[string][]string // platform → allowed senders; nil = unrestricted (bot.go)
+	salienceMu     sync.Mutex          // guards against overlapping salience recomputes — tick vs reproject vs on-demand (#59)
 }
 
 // Config configures a Daemon.
 type Config struct {
 	APIPolicy api.Policy
-	DBPath    string            // SQLite path (":memory:" for tests)
-	SelfIDs   []string          // user's own platform_user_ids (mentions / @me)
-	GBrain    gbrainfeed.Client // gbrain client (NopClient if unset)
-	QRDir     string            // dir to write <platform>-qr.png for QR-based auth (empty = don't)
-	Logger    *slog.Logger
-	Version   string // build version (git SHA), surfaced by /healthz for deploy verification
+	// BotAllow, when non-nil, limits every bot to the people listed, as
+	// "<platform>:<user id>" ("lark:ou_…"): the bot inbox shows only their
+	// direct messages to the bot, and the bot sends, edits and reacts only in
+	// the direct chats where one of them wrote to it in the last two weeks.
+	// Nil leaves bots unrestricted.
+	BotAllow []string
+	DBPath   string            // SQLite path (":memory:" for tests)
+	SelfIDs  []string          // user's own platform_user_ids (mentions / @me)
+	GBrain   gbrainfeed.Client // gbrain client (NopClient if unset)
+	QRDir    string            // dir to write <platform>-qr.png for QR-based auth (empty = don't)
+	Logger   *slog.Logger
+	Version  string // build version (git SHA), surfaced by /healthz for deploy verification
 
 	// Media store (importance-gated attachment download). Disabled when MediaRoot
 	// is empty. Zero numeric values fall back to the media package defaults
@@ -274,6 +281,7 @@ func New(cfg Config) (*Daemon, error) {
 		log:           logger,
 		qrDir:         cfg.QRDir,
 		apiPolicy:     cfg.APIPolicy,
+		botAllow:      botAllowMap(cfg.BotAllow),
 		events:        make(chan event.Message, 4096), // buffer so the live socket never blocks on projection
 		connectors:    map[string]connectors.Connector{},
 		llm:           llmClient,

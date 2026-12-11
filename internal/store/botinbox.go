@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -61,21 +63,32 @@ func (s *Store) AppendBotInbox(ctx context.Context, platform, eventID string, it
 // the highest seq the inbox has for the platform (0 when it is empty). A
 // negative after returns no entries: a new reader starts from the returned
 // last seq instead of replaying what came before it.
-func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limit int) ([]BotInboxEntry, int64, error) {
+//
+// A non-nil dmFrom returns only direct messages to the bot from those senders
+// (platform user ids, as the item's sender_id); an empty non-nil list returns none.
+func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limit int, dmFrom []string) ([]BotInboxEntry, int64, error) {
 	var last int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(seq), 0) FROM bot_inbox WHERE platform = ?`, platform).Scan(&last); err != nil {
 		return nil, 0, fmt.Errorf("bot inbox: last seq: %w", err)
 	}
 	entries := []BotInboxEntry{}
-	if after < 0 {
+	if after < 0 || (dmFrom != nil && len(dmFrom) == 0) {
 		return entries, last, nil
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, item FROM bot_inbox WHERE platform = ? AND seq > ? ORDER BY seq LIMIT ?`, platform, after, limit)
+	query := `SELECT seq, item FROM bot_inbox WHERE platform = ? AND seq > ?`
+	args := []any{platform, after}
+	if dmFrom != nil {
+		cond, condArgs := dmFromCond(dmFrom)
+		query += ` AND ` + cond
+		args = append(args, condArgs...)
+	}
+	query += ` ORDER BY seq LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("bot inbox: query: %w", err)
 	}
@@ -90,4 +103,46 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 		entries = append(entries, e)
 	}
 	return entries, last, rows.Err()
+}
+
+// dmFromCond is the SQL condition for "a direct message to the bot from one of
+// senders" over bot_inbox.item.
+func dmFromCond(senders []string) (string, []any) {
+	args := []any{}
+	marks := make([]string, 0, len(senders))
+	for _, s := range senders {
+		marks = append(marks, "?")
+		args = append(args, s)
+	}
+	return `json_extract(item, '$.chat_type') = 'dm' AND json_extract(item, '$.sender_id') IN (` + strings.Join(marks, ",") + `)`, args
+}
+
+// BotDMChat reports whether chatID (canonical, "lark:oc_…") is a direct chat
+// with the bot in which one of senders wrote to the bot since since.
+func (s *Store) BotDMChat(ctx context.Context, platform, chatID string, senders []string, since time.Time) (bool, error) {
+	if len(senders) == 0 || chatID == "" {
+		return false, nil
+	}
+	cond, args := dmFromCond(senders)
+	args = append([]any{platform, chatID, since.UTC().Format(time.RFC3339Nano)}, args...)
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM bot_inbox WHERE platform = ? AND json_extract(item, '$.chat_id') = ? AND received_at >= ? AND `+cond, args...).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("bot inbox: chat check: %w", err)
+	}
+	return n > 0, nil
+}
+
+// BotInboxChat names the chat of a message in the bot inbox, by its id.
+func (s *Store) BotInboxChat(ctx context.Context, msgID string) (chatID string, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(json_extract(item, '$.chat_id'), '') FROM bot_inbox WHERE event_id = ?`, msgID).Scan(&chatID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("bot inbox: message chat: %w", err)
+	}
+	return chatID, chatID != "", nil
 }

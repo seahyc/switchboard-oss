@@ -24,9 +24,10 @@ type Policy struct {
 	// a connector's own bot (the /bot/ endpoints), never read the archive or act
 	// as the user. Empty disables it.
 	BotToken string
-	// BotOutbound caps what is sent as a bot (POST /bot/send, /bot/edit and /bot/react),
-	// separately from the user's own sends. Its recipient list is not used: a
-	// bot can only post where people added it. Nil applies no cap.
+	// BotOutbound caps what is sent as a bot (POST /bot/send, /bot/file,
+	// /bot/edit and /bot/react), separately from the user's own sends. Its
+	// recipient list is not used: who a bot may write to is the daemon's bot
+	// allow list (daemon.Config.BotAllow, -bot-allow-file). Nil applies no cap.
 	BotOutbound *OutboundGuard
 }
 

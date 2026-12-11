@@ -8,6 +8,10 @@ import (
 // ErrNoBot is returned when a platform's connector has no bot of its own.
 var ErrNoBot = errors.New("no bot on this platform")
 
+// ErrBotNotAllowed is returned when the bot allow list does not let the bot
+// write to a chat or message.
+var ErrBotNotAllowed = errors.New("not allowed for the bot")
+
 // BotInboxItem is one message a platform delivered to the connector's bot
 // because it was addressed to the bot: a direct chat with the bot, or a group
 // message that mentions it. It is what an agent that answers as the bot reads

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
@@ -40,7 +41,7 @@ func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, lim
 	if _, err := d.botOf(platform); err != nil {
 		return api.BotInboxResult{}, err
 	}
-	entries, last, err := d.store.BotInbox(ctx, platform, after, limit)
+	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, d.botSenders(platform))
 	if err != nil {
 		return api.BotInboxResult{}, err
 	}
@@ -53,6 +54,9 @@ func (d *Daemon) BotSend(ctx context.Context, req connectors.BotSendRequest) (co
 	platform := platformOf(req.ChatID)
 	bm, err := d.botOf(platform)
 	if err != nil {
+		return connectors.BotSent{}, err
+	}
+	if err := d.botMayWriteChat(ctx, req.ChatID); err != nil {
 		return connectors.BotSent{}, err
 	}
 	sent, err := bm.BotSend(ctx, req)
@@ -87,6 +91,9 @@ func (d *Daemon) BotEdit(ctx context.Context, msgID, text string) error {
 	if err != nil {
 		return err
 	}
+	if err := d.botMayTouchMessage(ctx, msgID); err != nil {
+		return err
+	}
 	return bm.BotEdit(ctx, msgID, text)
 }
 
@@ -94,6 +101,9 @@ func (d *Daemon) BotEdit(ctx context.Context, msgID, text string) error {
 func (d *Daemon) BotReact(ctx context.Context, msgID, emoji string) error {
 	bm, err := d.botOf(platformOf(msgID))
 	if err != nil {
+		return err
+	}
+	if err := d.botMayTouchMessage(ctx, msgID); err != nil {
 		return err
 	}
 	return bm.BotReact(ctx, msgID, emoji)
@@ -127,6 +137,9 @@ func (d *Daemon) BotSendFile(ctx context.Context, req connectors.BotFileRequest)
 	if !ok {
 		return connectors.BotSent{}, fmt.Errorf("%w: %q cannot send files", connectors.ErrNoBot, platform)
 	}
+	if err := d.botMayWriteChat(ctx, req.ChatID); err != nil {
+		return connectors.BotSent{}, err
+	}
 	sent, err := fs.BotSendFile(ctx, req)
 	if err != nil {
 		return connectors.BotSent{}, err
@@ -151,4 +164,74 @@ func (d *Daemon) BotSendFile(ctx context.Context, req connectors.BotFileRequest)
 		}
 	}
 	return sent, nil
+}
+
+// botDMWindow is how recently an allowed person must have written to the bot
+// for it to write in that chat. It matches how long the bot inbox keeps messages.
+const botDMWindow = 14 * 24 * time.Hour
+
+// botAllowMap groups "<platform>:<user id>" entries by platform. Nil in, nil
+// out (unrestricted); malformed entries are dropped (the flag parser rejects them).
+func botAllowMap(entries []string) map[string][]string {
+	if entries == nil {
+		return nil
+	}
+	m := map[string][]string{}
+	for _, e := range entries {
+		platform, id, ok := strings.Cut(strings.TrimSpace(e), ":")
+		if ok && platform != "" && id != "" {
+			m[platform] = append(m[platform], id)
+		}
+	}
+	return m
+}
+
+// botSenders is the inbox filter for platform: nil when bots are unrestricted,
+// otherwise the allowed senders (possibly none).
+func (d *Daemon) botSenders(platform string) []string {
+	if d.botAllow == nil {
+		return nil
+	}
+	if s := d.botAllow[platform]; s != nil {
+		return s
+	}
+	return []string{}
+}
+
+// botMayWriteChat checks the bot allow list for a chat.
+func (d *Daemon) botMayWriteChat(ctx context.Context, chatID string) error {
+	if d.botAllow == nil {
+		return nil
+	}
+	platform := platformOf(chatID)
+	ok, err := d.store.BotDMChat(ctx, platform, chatID, d.botSenders(platform), time.Now().Add(-botDMWindow))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: chat %s is not a direct chat in which an allowed person wrote to the bot recently", connectors.ErrBotNotAllowed, chatID)
+	}
+	return nil
+}
+
+// botMayTouchMessage checks the bot allow list for a message to edit or react
+// to: it must be in a chat the bot may write to, found from the bot inbox (a
+// message people sent the bot) or the archive (one the bot sent).
+func (d *Daemon) botMayTouchMessage(ctx context.Context, msgID string) error {
+	if d.botAllow == nil {
+		return nil
+	}
+	chatID, ok, err := d.store.BotInboxChat(ctx, msgID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if chatID, _, ok, err = d.store.MessageRef(ctx, msgID); err != nil {
+			return err
+		}
+	}
+	if !ok {
+		return fmt.Errorf("%w: message %s is unknown", connectors.ErrBotNotAllowed, msgID)
+	}
+	return d.botMayWriteChat(ctx, chatID)
 }
