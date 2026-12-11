@@ -29,6 +29,9 @@ const (
 	// PlatformOpenEnvelope is an OpenEnvelope server's change feed: its owner's arrivals,
 	// departures and movements, and answers to questions asked on their phone.
 	PlatformOpenEnvelope = "openenvelope"
+	// PlatformGranola is Granola meeting notes: a meeting is a chat, its summary and its
+	// transcript's speaker turns the messages in it.
+	PlatformGranola = "granola"
 )
 
 // Chat types.
@@ -49,6 +52,8 @@ const (
 	// ChatContext is a stream of facts about the owner (location, phone answers), not a
 	// conversation with anyone.
 	ChatContext = "context"
+	// ChatMeeting is a recorded meeting (Granola): its notes and transcript.
+	ChatMeeting = "meeting"
 )
 
 // Message kinds.
