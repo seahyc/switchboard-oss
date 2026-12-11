@@ -89,6 +89,7 @@ type Connector struct {
 	log  *slog.Logger
 
 	mu        sync.Mutex
+	retry     connectors.StoreRetry
 	state     stateFile
 	connected bool
 	lastErr   error
@@ -348,12 +349,10 @@ func (c *Connector) takeIn(ctx context.Context, after time.Time, source string, 
 		}
 		done++
 		msgs, sig := toMessages(n, source, c.cfg.Owner, c.sentSig(n.ID))
-		for _, m := range msgs {
-			select {
-			case out <- m:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		// The note counts as seen, and the cursor moves past it, only once its
+		// messages are stored: a restart in between takes it in again.
+		if err := c.retry.Settle(c.log, "granola", n.ID+"@"+s.UpdatedAt, connectors.EmitStored(ctx, out, msgs)); err != nil {
+			return err
 		}
 		if err := c.markSeen(s, chatTitle(n), sig); err != nil {
 			return err

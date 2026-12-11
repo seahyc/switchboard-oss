@@ -275,6 +275,9 @@ func (p *Pipeline) Run(ctx context.Context, in <-chan event.Message) error {
 				return nil
 			}
 			inserted, err := p.Ingest(ctx, m)
+			if m.Stored != nil {
+				m.Stored(err)
+			}
 			if err != nil {
 				// Never crash the spine on one bad event; log and continue.
 				p.log.Error("ingest failed", "id", m.ID, "err", err)

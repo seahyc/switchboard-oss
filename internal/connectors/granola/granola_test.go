@@ -3,6 +3,7 @@ package granola
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,16 +128,32 @@ func setup(t *testing.T, notes ...Note) (*fakeGranola, *Connector) {
 
 func tick(t *testing.T, c *Connector) []event.Message {
 	t.Helper()
-	out := make(chan event.Message, 100)
-	if err := c.Tick(context.Background(), out); err != nil {
+	got, err := tickWith(c, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	close(out)
+	return got
+}
+
+// tickWith ticks while a stand-in pipeline stores each message (calls Stored
+// with storeErr), as the daemon's does.
+func tickWith(c *Connector, storeErr error) ([]event.Message, error) {
+	out := make(chan event.Message, 100)
 	var msgs []event.Message
-	for m := range out {
-		msgs = append(msgs, m)
-	}
-	return msgs
+	done := make(chan struct{})
+	go func() {
+		for m := range out {
+			msgs = append(msgs, m)
+			if m.Stored != nil {
+				m.Stored(storeErr)
+			}
+		}
+		close(done)
+	}()
+	err := c.Tick(context.Background(), out)
+	close(out)
+	<-done
+	return msgs, err
 }
 
 func TestNotesBecomeMeetingChats(t *testing.T) {
@@ -375,5 +392,18 @@ func TestChangedTranscriptTurnsAreEdits(t *testing.T) {
 	got, ok, err := st.MessageByID(ctx, "granola:not_aaaaaaaaaaaaaa:t1")
 	if err != nil || !ok || got.Text != "Yes, let us." {
 		t.Fatalf("stored turn: %+v %v %v", got, ok, err)
+	}
+}
+
+func TestANoteIsSeenOnlyOnceStored(t *testing.T) {
+	_, c := setup(t, note("not_aaaaaaaaaaaaaa", "2026-12-01T10:00:00Z"))
+	if _, err := tickWith(c, errors.New("disk full")); err == nil {
+		t.Fatal("a storing error must fail the tick")
+	}
+	if c.state.Cursor != "" || c.state.Seen["not_aaaaaaaaaaaaaa"] != "" {
+		t.Fatalf("note marked seen before it was stored: cursor %q seen %v", c.state.Cursor, c.state.Seen)
+	}
+	if msgs := tick(t, c); len(msgs) != 3 || c.state.Seen["not_aaaaaaaaaaaaaa"] == "" {
+		t.Fatalf("retry: %d messages, seen %v", len(msgs), c.state.Seen)
 	}
 }

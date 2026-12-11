@@ -6,6 +6,9 @@ package connectors
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
@@ -63,4 +66,74 @@ type Connector interface {
 
 	// Status reports current auth/connection state without driving login.
 	Status(ctx context.Context) (LoginStatus, error)
+}
+
+// EmitStored hands msgs on to out and waits until the pipeline has handled each
+// one (event.Message.Stored), so a connector moves its cursor only past events
+// that are in the archive. It returns the first storing error, or ctx's.
+func EmitStored(ctx context.Context, out chan<- event.Message, msgs []event.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	done := make(chan error, len(msgs))
+	for _, m := range msgs {
+		m.Stored = func(err error) { done <- err }
+		select {
+		case out <- m:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var first error
+	for range msgs {
+		select {
+		case err := <-done:
+			if err != nil && first == nil {
+				first = err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return first
+}
+
+// StoreTries is how many ticks in a row a connector holds its cursor for
+// events that fail to store before it gives them up and moves on.
+const StoreTries = 3
+
+// StoreRetry keeps a connector's cursor from being stuck for good behind an
+// event that can never be stored (a constraint error, say): a storing error
+// for the same position holds the cursor for StoreTries ticks, then the
+// position is given up, logged as an error, and the connector moves past it.
+// A passing error (a full disk) clears itself within those ticks.
+type StoreRetry struct {
+	mu    sync.Mutex
+	at    string
+	tries int
+}
+
+// Settle returns err while the position at may still be retried, and nil once
+// it has failed StoreTries times in a row (the caller then moves past it).
+func (r *StoreRetry) Settle(log *slog.Logger, connector, at string, err error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if err == nil {
+			r.at, r.tries = "", 0
+		}
+		return err
+	}
+	if r.at != at {
+		r.at, r.tries = at, 0
+	}
+	r.tries++
+	if r.tries < StoreTries {
+		return err
+	}
+	r.at, r.tries = "", 0
+	if log != nil {
+		log.Error(connector+": events failed to store "+fmt.Sprint(StoreTries)+" times; moving past them", "at", at, "err", err)
+	}
+	return nil
 }
