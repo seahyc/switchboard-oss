@@ -49,3 +49,19 @@ jobs:
       - name: Privacy scan of the tree
         run: python3 scripts/privacy-scan.py --tree
       - run: python3 scripts/test_privacy_scan.py
+
+  # Formal verification of the event feed (verify/run.sh: TLA+ models checked with TLC); see
+  # .claude/skills/verify-event-feed/SKILL.md. The property test on the real store runs in `go test` above.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: TLA+ models (each rule's result must match verify/expected.txt)
+        run: verify/run.sh
