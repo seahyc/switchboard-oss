@@ -50,7 +50,7 @@ func botPath(r *http.Request) (bot, acts bool) {
 	switch {
 	case r.Method == http.MethodGet && (r.URL.Path == "/bot/inbox" || r.URL.Path == "/bot/identity"):
 		return true, false
-	case r.Method == http.MethodPost && (r.URL.Path == "/bot/send" || r.URL.Path == "/bot/edit" || r.URL.Path == "/bot/react"):
+	case r.Method == http.MethodPost && (r.URL.Path == "/bot/send" || r.URL.Path == "/bot/edit" || r.URL.Path == "/bot/react" || r.URL.Path == "/bot/file"):
 		return true, true
 	}
 	return false, false
@@ -170,7 +170,11 @@ func serveBot(w http.ResponseWriter, r *http.Request, next http.Handler, policy 
 		http.Error(w, "the bot credential reaches only the bot endpoints", http.StatusForbidden)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	limit := int64(1 << 20)
+	if r.URL.Path == "/bot/file" {
+		limit = MaxBotFile + 1<<20 // the file and its form fields
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if acts {
 		if !mayAct {
 			http.Error(w, "bot or administrative credential required", http.StatusForbidden)

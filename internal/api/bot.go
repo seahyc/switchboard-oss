@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -21,6 +23,7 @@ import (
 //	POST /bot/send   {chat_id, text, plain?, reply_to?, in_thread?, key?}
 //	POST /bot/edit   {message_id, text}   replaces the Markdown of a card the bot sent
 //	POST /bot/react  {message_id, emoji}
+//	POST /bot/file   multipart: chat_id, reply_to?, in_thread?, key?, file (its filename is the name shown)
 //
 // The bot credential (-bot-token-file) may call only these and /capabilities.
 
@@ -33,6 +36,14 @@ type BotBackend interface {
 	BotReact(ctx context.Context, msgID, emoji string) error
 	BotIdentity(ctx context.Context, platform string) (connectors.BotIdentity, error)
 }
+
+// BotFileBackend is what POST /bot/file needs. A backend without it answers 501.
+type BotFileBackend interface {
+	BotSendFile(ctx context.Context, req connectors.BotFileRequest) (connectors.BotSent, error)
+}
+
+// MaxBotFile is the largest file POST /bot/file takes (Lark's limit for files).
+const MaxBotFile = 30 << 20
 
 // BotInboxResult is the GET /bot/inbox response. Items are oldest first;
 // LastSeq is the highest seq the inbox holds for the platform. A reader keeps
@@ -76,6 +87,7 @@ func (s *Server) botRoutes() {
 	s.mux.HandleFunc("POST /bot/send", s.handleBotSend)
 	s.mux.HandleFunc("POST /bot/edit", s.handleBotEdit)
 	s.mux.HandleFunc("POST /bot/react", s.handleBotReact)
+	s.mux.HandleFunc("POST /bot/file", s.handleBotFile)
 }
 
 func (s *Server) bot(w http.ResponseWriter) (BotBackend, bool) {
@@ -219,6 +231,61 @@ func (s *Server) handleBotReact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, OKResult{OK: true})
+}
+
+func (s *Server) handleBotFile(w http.ResponseWriter, r *http.Request) {
+	fb, ok := s.be.(BotFileBackend)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, errors.New("bot files are not supported by this daemon"))
+		return
+	}
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("multipart form: %w", err))
+		return
+	}
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("file: %w", err))
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, MaxBotFile+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("file: %w", err))
+		return
+	}
+	req := connectors.BotFileRequest{
+		ChatID:   r.FormValue("chat_id"),
+		ReplyTo:  r.FormValue("reply_to"),
+		InThread: r.FormValue("in_thread") == "true" || r.FormValue("in_thread") == "1",
+		Key:      r.FormValue("key"),
+		Name:     filepath.Base(header.Filename),
+		Data:     data,
+	}
+	switch {
+	case strings.TrimSpace(req.ChatID) == "":
+		writeErr(w, http.StatusBadRequest, errors.New("chat_id required"))
+		return
+	case len(data) == 0:
+		writeErr(w, http.StatusBadRequest, errors.New("empty file"))
+		return
+	case len(data) > MaxBotFile:
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("file larger than %d bytes", MaxBotFile))
+		return
+	case req.Name == "" || req.Name == "." || req.Name == "/":
+		writeErr(w, http.StatusBadRequest, errors.New("file name required"))
+		return
+	case req.InThread && req.ReplyTo == "":
+		writeErr(w, http.StatusBadRequest, errors.New("in_thread needs reply_to"))
+		return
+	}
+	sent, err := fb.BotSendFile(r.Context(), req)
+	if err != nil {
+		writeErr(w, botStatus(err), err)
+		return
+	}
+	writeJSON(w, sent)
 }
 
 func decodeJSON(r *http.Request, v any) error {

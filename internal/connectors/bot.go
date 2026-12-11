@@ -66,11 +66,29 @@ type BotSendRequest struct {
 	Key string
 }
 
+// BotFileRequest is a file sent as the connector's bot: an image message when
+// the platform takes it as one, otherwise a file message.
+type BotFileRequest struct {
+	ChatID   string
+	ReplyTo  string
+	InThread bool
+	Key      string
+	// Name is the file name people see (and its extension, the file's type).
+	Name string
+	Data []byte
+}
+
+// BotFileSender is a bot that can also send files. Optional: a platform
+// without it answers ErrNoBot for files.
+type BotFileSender interface {
+	BotSendFile(ctx context.Context, req BotFileRequest) (BotSent, error)
+}
+
 // BotSent is what a bot send produced.
 type BotSent struct {
 	SentID string `json:"sent_id"`
-	// Format is how the text went out: "markdown" or "text" (Markdown the
-	// platform refused is sent again as plain text).
+	// Format is how it went out: "markdown" or "text" (Markdown the platform
+	// refused is sent again as plain text), "card", or for a file "image" or "file".
 	Format string `json:"format"`
 }
 

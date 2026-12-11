@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
@@ -112,4 +113,42 @@ func botKind(req connectors.BotSendRequest) string {
 		return event.KindCard
 	}
 	return event.KindText
+}
+
+// BotSendFile implements api.BotFileBackend: sends a file as the platform's bot
+// and records it in the archive as the bot's.
+func (d *Daemon) BotSendFile(ctx context.Context, req connectors.BotFileRequest) (connectors.BotSent, error) {
+	platform := platformOf(req.ChatID)
+	bm, err := d.botOf(platform)
+	if err != nil {
+		return connectors.BotSent{}, err
+	}
+	fs, ok := bm.(connectors.BotFileSender)
+	if !ok {
+		return connectors.BotSent{}, fmt.Errorf("%w: %q cannot send files", connectors.ErrNoBot, platform)
+	}
+	sent, err := fs.BotSendFile(ctx, req)
+	if err != nil {
+		return connectors.BotSent{}, err
+	}
+	if sent.SentID != "" {
+		bot, _ := bm.BotIdentity(ctx)
+		now := time.Now().UTC()
+		m := event.Message{
+			ID:          sent.SentID,
+			Platform:    platform,
+			ChatID:      req.ChatID,
+			Sender:      event.Sender{PlatformUserID: bot.ID, DisplayName: bot.Name},
+			TS:          now,
+			Kind:        event.KindMedia,
+			Attachments: []event.Attachment{{Type: sent.Format, MIME: http.DetectContentType(req.Data), Name: req.Name, Size: int64(len(req.Data))}},
+			ReplyTo:     req.ReplyTo,
+			Source:      event.SourceLive,
+			IngestedAt:  now,
+		}
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			d.log.Warn("bot file: archive record failed", "id", sent.SentID, "err", err)
+		}
+	}
+	return sent, nil
 }

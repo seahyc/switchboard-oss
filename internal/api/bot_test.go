@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +25,8 @@ func TestSecureHandlerBotCredential(t *testing.T) {
 		{"bot sends as the bot", "POST", "/bot/send", "bot", 204},
 		{"bot reacts as the bot", "POST", "/bot/react", "bot", 204},
 		{"bot edits its card", "POST", "/bot/edit", "bot", 204},
+		{"bot sends a file as the bot", "POST", "/bot/file", "bot", 204},
+		{"reader cannot send a file as the bot", "POST", "/bot/file", "reader", 403},
 		{"reader cannot edit as the bot", "POST", "/bot/edit", "reader", 403},
 		{"bot cannot read the archive", "GET", "/read", "bot", 403},
 		{"bot cannot search", "GET", "/search?q=x", "bot", 403},
@@ -157,6 +161,85 @@ func TestBotEndpoints(t *testing.T) {
 	be.err = errors.New("lark down")
 	if w := call("POST", "/bot/send", `{"chat_id":"lark:oc_1","text":"hi"}`); w.Code != 502 {
 		t.Fatalf("platform failure: %d", w.Code)
+	}
+}
+
+type fakeFileBot struct {
+	fakeBot
+	file connectors.BotFileRequest
+}
+
+func (f *fakeFileBot) BotSendFile(_ context.Context, req connectors.BotFileRequest) (connectors.BotSent, error) {
+	f.file = req
+	return connectors.BotSent{SentID: "lark:om_file", Format: "file"}, f.err
+}
+
+func multipartFile(t *testing.T, fields map[string]string, name string, data []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for k, v := range fields {
+		_ = mw.WriteField(k, v)
+	}
+	if name != "" {
+		part, err := mw.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write(data)
+	}
+	_ = mw.Close()
+	return &body, mw.FormDataContentType()
+}
+
+func TestBotFileEndpoint(t *testing.T) {
+	be := &fakeFileBot{}
+	// Through the security layer with the bot credential: a file past the 1 MiB JSON cap still goes.
+	h := SecureHandler(NewServer(be, NewHub()).Handler(), Policy{AdminToken: "admin", ReadToken: "reader", BotToken: "bot"})
+	big := bytes.Repeat([]byte("x"), 3<<20)
+	body, ctype := multipartFile(t, map[string]string{"chat_id": "lark:oc_1", "reply_to": "lark:om_1", "in_thread": "true", "key": "k"}, "../report.pdf", big)
+	r := httptest.NewRequest("POST", "http://127.0.0.1:8717/bot/file", body)
+	r.Header.Set("Authorization", "Bearer bot")
+	r.Header.Set("Content-Type", ctype)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "lark:om_file") {
+		t.Fatalf("file: %d %s", w.Code, w.Body.String())
+	}
+	if be.file.Name != "report.pdf" || len(be.file.Data) != len(big) || be.file.ReplyTo != "lark:om_1" || !be.file.InThread || be.file.Key != "k" || be.file.ChatID != "lark:oc_1" {
+		t.Fatalf("request: %+v", be.file.Name)
+	}
+	srv := NewServer(be, NewHub()).Handler()
+	post := func(fields map[string]string, name string, data []byte) int {
+		body, ctype := multipartFile(t, fields, name, data)
+		r := httptest.NewRequest("POST", "/bot/file", body)
+		r.Header.Set("Content-Type", ctype)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		return w.Code
+	}
+	if c := post(map[string]string{}, "a.txt", []byte("x")); c != 400 {
+		t.Fatalf("no chat: %d", c)
+	}
+	if c := post(map[string]string{"chat_id": "lark:oc_1"}, "", nil); c != 400 {
+		t.Fatalf("no file: %d", c)
+	}
+	if c := post(map[string]string{"chat_id": "lark:oc_1"}, "a.txt", nil); c != 400 {
+		t.Fatalf("empty file: %d", c)
+	}
+	if c := post(map[string]string{"chat_id": "lark:oc_1", "in_thread": "1"}, "a.txt", []byte("x")); c != 400 {
+		t.Fatalf("in_thread without reply_to: %d", c)
+	}
+	if c := post(map[string]string{"chat_id": "lark:oc_1"}, "a.txt", bytes.Repeat([]byte("x"), MaxBotFile+1)); c != 413 {
+		t.Fatalf("too big: %d", c)
+	}
+	w = httptest.NewRecorder()
+	body, ctype = multipartFile(t, map[string]string{"chat_id": "lark:oc_1"}, "a.txt", []byte("x"))
+	r = httptest.NewRequest("POST", "/bot/file", body)
+	r.Header.Set("Content-Type", ctype)
+	NewServer(&fakeBot{}, NewHub()).Handler().ServeHTTP(w, r)
+	if w.Code != 501 {
+		t.Fatalf("a backend without files: %d", w.Code)
 	}
 }
 
