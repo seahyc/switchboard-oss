@@ -447,3 +447,26 @@ func TestMissingJevKeyRunsWithoutModels(t *testing.T) {
 		t.Fatal("no key: models must not be ready")
 	}
 }
+
+func TestMailClassInView(t *testing.T) {
+	m := msg("gmail:me", "x", "c", "p", "Sale\n\n50% off", time.Now())
+	m.Platform = event.PlatformGmail
+	m.Sender.Email = "deals@shop.example"
+	m.Raw = json.RawMessage(`{"labelIds":["CATEGORY_PROMOTIONS"],"payload":{"headers":[{"name":"List-Unsubscribe","value":"<mailto:u@x>"}]}}`)
+	set, _ := NewSet([]NamedWatcher{
+		{Name: "bulk", Spec: Watcher{Match: `.mail.bulk`, Action: Drop}},
+		{Name: "people", Spec: Watcher{Match: `.mail.kind == "person"`, Action: Wake}},
+	}, nil)
+	v := ViewOf(store.FeedEntry{ID: m.ID, AccountID: m.AccountID, ChatID: "c", Event: m}, time.Now())
+	if d, _ := set.Decide(context.Background(), v, Options{}); d.Outcome != Drop || d.Watcher != "bulk" {
+		t.Fatalf("promotion: %+v", d)
+	}
+	m.Sender.Email, m.Raw = "ann@example.com", json.RawMessage(`{"labelIds":["CATEGORY_PERSONAL"]}`)
+	v = ViewOf(store.FeedEntry{ID: m.ID, AccountID: m.AccountID, ChatID: "c", Event: m}, time.Now())
+	if d, _ := set.Decide(context.Background(), v, Options{}); d.Outcome != Wake {
+		t.Fatalf("person: %+v", d)
+	}
+	if _, ok := ViewOf(store.FeedEntry{Event: msg("telegram:me", "y", "c", "p", "hi", time.Now())}, time.Now())["mail"]; ok {
+		t.Fatal("chat event has .mail")
+	}
+}

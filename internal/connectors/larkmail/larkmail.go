@@ -77,12 +77,13 @@ type Config struct {
 
 // Connector is the Lark Mail implementation of connectors.Connector.
 type Connector struct {
-	cfg  Config
-	log  *slog.Logger
-	http *http.Client
-	now  func() time.Time
-	seen *seenSet
-	cur  *cursor
+	cfg   Config
+	log   *slog.Logger
+	http  *http.Client
+	now   func() time.Time
+	seen  *seenSet
+	cur   *cursor
+	calls connectors.CallMeter
 
 	paceMu   sync.Mutex
 	lastCall time.Time
@@ -126,11 +127,13 @@ func New(cfg Config) (*Connector, error) {
 	c := &Connector{
 		cfg:  cfg,
 		log:  cfg.Logger,
-		http: cfg.HTTPClient,
 		now:  time.Now,
 		seen: newSeenSet(seenCap),
 		cur:  cur,
 	}
+	hc := *cfg.HTTPClient
+	hc.Transport = c.calls.Transport(hc.Transport)
+	c.http = &hc
 	for _, ids := range cur.Folders {
 		for i := len(ids) - 1; i >= 0; i-- {
 			c.seen.add(ids[i])
@@ -164,6 +167,10 @@ func (c *Connector) pace(ctx context.Context) error {
 
 // Name implements connectors.Connector.
 func (c *Connector) Name() string { return event.PlatformLarkMail }
+
+// APICalls implements connectors.CallReporter: Lark Mail API requests (the
+// token refresh is the Lark app instance's).
+func (c *Connector) APICalls() connectors.CallStats { return c.calls.Stats() }
 
 // --- HTTP client ----------------------------------------------------------
 

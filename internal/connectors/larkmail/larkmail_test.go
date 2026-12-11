@@ -126,7 +126,7 @@ func TestMapMessage(t *testing.T) {
 		t.Errorf("Mentions = %v", got.Mentions)
 	}
 	if len(got.Attachments) != 2 || got.Attachments[0].Type != "document" || got.Attachments[0].MIME != "application/pdf" ||
-		got.Attachments[0].Name != "menu.pdf" || got.Attachments[0].Ref != "" ||
+		got.Attachments[0].Name != "menu.pdf" || got.Attachments[0].Ref != `{"msg":"lark-1","att":"a1"}` ||
 		got.Attachments[1].Type != "image" || got.Attachments[1].MIME != "image/png" {
 		t.Errorf("Attachments = %+v", got.Attachments)
 	}

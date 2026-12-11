@@ -2,6 +2,7 @@ package gmail
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,7 +128,7 @@ func TestMapMessage(t *testing.T) {
 		t.Fatalf("attachments = %d, want 1", len(m.Attachments))
 	}
 	att := m.Attachments[0]
-	if att.Name != "menu.pdf" || att.MIME != "application/pdf" || att.Ref != "att-1" || att.Size != 2048 {
+	if att.Name != "menu.pdf" || att.MIME != "application/pdf" || att.Ref != `{"account":"owner@example.com","msg":"18febaadf00dcafe","att":"att-1"}` || att.Size != 2048 {
 		t.Errorf("attachment = %+v", att)
 	}
 }
@@ -178,5 +179,40 @@ func TestEnsureReSubject(t *testing.T) {
 		if got := ensureReSubject(in); got != want {
 			t.Errorf("ensureReSubject(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestCompactRawKeepsWhatRulesUse(t *testing.T) {
+	big := strings.Repeat("x", 50000)
+	msg := &gmailapi.Message{Id: "g1", ThreadId: "t1", LabelIds: []string{"CATEGORY_PROMOTIONS"}, Payload: &gmailapi.MessagePart{
+		MimeType: "multipart/alternative",
+		Headers: []*gmailapi.MessagePartHeader{
+			{Name: "From", Value: "Shop <deals@shop.example>"}, {Name: "Subject", Value: "Sale"},
+			{Name: "Message-ID", Value: "<s1@shop.example>"}, {Name: "List-Unsubscribe", Value: "<mailto:u@x>"},
+			{Name: "Received", Value: big}, {Name: "DKIM-Signature", Value: big},
+		},
+		Parts: []*gmailapi.MessagePart{
+			{MimeType: "text/plain", Body: &gmailapi.MessagePartBody{Data: b64url(big), Size: 50000}},
+			{MimeType: "text/html", Body: &gmailapi.MessagePartBody{Data: b64url(big), Size: 50000}},
+			{MimeType: "application/pdf", Filename: "flyer.pdf", Body: &gmailapi.MessagePartBody{AttachmentId: "att-9", Size: 10}},
+		},
+	}}
+	m, ok := mapMessage(msg, "me@example.com", event.SourceLive, time.Now())
+	if !ok {
+		t.Fatal("not mapped")
+	}
+	if len(m.Raw) > 2000 {
+		t.Fatalf("raw is %d bytes", len(m.Raw))
+	}
+	for _, want := range []string{"CATEGORY_PROMOTIONS", "List-Unsubscribe", "att-9", "flyer.pdf", `"threadId":"t1"`} {
+		if !strings.Contains(string(m.Raw), want) {
+			t.Errorf("raw lost %s: %s", want, m.Raw)
+		}
+	}
+	if strings.Contains(string(m.Raw), "Received") {
+		t.Error("raw kept transport headers")
+	}
+	if len(m.Text) > bulkTextMax+40 || !strings.HasSuffix(m.Text, "[clipped: promotion]") {
+		t.Errorf("bulk text not clipped: %d bytes", len(m.Text))
 	}
 }

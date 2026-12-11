@@ -87,6 +87,16 @@ A watcher is declarative JSON:
 - `raw` keeps the fields rules use: mail `to`, `cc`, `labels`, `threadId`;
   Drive `fileId`, `mimeType`, `byMe`, `author_verified`; Lark Tasks `change`,
   `changes`, `fields`, `task_guid`.
+- `mail` (Gmail and Lark Mail only) is what the mail is, from its headers, the
+  mailbox's own labels and its sender, never its body (`internal/mailclass`):
+  `{"kind", "bulk", "automated", "list", "important", "labels", "reasons"}`.
+  `kind` is `person`, `notification` (a system: alerts, receipts, bookings,
+  signing requests), `newsletter`, `promotion`, `social`, `spam` or `self`.
+  `bulk` is true for newsletters, promotions, social digests and spam: their
+  attachments are not fetched and only the first 2,000 characters of their
+  text are kept. `important` is the mailbox's own mark (Gmail IMPORTANT, Lark
+  Mail's smart inbox). A watcher such as `.mail.bulk` → `drop` keeps a bot
+  out of bulk mail.
 
 ### Versions, dry runs, rollback
 

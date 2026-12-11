@@ -294,6 +294,18 @@ type ConnectorHealth struct {
 	// state syncs, disconnects) over the last hour and day. A connector can be
 	// connected and still be missing messages; this is how that shows.
 	Problems map[string]ProblemCount `json:"problems,omitempty"`
+	// APICalls counts the instance's requests to its platform's API (mail
+	// connectors), to keep them inside the platform's quota.
+	APICalls *APICallCount `json:"api_calls,omitempty"`
+}
+
+// APICallCount is an instance's API requests in the last minute, hour and day
+// and its busiest minute in the last hour.
+type APICallCount struct {
+	LastMinute     int `json:"last_minute"`
+	LastHour       int `json:"last_hour"`
+	LastDay        int `json:"last_day"`
+	PeakMinuteHour int `json:"peak_minute_last_hour"`
 }
 
 // InstanceInfo is one connector instance: one account (or, for a Lark app, its

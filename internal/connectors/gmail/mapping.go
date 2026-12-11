@@ -2,7 +2,6 @@ package gmail
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"net/mail"
 	"strings"
 	"time"
@@ -10,6 +9,7 @@ import (
 	gmailapi "google.golang.org/api/gmail/v1"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/mailclass"
 )
 
 // canonChatID encodes a Gmail thread as a canonical chat id. The account is part
@@ -123,7 +123,7 @@ func findPart(p *gmailapi.MessagePart, mime string) string {
 
 // extractAttachments lists file attachments (parts with a filename), referencing
 // the Gmail attachmentId so the bytes can be fetched on demand.
-func extractAttachments(p *gmailapi.MessagePart) []event.Attachment {
+func extractAttachments(p *gmailapi.MessagePart, account, msgID string) []event.Attachment {
 	if p == nil {
 		return nil
 	}
@@ -134,10 +134,14 @@ func extractAttachments(p *gmailapi.MessagePart) []event.Attachment {
 			return
 		}
 		if part.Filename != "" && part.Body != nil {
+			ref := part.Body.AttachmentId
+			if ref != "" && msgID != "" {
+				ref = attachmentRef{Account: account, Message: msgID, Attachment: ref}.String()
+			}
 			out = append(out, event.Attachment{
 				Type: "file",
 				MIME: part.MimeType,
-				Ref:  part.Body.AttachmentId,
+				Ref:  ref,
 				Name: part.Filename,
 				Size: part.Body.Size,
 			})
@@ -201,7 +205,7 @@ func mapMessage(msg *gmailapi.Message, account, src string, now time.Time) (even
 		}
 	}
 
-	raw, _ := json.Marshal(msg)
+	raw := compactRaw(msg)
 
 	m := event.Message{
 		ID:        canonMsgID(header(p, "Message-ID"), msg.Id),
@@ -220,10 +224,16 @@ func mapMessage(msg *gmailapi.Message, account, src string, now time.Time) (even
 		Text:        text,
 		ThreadID:    msg.ThreadId,
 		Mentions:    mentions,
-		Attachments: extractAttachments(p),
+		Attachments: extractAttachments(p, accountLower, msg.Id),
 		Source:      src,
 		IngestedAt:  now,
 		Raw:         raw,
+	}
+
+	// Bulk mail (promotions, newsletters, social, spam) keeps only the start of
+	// its text: nobody reads a flyer twice, and it is most of a mailbox.
+	if mc := mailclass.Of(event.PlatformGmail, raw, senderEmail, m.Sender.IsSelf); mc.Bulk && len(m.Text) > bulkTextMax {
+		m.Text = clipText(m.Text, bulkTextMax) + "\n[clipped: " + mc.Kind + "]"
 	}
 
 	// reply_to: In-Reply-To points at the parent's RFC822 Message-ID.

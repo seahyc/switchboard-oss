@@ -91,7 +91,10 @@ Mail's list has no change token, so the cursor is the message ids already read,
 per folder, in `state_file`: a restart refetches nothing, and after a gap a
 poll pages back (up to 50 pages of 20) until it meets an id it knows. A first
 run reads the newest 5 pages per folder; `POST /backfill` reaches further.
-Requests are spaced and Lark's rate-limit answers are retried with backoff.
+Requests are spaced and Lark's rate-limit answers are retried with backoff;
+`api_calls` in the instance's health counts them. Attachments of a person's
+mail or a notification are fetched (a download URL from the Mail API) and
+extracted after the last week of chat attachments; bulk mail's are not.
 Event ids are `larkmail:<Message-ID>`, the same as the `-larkmail` flag's, so
 moving a mailbox from the flag to the accounts file keeps its history and
 duplicates nothing; while the flag reads the same address, the entry is

@@ -41,3 +41,24 @@ specific accounts whose access the user approved. Creating or importing this
 file does not perform OAuth consent or contact Google's token endpoint; the
 connector contacts the approved Google token endpoint when it starts using an
 account.
+
+## Volume
+
+- **Past mail** is read in the background as backfill, so it never wakes a
+  bot: each mailbox's last 30 days first, newest first, then older mail a
+  30-day window at a time, one message every `-mail-history-pace` (2s), back
+  to `-mail-history-days` (365). Where it got to is kept in the state file;
+  a restart goes on from there.
+- **Stored compactly.** The raw payload keeps the ids, labels, snippet, the
+  headers rules and the mail classifier use (sender, recipients, threading,
+  list and campaign headers) and the part tree without bodies. The text is in
+  the event; the full message is one API call away. Bulk mail (promotions,
+  newsletters, social, spam) keeps its first 2,000 characters.
+- **Attachments** of a person's mail or a notification are fetched
+  (`users.messages.attachments.get`, read-only) and extracted after the last
+  week of chat attachments; bulk mail's are not fetched.
+- **Calls** are counted: `GET /connectors/<instance>/health` reports
+  `api_calls` (last minute, hour, day and the busiest minute of the last
+  hour), to keep inside Gmail's per-user quota.
+- **The same mail in two mailboxes** (Gmail and Lark Mail, or two Gmail
+  accounts) is one event, keyed on its Message-ID, with a sighting per mailbox.

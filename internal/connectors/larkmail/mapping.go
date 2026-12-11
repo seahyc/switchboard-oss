@@ -145,7 +145,7 @@ func parentID(m *larkMessage) string {
 	return ""
 }
 
-func mapAttachments(in []larkAttachment) []event.Attachment {
+func mapAttachments(in []larkAttachment, msgID string) []event.Attachment {
 	var out []event.Attachment
 	for _, a := range in {
 		if a.Filename == "" {
@@ -159,9 +159,12 @@ func mapAttachments(in []larkAttachment) []event.Attachment {
 		if strings.HasPrefix(mt, "image/") {
 			typ = "image"
 		}
-		// Ref intentionally empty: downloads are out of scope. Size is not
-		// exposed by the Lark message GET.
-		out = append(out, event.Attachment{Type: typ, MIME: mt, Name: a.Filename})
+		// Size is not exposed by the Lark message GET.
+		ref := ""
+		if a.ID != "" && msgID != "" {
+			ref = attachmentRef{Message: msgID, Attachment: a.ID}.String()
+		}
+		out = append(out, event.Attachment{Type: typ, MIME: mt, Name: a.Filename, Ref: ref})
 	}
 	return out
 }
@@ -218,7 +221,7 @@ func mapMessage(rawMsg []byte, account, src string, now time.Time) (event.Messag
 		ReplyTo:     parentID(&lm),
 		ThreadID:    lm.ThreadID,
 		Mentions:    mentions,
-		Attachments: mapAttachments(lm.Attachments),
+		Attachments: mapAttachments(lm.Attachments, lm.MessageID),
 		Source:      src,
 		IngestedAt:  now,
 		Raw:         stripBodies(rawMsg),

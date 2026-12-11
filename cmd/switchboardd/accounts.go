@@ -28,6 +28,9 @@ type legacyInstances struct {
 	gmailAll   bool     // -gmail without an allow-list: every keyring account
 	gdrive     []string
 	gdrivePoll time.Duration
+	// Gmail history walk (-mail-history-days, -mail-history-pace).
+	historyMax  time.Duration
+	historyPace time.Duration
 	// Telegram's app credentials serve every Telegram account; the flags'
 	// session and WhatsApp database are the legacy instances' own.
 	tgAppID   int
@@ -94,7 +97,8 @@ func registerAccounts(ctx context.Context, d *daemon.Daemon, accs []accounts.Acc
 				log.Warn("account is already polled by the -gmail instance — skipping", "instance", a.ID)
 				continue
 			}
-			cfg := gmail.Config{Accounts: []string{a.Address()}, StatePath: a.StatePath(stateDir), Logger: log}
+			cfg := gmail.Config{Accounts: []string{a.Address()}, StatePath: a.StatePath(stateDir), Logger: log,
+				HistoryMax: legacy.historyMax, HistoryPace: legacy.historyPace}
 			if a.Keyring {
 				cfg.KeyringPath = a.KeyringPath
 			} else {

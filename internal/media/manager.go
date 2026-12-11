@@ -27,6 +27,7 @@ import (
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/mailclass"
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
@@ -207,6 +208,11 @@ func (m *Manager) OnIngest(msg event.Message) {
 	if len(msg.Attachments) == 0 {
 		return
 	}
+	// Bulk mail (promotions, newsletters, social digests, spam): its
+	// attachments are logos and flyers, never worth fetching or reading.
+	if mailclass.IsMail(msg.Platform) && mailclass.Of(msg.Platform, msg.Raw, msg.Sender.Email, msg.Sender.IsSelf).Bulk {
+		return
+	}
 	var items []store.MediaItem
 	for i, a := range msg.Attachments {
 		ref := a.Ref
@@ -315,6 +321,12 @@ func (m *Manager) processOne(ctx context.Context, row store.MediaRow) {
 	if err != nil {
 		m.log.Warn("media: importance lookup", "err", err)
 		return
+	}
+	// Mail: bulk mail was never queued (OnIngest), so what is here is a person's
+	// mail or a notice (an invoice, a ticket, a contract); a mail thread's chat
+	// importance says nothing about its attachments.
+	if mailclass.IsMail(row.Platform) {
+		imp = "important"
 	}
 	switch imp {
 	case "important":

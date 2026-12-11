@@ -919,6 +919,10 @@ func (d *Daemon) ConnectorHealth(ctx context.Context, name string) (api.Connecto
 	if ah, ok := c.(connectors.AccountHealth); ok {
 		h.Accounts = ah.AccountIDs()
 	}
+	if cr, ok := c.(connectors.CallReporter); ok {
+		s := cr.APICalls()
+		h.APICalls = &api.APICallCount{LastMinute: s.LastMinute, LastHour: s.LastHour, LastDay: s.LastDay, PeakMinuteHour: s.PeakMinuteHour}
+	}
 	if name != c.Name() {
 		// A further instance: the newest message seen through its own accounts.
 		if newest, account, err := d.store.AccountsNewest(ctx, h.Accounts); err == nil {

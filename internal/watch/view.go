@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/mailclass"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
@@ -169,6 +170,9 @@ func ViewOf(e store.FeedEntry, now time.Time) map[string]any {
 		"target_id": m.TargetID,
 		"raw":       raw,
 		"event":     canon,
+	}
+	if mailclass.IsMail(m.Platform) {
+		v["mail"] = mailclass.Of(m.Platform, m.Raw, m.Sender.Email, m.Sender.IsSelf)
 	}
 	// gojq wants plain JSON values: round-trip once.
 	b, _ := json.Marshal(v)
