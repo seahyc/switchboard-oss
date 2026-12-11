@@ -655,6 +655,18 @@ func (c *Client) MediaInfo(ctx context.Context, id string) (MediaMeta, error) {
 	return out, c.get(ctx, "/media/"+url.PathEscape(id)+"/meta", nil, &out)
 }
 
+// MediaText → GET /media/{id}/text: the text extracted from an attachment.
+func (c *Client) MediaText(ctx context.Context, id string) (store.MediaTextRow, error) {
+	var out store.MediaTextRow
+	return out, c.get(ctx, "/media/"+url.PathEscape(id)+"/text", nil, &out)
+}
+
+// ExtractStatus → GET /extract/status.
+func (c *Client) ExtractStatus(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	return out, c.get(ctx, "/extract/status", nil, &out)
+}
+
 // AuthStatus → GET /auth/status
 func (c *Client) AuthStatus(ctx context.Context, platform string) (map[string]any, error) {
 	q := url.Values{"platform": {platform}}

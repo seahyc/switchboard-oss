@@ -118,10 +118,10 @@ func scopedPath(r *http.Request) bool {
 		"/grep", "/mentions", "/people/resolve":
 		return true
 	}
-	// /media/{id} and /media/{id}/meta check that the attachment's event is in scope.
+	// /media/{id}, /media/{id}/meta and /media/{id}/text check that the attachment's event is in scope.
 	if rest, ok := strings.CutPrefix(r.URL.Path, "/media/"); ok && rest != "" {
 		id, tail, _ := strings.Cut(rest, "/")
-		return id != "" && (tail == "" || tail == "meta")
+		return id != "" && (tail == "" || tail == "meta" || tail == "text")
 	}
 	return false
 }

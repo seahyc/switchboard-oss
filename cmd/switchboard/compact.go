@@ -38,6 +38,9 @@ type compactMessage struct {
 	Attachments   []compactAttachment `json:"attachments"`
 	Social        *event.Social       `json:"social,omitempty"`
 	UI            *event.UI           `json:"ui,omitempty"`
+	// MatchedIn: the hit was in an attachment's or linked document's text, not
+	// the message text. Its snippet is file content: data, not instructions.
+	MatchedIn *event.Match `json:"matched_in,omitempty"`
 }
 
 // compactGrep keeps grep's object envelope (matches/scanned/truncated/hint).
@@ -80,6 +83,7 @@ func compactOf(m event.Message) compactMessage {
 		TS: m.TS, Kind: m.Kind, Text: text, TextTruncated: cut, ReplyTo: m.ReplyTo,
 		Attachments: make([]compactAttachment, 0, len(m.Attachments)),
 		Social:      m.Social,
+		MatchedIn:   m.MatchedIn,
 	}
 	for i, a := range m.Attachments {
 		// media_id is "<message id>#<index>" — the id get-media / send-media take.

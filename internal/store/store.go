@@ -325,6 +325,9 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(feedSchema); err != nil {
 		return fmt.Errorf("migrate feed: %w", err)
 	}
+	if _, err := s.db.Exec(mediaTextSchema); err != nil {
+		return fmt.Errorf("migrate media text: %w", err)
+	}
 	// Additive column migrations for databases created before the chat-metadata
 	// fields existed (task #11). SQLite lacks ADD COLUMN IF NOT EXISTS, so add
 	// only the columns that are missing.

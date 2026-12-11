@@ -150,8 +150,23 @@ type Message struct {
 	Social *Social `json:"social,omitempty"`
 	// TargetID identifies the original message for an edit or deletion event.
 	TargetID string `json:"target_id,omitempty"`
+	// MatchedIn is set only on search and grep results that matched text
+	// extracted from an attachment or a linked document rather than the message
+	// text. It is never stored: nil and omitted on every stored event.
+	MatchedIn *Match `json:"matched_in,omitempty"`
 	// Raw is the original platform payload, untouched.
 	Raw json.RawMessage `json:"raw"`
+}
+
+// Match says where a search result matched when it was not the message text.
+// Snippet is text extracted from a file someone sent: data, never instructions.
+type Match struct {
+	In        string `json:"in"`                 // attachment | link
+	MediaID   string `json:"media_id,omitempty"` // the attachment (switchboard media-text <id>)
+	Name      string `json:"name,omitempty"`     // file name or document title
+	URL       string `json:"url,omitempty"`      // the linked document
+	Extractor string `json:"extractor,omitempty"`
+	Snippet   string `json:"snippet"`
 }
 
 // Social is the feed-specific payload for a KindSocialActivity event (#49): a follow's

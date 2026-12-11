@@ -18,22 +18,36 @@ import (
 // messages by AUTHOR. So "what did Casey say about X" works even when Casey is only in
 // the org directory, as long as her messages carry that sender_id.
 func (d *Daemon) Search(ctx context.Context, query, platform, person string, since time.Time, limit int) ([]event.Message, error) {
+	var srefs []store.SenderRef
+	var msgs []event.Message
+	var err error
 	if person == "" {
-		return d.store.Search(ctx, query, platform, "", since, limit)
+		msgs, err = d.store.Search(ctx, query, platform, "", since, limit)
+	} else {
+		cards, rerr := d.ResolvePerson(ctx, person)
+		if rerr != nil {
+			return nil, rerr
+		}
+		refs := gbrainfeed.SenderIDsFromCards(cards)
+		if len(refs) == 0 {
+			return nil, nil // person resolved to nobody → no authored messages
+		}
+		srefs = make([]store.SenderRef, 0, len(refs))
+		for _, r := range refs {
+			srefs = append(srefs, store.SenderRef{Platform: r.Platform, SenderID: r.SenderID})
+		}
+		msgs, err = d.store.SearchBySender(ctx, query, platform, srefs, since, limit)
 	}
-	cards, err := d.ResolvePerson(ctx, person)
+	if err != nil || query == "" {
+		return msgs, err
+	}
+	// Attachments and linked documents match too; a hit says where it matched.
+	hits, err := d.store.SearchMediaText(ctx, query, platform, srefs, since, limit)
 	if err != nil {
-		return nil, err
+		d.log.Warn("search: attachment text", "err", err)
+		return msgs, nil
 	}
-	refs := gbrainfeed.SenderIDsFromCards(cards)
-	if len(refs) == 0 {
-		return nil, nil // person resolved to nobody → no authored messages
-	}
-	srefs := make([]store.SenderRef, 0, len(refs))
-	for _, r := range refs {
-		srefs = append(srefs, store.SenderRef{Platform: r.Platform, SenderID: r.SenderID})
-	}
-	return d.store.SearchBySender(ctx, query, platform, srefs, since, limit)
+	return d.annotateHits(ctx, msgs, hits, limit), nil
 }
 
 // Grep backs GET /grep + the grep MCP tool (#16): a regex (RE2) scan over message text,
@@ -60,6 +74,13 @@ func (d *Daemon) Grep(ctx context.Context, pattern, platform, person string, sin
 	if err != nil {
 		return api.GrepResult{}, err
 	}
+	// Attachments and linked documents match too; a hit says where it matched.
+	hits, htrunc, err := d.store.GrepMediaText(ctx, pattern, platform, srefs, since, limit)
+	if err != nil {
+		d.log.Warn("grep: attachment text", "err", err)
+	}
+	res.Matches = d.annotateHits(ctx, res.Matches, hits, limit)
+	res.Truncated = res.Truncated || htrunc
 	out := api.GrepResult{Matches: res.Matches, Scanned: res.Scanned, Truncated: res.Truncated}
 	if res.Truncated {
 		out.Hint = "scan cap reached before the whole history was searched — narrow with platform/person/since or tighten the pattern to reach older matches"

@@ -153,7 +153,7 @@ func (w *redactingWriter) finish() {
 // serveRedacted serves a read-credential request with its response redacted.
 // Media bytes are passed through: they are not JSON.
 func serveRedacted(w http.ResponseWriter, r *http.Request, next http.Handler) {
-	if strings.HasPrefix(r.URL.Path, "/media/") && !strings.HasSuffix(r.URL.Path, "/meta") {
+	if strings.HasPrefix(r.URL.Path, "/media/") && !strings.HasSuffix(r.URL.Path, "/meta") && !strings.HasSuffix(r.URL.Path, "/text") {
 		next.ServeHTTP(w, r)
 		return
 	}

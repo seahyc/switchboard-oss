@@ -32,6 +32,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
 	"github.com/seahyc/switchboard-oss/internal/connectors/whatsapp"
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/extract"
 	"github.com/seahyc/switchboard-oss/internal/gbrainfeed"
 	"github.com/seahyc/switchboard-oss/internal/gbrainfeed/idmatch"
 	"github.com/seahyc/switchboard-oss/internal/honcho"
@@ -52,7 +53,9 @@ type Daemon struct {
 	hub   *api.Hub
 	proj  *gbrainfeed.Projector
 	media *media.Manager // nil when media store disabled
-	log   *slog.Logger
+	// extract reads attachments and linked documents into searchable text; nil when off.
+	extract *extract.Worker
+	log     *slog.Logger
 
 	qrDir      string
 	relinkMu   sync.Mutex
@@ -135,6 +138,11 @@ type Config struct {
 	// (platforms whose servers expire media, e.g. whatsapp).
 	MediaEagerPlatforms []string
 	MediaRatePerMin     int // throttle: max downloads/min (0 = unlimited)
+	// Extract turns attachments and linked documents into searchable text
+	// (internal/extract). nil = off. Needs the media store.
+	Extract *extract.WorkerConfig
+	// ExtractTmp is a private directory for downloaded linked files.
+	ExtractTmp string
 
 	// Identity matcher (#19) — the off-ingest LLM adjudication worker. The two
 	// store feeds (IdentityContext + PersonStats) are ALWAYS wired (cheap,
@@ -289,7 +297,7 @@ func New(cfg Config) (*Daemon, error) {
 		}
 	}()
 
-	return &Daemon{
+	d := &Daemon{
 		store:          st,
 		pipe:           pipe,
 		hub:            hub,
@@ -310,7 +318,12 @@ func New(cfg Config) (*Daemon, error) {
 		matchEnabled:   cfg.EnableMatcher,
 		matchInterval:  cfg.MatchInterval,
 		version:        cfg.Version,
-	}, nil
+	}
+	if cfg.Extract != nil && mediaMgr != nil {
+		ec := *cfg.Extract
+		d.extract = extract.NewWorker(st, mediaMgr, &docFetcher{d: d, cfg: ec.Extract, tmp: cfg.ExtractTmp}, ec, logger)
+	}
+	return d, nil
 }
 
 // Register adds a connector under its Name(). Call before Run.
@@ -1763,6 +1776,9 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	if d.media != nil {
 		go d.media.Run(ctx)
 		d.log.Info("media store worker started")
+	}
+	if d.extract != nil {
+		go d.extract.Run(ctx)
 	}
 
 	// Salience tick worker (#59/#15): periodically recomputes tiers so they SELF-HEAL

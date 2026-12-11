@@ -1,0 +1,300 @@
+package extract
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Kind is how a file is read.
+type Kind string
+
+const (
+	KindPDF         Kind = "pdf"
+	KindImage       Kind = "image"
+	KindAudio       Kind = "audio"
+	KindOffice      Kind = "office"
+	KindText        Kind = "text"
+	KindHTML        Kind = "html"
+	KindUnsupported Kind = ""
+)
+
+// Classify decides how to read a file from its attachment type, declared MIME
+// type, name and first bytes. The bytes win over what the sender declared.
+func Classify(attType, mime, name string, head []byte) Kind {
+	attType = strings.ToLower(attType)
+	mime = strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0]))
+	ext := strings.ToLower(filepath.Ext(name))
+	switch attType {
+	case "sticker", "video", "carousel":
+		return KindUnsupported
+	}
+	if len(head) > 0 {
+		switch {
+		case bytes.HasPrefix(head, []byte("%PDF-")):
+			return KindPDF
+		case bytes.HasPrefix(head, []byte("PK\x03\x04")):
+			switch ext {
+			case ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".docm", ".xlsm", ".pptm":
+				return KindOffice
+			}
+			if strings.Contains(mime, "officedocument") || strings.Contains(mime, "opendocument") || mime == "application/epub+zip" {
+				return KindOffice
+			}
+			return KindUnsupported // a plain archive
+		}
+		sniffed := http.DetectContentType(head)
+		switch {
+		case strings.HasPrefix(sniffed, "image/"):
+			return KindImage
+		case strings.HasPrefix(sniffed, "audio/") || sniffed == "application/ogg" || isAudioHead(head):
+			return KindAudio
+		case strings.HasPrefix(sniffed, "video/"):
+			if attType == "voice" || attType == "audio" || strings.HasPrefix(mime, "audio/") {
+				return KindAudio // m4a sniffs as video/mp4
+			}
+			return KindUnsupported
+		case strings.HasPrefix(sniffed, "text/html"):
+			return KindHTML
+		}
+	}
+	switch {
+	case attType == "voice" || attType == "audio" || strings.HasPrefix(mime, "audio/"):
+		return KindAudio
+	case attType == "image" || strings.HasPrefix(mime, "image/"):
+		if mime == "image/gif" || mime == "image/svg+xml" {
+			return KindUnsupported
+		}
+		return KindImage
+	case mime == "application/pdf" || ext == ".pdf":
+		return KindPDF
+	case mime == "text/html" || ext == ".html" || ext == ".htm":
+		return KindHTML
+	case strings.HasPrefix(mime, "text/") || mime == "application/json":
+		return KindText
+	}
+	switch ext {
+	case ".txt", ".csv", ".md", ".json", ".log", ".tsv", ".ics", ".vcf":
+		return KindText
+	}
+	return KindUnsupported
+}
+
+func isAudioHead(h []byte) bool {
+	return len(h) >= 12 && bytes.Equal(h[4:8], []byte("ftyp")) && (bytes.Contains(h[8:12], []byte("M4A")) || bytes.Contains(h[8:12], []byte("M4B")))
+}
+
+// Config sets what the extractors use.
+type Config struct {
+	Sandbox Sandbox
+	// OCRLangs is the tesseract language list, e.g. "eng" or "eng+ind+chi_sim".
+	OCRLangs string
+	// OCRMinConf drops OCR words below this confidence (0-100).
+	OCRMinConf float64
+	// PDFOCRPages is how many pages of a PDF without a text layer are OCR'd.
+	PDFOCRPages int
+	// WhisperBin and WhisperModel are paths inside the sandbox (under /tools).
+	WhisperBin   string
+	WhisperModel string
+	// AudioMaxSeconds is how much of a recording is transcribed.
+	AudioMaxSeconds int
+	// Threads for whisper.
+	Threads int
+}
+
+// Result is the text read from a file.
+type Result struct {
+	Text      string
+	Extractor string
+	Note      string // e.g. "first 600s", "truncated"
+}
+
+var langsRe = regexp.MustCompile(`^[a-z_]+(\+[a-z_]+)*$`)
+
+// Extract reads the text of the file at path as kind.
+func Extract(ctx context.Context, c Config, kind Kind, path string) (Result, error) {
+	sb := &c.Sandbox
+	langs := c.OCRLangs
+	if !langsRe.MatchString(langs) {
+		langs = "eng"
+	}
+	switch kind {
+	case KindPDF:
+		out, trunc, err := sb.Run(ctx, path, 3*time.Minute, nil, "pdftotext", "-q", "-enc", "UTF-8", "-l", "300", Input, "-")
+		if err != nil {
+			return Result{}, err
+		}
+		text := clean(string(out))
+		if wordCount(text) >= 20 {
+			return Result{Text: text, Extractor: "pdftotext", Note: note(trunc)}, nil
+		}
+		// No text layer worth having: OCR the first pages.
+		pages := max(c.PDFOCRPages, 1)
+		script := `pdftoppm -q -r 150 -gray -png -l "$1" /in/f /tmp/p || exit 1
+for p in /tmp/p*.png; do [ -f "$p" ] || continue; tesseract "$p" - -l "$2" --psm 3 tsv 2>/dev/null; rm -f "$p"; done`
+		out, trunc, err = sb.Run(ctx, path, time.Duration(pages)*2*time.Minute, nil, "sh", "-c", script, "sh", strconv.Itoa(pages), langs)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Text: OCRText(out, c.OCRMinConf), Extractor: "pdftoppm+tesseract", Note: note(trunc)}, nil
+	case KindImage:
+		out, trunc, err := sb.Run(ctx, path, 3*time.Minute, nil, "tesseract", Input, "-", "-l", langs, "--psm", "3", "tsv")
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Text: OCRText(out, c.OCRMinConf), Extractor: "tesseract", Note: note(trunc)}, nil
+	case KindAudio:
+		if c.WhisperBin == "" || c.WhisperModel == "" {
+			return Result{}, fmt.Errorf("transcription not configured")
+		}
+		secs := max(c.AudioMaxSeconds, 10)
+		threads := max(c.Threads, 1)
+		// Transcription is slow on a busy CPU: allow CPU time in proportion.
+		asb := *sb
+		asb.CPUSeconds = max(sb.CPUSeconds, secs*threads*6+300)
+		sb := &asb
+		script := `ffmpeg -nostdin -hide_banner -loglevel error -t "$1" -i /in/f -vn -ar 16000 -ac 1 -c:a pcm_s16le -f wav /tmp/a.wav || exit 1
+exec "$2" -m "$3" -f /tmp/a.wav -t "$4" -l auto -nt -np`
+		out, trunc, err := sb.Run(ctx, path, time.Duration(secs)*8*time.Second+2*time.Minute, nil,
+			"sh", "-c", script, "sh", strconv.Itoa(secs), c.WhisperBin, c.WhisperModel, strconv.Itoa(threads))
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Text: whisperText(string(out)), Extractor: "whisper", Note: note(trunc)}, nil
+	case KindOffice, KindText, KindHTML:
+		if sb.Helper == "" {
+			return Result{}, fmt.Errorf("no helper binary")
+		}
+		out, trunc, err := sb.Run(ctx, path, 2*time.Minute, nil, "/sbx/helper", HelperArg, string(kind), Input)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Text: clean(string(out)), Extractor: string(kind), Note: note(trunc)}, nil
+	}
+	return Result{}, fmt.Errorf("unsupported")
+}
+
+func note(truncated bool) string {
+	if truncated {
+		return "truncated"
+	}
+	return ""
+}
+
+// clean makes extracted text valid UTF-8 without control characters and
+// collapses runs of blank lines.
+func clean(s string) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\t':
+			return r
+		case r == '\f' || r == '\r' || r == '\v':
+			return '\n'
+		case r < 0x20 || r == 0x7f:
+			return -1
+		}
+		return r
+	}, s)
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	blank := 0
+	for _, l := range lines {
+		l = strings.TrimRight(l, " \t")
+		if strings.TrimSpace(l) == "" {
+			blank++
+			if blank > 1 {
+				continue
+			}
+		} else {
+			blank = 0
+		}
+		out = append(out, l)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func wordCount(s string) int { return len(strings.Fields(s)) }
+
+// OCRText rebuilds text from tesseract TSV output, keeping words recognised
+// with at least minConf confidence. A photo with no writing yields "" instead
+// of a line of noise.
+func OCRText(tsv []byte, minConf float64) string {
+	sc := bufio.NewScanner(bytes.NewReader(tsv))
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	var b strings.Builder
+	lastLine, lastPar := "", ""
+	kept, total := 0, 0
+	for sc.Scan() {
+		f := strings.Split(sc.Text(), "\t")
+		if len(f) < 12 || f[0] != "5" { // level 5 = word; skips headers
+			continue
+		}
+		word := strings.TrimSpace(f[11])
+		if word == "" {
+			continue
+		}
+		total++
+		conf, err := strconv.ParseFloat(f[10], 64)
+		if err != nil || conf < minConf {
+			continue
+		}
+		par := f[1] + "/" + f[2] + "/" + f[3]
+		line := par + "/" + f[4]
+		switch {
+		case b.Len() == 0:
+		case par != lastPar:
+			b.WriteString("\n\n")
+		case line != lastLine:
+			b.WriteString("\n")
+		default:
+			b.WriteString(" ")
+		}
+		b.WriteString(word)
+		lastLine, lastPar = line, par
+		kept++
+	}
+	// Mostly unreadable: a photo, not a document. Count only real words (two or
+	// more letters or digits), so a few confident specks are not kept as text.
+	if real := realWords(b.String()); real < 3 || (total > 0 && float64(kept)/float64(total) < 0.3 && real < 10) {
+		return ""
+	}
+	return clean(b.String())
+}
+
+var wordRe = regexp.MustCompile(`[\p{L}\p{N}]{2,}`)
+
+func realWords(s string) int {
+	n := 0
+	for _, w := range strings.Fields(s) {
+		if wordRe.MatchString(w) {
+			n++
+		}
+	}
+	return n
+}
+
+var whisperNoise = regexp.MustCompile(`(?i)^\s*[\[(](blank_audio|music|silence|no speech|inaudible|applause|laughter)[\])]\s*$`)
+
+// whisperText drops whisper's markers for silence and music.
+func whisperText(s string) string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || whisperNoise.MatchString(l) {
+			continue
+		}
+		out = append(out, l)
+	}
+	return clean(strings.Join(out, "\n"))
+}
