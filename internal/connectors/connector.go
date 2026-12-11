@@ -64,3 +64,33 @@ type Connector interface {
 	// Status reports current auth/connection state without driving login.
 	Status(ctx context.Context) (LoginStatus, error)
 }
+
+// EmitStored hands msgs on to out and waits until the pipeline has handled each
+// one (event.Message.Stored), so a connector moves its cursor only past events
+// that are in the archive. It returns the first storing error, or ctx's.
+func EmitStored(ctx context.Context, out chan<- event.Message, msgs []event.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	done := make(chan error, len(msgs))
+	for _, m := range msgs {
+		m.Stored = func(err error) { done <- err }
+		select {
+		case out <- m:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var first error
+	for range msgs {
+		select {
+		case err := <-done:
+			if err != nil && first == nil {
+				first = err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return first
+}

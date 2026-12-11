@@ -11,7 +11,7 @@
 //     (answers, text messages from the owner).
 //   - The token needs only the "events" scope. It lives in a 0600 file; the daemon
 //     reads it per request and never logs it.
-//   - The feed's cursor is saved after each page is handed on, so a restart resumes
+//   - The feed's cursor is saved after each page is stored, so a restart resumes
 //     where it stopped. Event ids are stable, so a page replayed after a crash is
 //     deduplicated by the store.
 //   - Read-only: Send and React are unsupported.
@@ -241,16 +241,16 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 		if err := c.get(ctx, "/api/agent/events?limit="+fmt.Sprint(pageSize)+"&after="+url.QueryEscape(cursor), &p); err != nil {
 			return err
 		}
+		var msgs []event.Message
 		for _, e := range p.Events {
-			m, ok := toMessage(member, e)
-			if !ok {
-				continue
+			if m, ok := toMessage(member, e); ok {
+				msgs = append(msgs, m)
 			}
-			select {
-			case out <- m:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		}
+		// The cursor moves past a page only once its events are stored: a restart
+		// in between reads the page again (ingest is idempotent by id).
+		if err := connectors.EmitStored(ctx, out, msgs); err != nil {
+			return err
 		}
 		if p.Next != "" && p.Next != cursor {
 			cursor = p.Next

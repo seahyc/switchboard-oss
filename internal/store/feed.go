@@ -307,10 +307,40 @@ func (s *Store) feedBatch(ctx context.Context, tx *sql.Tx, q string, args []any,
 
 // FeedSeqAt is the position to read from to get the rows written at or after t:
 // the seq just before the first such row, or the head when there is none.
+//
+// `at` is RFC3339Nano text, whose fraction is trimmed, so text order is not time
+// order within a second ("…:05.5Z" sorts before "…:05Z"). Whole seconds compare
+// right as their prefix ("…:05" sorts before every time in that second and
+// after every time in the one before), so rows from the next second on are found
+// by text, and rows of t's own second are read and compared as times.
 func (s *Store) FeedSeqAt(ctx context.Context, t time.Time) (int64, error) {
+	t = t.UTC()
+	second := t.Truncate(time.Second)
+	const prefix = "2006-01-02T15:04:05"
 	var seq sql.NullInt64
-	err := s.roDB.QueryRowContext(ctx, `SELECT MIN(seq) FROM event_feed WHERE at >= ?`, t.UTC().Format(time.RFC3339Nano)).Scan(&seq)
+	err := s.roDB.QueryRowContext(ctx, `SELECT MIN(seq) FROM event_feed WHERE at >= ?`,
+		second.Add(time.Second).Format(prefix)).Scan(&seq)
 	if err != nil {
+		return 0, err
+	}
+	rows, err := s.roDB.QueryContext(ctx, `SELECT seq, at FROM event_feed WHERE at >= ? AND at < ?`,
+		second.Format(prefix), second.Add(time.Second).Format(prefix))
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n int64
+		var at string
+		if err := rows.Scan(&n, &at); err != nil {
+			return 0, err
+		}
+		when, err := time.Parse(time.RFC3339Nano, at)
+		if err == nil && !when.Before(t) && (!seq.Valid || n < seq.Int64) {
+			seq = sql.NullInt64{Int64: n, Valid: true}
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return 0, err
 	}
 	if !seq.Valid {

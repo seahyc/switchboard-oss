@@ -384,7 +384,9 @@ func planTextRepair(ctx context.Context, q querier, c textRepairCandidate, got m
 	p := textRepairPlan{cand: c}
 	var kind, text, body string
 	var deleted int
-	err := q.QueryRowContext(ctx, `SELECT kind, text, deleted, body FROM messages WHERE id=?`, c.id).Scan(&kind, &text, &deleted, &body)
+	var rawZ []byte
+	err := q.QueryRowContext(ctx, `SELECT kind, text, deleted, body, raw_z FROM messages WHERE id=?`, c.id).
+		Scan(&kind, &text, &deleted, &body, &rawZ)
 	if err == sql.ErrNoRows {
 		p.outcome = TextRepairChanged
 		return p, nil
@@ -395,6 +397,16 @@ func planTextRepair(ctx context.Context, q querier, c textRepairCandidate, got m
 	var cur event.Message
 	if err := json.Unmarshal([]byte(body), &cur); err != nil {
 		return p, fmt.Errorf("text repair %s: decode row: %w", c.id, err)
+	}
+	// The body never keeps the raw payload: an edited row keeps its own in raw_z.
+	// Carry it over, or a reclassified row would lose it (raw_z written empty) and
+	// fall back to the logged original from before the edit.
+	if !hasRaw(cur.Raw) && len(rawZ) > 0 {
+		raw, err := unz(rawZ)
+		if err != nil {
+			return p, fmt.Errorf("text repair %s: raw payload: %w", c.id, err)
+		}
+		cur.Raw = raw
 	}
 	p.before = textRepairSide(kind, text, len(cur.Attachments))
 	p.after = p.before

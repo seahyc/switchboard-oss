@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -252,5 +253,42 @@ func TestRepairTelegramText_ReadOnlyRefusesApply(t *testing.T) {
 	s.readOnly = true
 	if _, err := s.RepairTelegramText(context.Background(), TextRepairOptions{Apply: true}, nil); !errors.Is(err, ErrReadOnlyStore) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// An edited link-preview message keeps its edited raw payload when it becomes
+// kind text: the row's raw_z is carried over, not dropped for the logged original.
+func TestRepairTelegramText_EditedPreviewKeepsItsPayload(t *testing.T) {
+	defer func(p time.Duration) { textRepairFetchPause = p }(textRepairFetchPause)
+	textRepairFetchPause = 0
+	s := mustOpen(t)
+	preview := tgFixture(30, "see https://example.com/a", repairT0)
+	preview = withMedia(preview, `{"Webpage":{"ID":1}}`)
+	edited := preview
+	editedAt := repairT0.Add(time.Minute)
+	edited.EditedTS = &editedAt
+	edited.Text = "see https://example.com/b"
+	edited.Raw = json.RawMessage(`{"ID":30,"Message":"see https://example.com/b","Media":{"Webpage":{"ID":2}},"EditDate":1}`)
+	appendAll(t, s, preview, edited)
+	rawOf := func() string {
+		var raw sql.NullString
+		if err := s.DB().QueryRow(`SELECT CAST(sb_unz(raw_z) AS TEXT) FROM messages WHERE id=?`, preview.ID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw.String
+	}
+	before := rawOf()
+	if !strings.Contains(before, "example.com/b") {
+		t.Fatalf("edited row's raw_z = %q, want the edit's payload", before)
+	}
+	rep := textRepairRun(t, s, TextRepairOptions{Apply: true}, (&fakeTelegram{}).fetch)
+	if rep.Outcomes[TextRepairReclassified] != 1 {
+		t.Fatalf("outcomes: %v", rep.Outcomes)
+	}
+	if got := mustMessage(t, s, preview.ID); got.Kind != event.KindText || got.Text != edited.Text {
+		t.Fatalf("after repair: kind=%q text=%q", got.Kind, got.Text)
+	}
+	if after := rawOf(); after != before {
+		t.Fatalf("raw payload after repair = %q, want %q", after, before)
 	}
 }

@@ -135,3 +135,34 @@ func TestPruneFeedKeepsHead(t *testing.T) {
 		t.Fatalf("head = %d, want 3", head)
 	}
 }
+
+func TestFeedSeqAtKeepsTheFirstSecond(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	appendN(t, s, 4, 2)
+	// Rows written within one second: the text of a time with a fraction sorts
+	// before the whole second's ("…:05.5Z" < "…:05Z"), which once skipped them.
+	for seq, at := range map[int]string{
+		1: "2026-06-09T08:00:04.9Z",
+		2: "2026-06-09T08:00:05Z",
+		3: "2026-06-09T08:00:05.5Z",
+		4: "2026-06-09T08:00:06.1Z",
+	} {
+		if _, err := s.db.ExecContext(ctx, `UPDATE event_feed SET at=? WHERE seq = ?`, at, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for since, want := range map[string]int64{
+		"2026-06-09T08:00:05Z":   1, // rows 2.. (05Z and 05.5Z)
+		"2026-06-09T08:00:05.2Z": 2, // row 3..
+		"2026-06-09T08:00:04Z":   0,
+		"2026-06-09T08:00:05.6Z": 3,
+		"2026-06-09T08:00:06Z":   3,
+		"2026-06-09T08:00:06.2Z": 4, // none: the head
+	} {
+		at, _ := time.Parse(time.RFC3339Nano, since)
+		if got, err := s.FeedSeqAt(ctx, at); err != nil || got != want {
+			t.Errorf("FeedSeqAt(%s) = %d, %v; want %d", since, got, err, want)
+		}
+	}
+}

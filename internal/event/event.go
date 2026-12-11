@@ -156,6 +156,11 @@ type Message struct {
 	MatchedIn *Match `json:"matched_in,omitempty"`
 	// Raw is the original platform payload, untouched.
 	Raw json.RawMessage `json:"raw"`
+	// Stored, when set, is called once by the pipeline after it has handled the
+	// event: nil when the event is in the archive (new or already there), the
+	// error otherwise. A connector that keeps a cursor waits for it, so the cursor
+	// never passes an event that was not stored. Never serialised.
+	Stored func(error) `json:"-"`
 }
 
 // Match says where a search result matched when it was not the message text.

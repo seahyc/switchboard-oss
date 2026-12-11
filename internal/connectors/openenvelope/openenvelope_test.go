@@ -3,6 +3,7 @@ package openenvelope
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -83,16 +84,32 @@ func feed() []Event {
 
 func drain(t *testing.T, c *Connector) []event.Message {
 	t.Helper()
-	out := make(chan event.Message, 100)
-	if err := c.Tick(context.Background(), out); err != nil {
+	got, err := drainWith(c, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	close(out)
-	var got []event.Message
-	for m := range out {
-		got = append(got, m)
-	}
 	return got
+}
+
+// drainWith ticks while a stand-in pipeline stores each message (calls Stored
+// with storeErr), as the daemon's does.
+func drainWith(c *Connector, storeErr error) ([]event.Message, error) {
+	out := make(chan event.Message, 100)
+	var got []event.Message
+	done := make(chan struct{})
+	go func() {
+		for m := range out {
+			got = append(got, m)
+			if m.Stored != nil {
+				m.Stored(storeErr)
+			}
+		}
+		close(done)
+	}()
+	err := c.Tick(context.Background(), out)
+	close(out)
+	<-done
+	return got, err
 }
 
 func TestTickMapsPagesAndResumes(t *testing.T) {
@@ -186,3 +203,19 @@ func TestRejectsBadConfig(t *testing.T) {
 }
 
 func got0Time() (t0 time.Time) { return time.UnixMilli(1765418400000).UTC() }
+
+func TestCursorStaysUntilEventsAreStored(t *testing.T) {
+	srv, _ := fakeServer(t, feed(), []string{"events"})
+	c, _ := newTest(t, srv.URL)
+	got, err := drainWith(c, errors.New("disk full"))
+	if err == nil || len(got) == 0 {
+		t.Fatalf("a storing error must fail the tick: %d messages, err %v", len(got), err)
+	}
+	if c.state.Cursor != "" {
+		t.Fatalf("cursor moved to %q past events that were not stored", c.state.Cursor)
+	}
+	// Stored now: read again from the first page, and the cursor moves.
+	if again := drain(t, c); len(again) != 4 || again[0].ID != got[0].ID || c.state.Cursor == "" {
+		t.Fatalf("retry: %d messages, cursor %q", len(again), c.state.Cursor)
+	}
+}
