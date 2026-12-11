@@ -341,8 +341,14 @@ func TestManagerEvictsAndUnlinks(t *testing.T) {
 		// make content distinct so they're 3 blobs:
 		fd.data[ref] = bytes.Repeat([]byte{byte('a' + i)}, 10)
 		enqueue(t, st, id, "whatsapp:imp", ref, base.Add(time.Duration(i)*time.Hour))
+		// Drain one at a time, oldest first. A single drain of all three runs the
+		// downloads concurrently, newest first; if "mid" and "new" land first the
+		// store is at cap and the cap-aware gate rightly leaves the older "old"
+		// pending, which made this test flaky.
+		m.drain(ctx)
 	}
-	m.drain(ctx)           // stores all 3 = 30 bytes
+	// All 3 stored = 30 bytes (the third is newer than the oldest, so it is
+	// fetched despite the cap).
 	m.enforceCapacity(ctx) // cap 20 → evict oldest until <=20 → "old" goes
 
 	if b, _ := st.StoredBytes(ctx); b > 20 {
