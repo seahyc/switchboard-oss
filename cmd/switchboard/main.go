@@ -96,6 +96,8 @@ func main() {
 		err = cmdReproject(ctx, args)
 	case "repair-telegram-edits":
 		err = cmdRepairTelegramEdits(ctx, args)
+	case "compress-log":
+		err = cmdCompressLog(ctx, args)
 	case "repair-telegram-text":
 		err = cmdRepairTelegramText(ctx, args)
 	case "resolve-proposal":
@@ -165,6 +167,7 @@ mutations (not outbound to people; need --admin):
       # back to their own messages; a dry run unless --apply. --db works on a file
       # directly (read-only for a dry run; --apply then needs the daemon stopped)
   repair-telegram-text [--chat CHAT_ID] [--samples N] [--redact] [--apply]
+  compress-log      [--batch N] [--pause-ms N] [--chunk N] [--db PATH]
       # restore Telegram messages an old connector archived as empty media
       # (formatted bot replies) by reading them again from Telegram, and make
       # link-preview messages kind text; a dry run unless --apply

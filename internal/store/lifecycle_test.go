@@ -163,7 +163,7 @@ func TestMutationLogReplayPreservesFinalState(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	log, err := s.QuerySQL(ctx, "SELECT body FROM event_log ORDER BY seq", 10)
+	log, err := s.QuerySQL(ctx, "SELECT sb_body(body, body_z) FROM event_log ORDER BY seq", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

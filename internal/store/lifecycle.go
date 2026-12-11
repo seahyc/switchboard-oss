@@ -13,7 +13,7 @@ const lifecycleSchema = `CREATE TABLE IF NOT EXISTS message_versions (
  id TEXT PRIMARY KEY, version_ts TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
 );`
 
-func projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Message, selfIDs map[string]bool) error {
+func (s *Store) projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Message, selfIDs map[string]bool) error {
 	target := m.ID
 	if m.TargetID != "" {
 		target = m.TargetID
@@ -89,19 +89,24 @@ func projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Message, selfIDs 
 			return err
 		}
 	}
-	// The raw platform payload already lives in event_log.body; storing it again in
+	// The raw platform payload already lives in event_log; storing it again in
 	// messages.body doubled the database (raw is ~65% of a body) and slowed reads.
-	// Store.AttachRaw restores it on request. Edited messages keep theirs inline,
-	// since event_log holds only the original payload under the message id.
-	stored := projected
-	if stored.EditedTS == nil {
-		stored.Raw = nil
-	}
-	body, err := json.Marshal(stored)
+	// Store.AttachRaw restores it on request. When the payload came from another
+	// event than the one logged under the message's id (an edit), the row keeps
+	// it compressed in raw_z.
+	body, err := stripRaw(projected)
 	if err != nil {
 		return err
 	}
-	if err = projectMessage(ctx, tx, projected, body, selfIDs, originalExists); err != nil {
+	var rawZ any
+	switch {
+	case projected.Deleted:
+	case m.ID != target:
+		if rawZ, err = s.rawColumn(projected.Raw); err != nil {
+			return err
+		}
+	}
+	if err = projectMessage(ctx, tx, projected, body, rawZ, selfIDs, originalExists); err != nil {
 		return err
 	}
 	if !originalExists && !projected.Deleted {

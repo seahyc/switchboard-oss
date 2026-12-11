@@ -222,6 +222,28 @@ If startup reports a port conflict, stop the existing process or choose another 
 
 For agent setup using the CLI and PDF retrieval, see [Agent setup](AGENT_SETUP.md).
 
+### Make an older archive smaller
+
+Each event's raw payload is stored zstd-compressed with a dictionary trained on the archive itself. Archives written by older versions keep their rows uncompressed until you rewrite them; reads are the same either way. The rewrite runs while the daemon keeps ingesting, a few hundred rows per transaction, and continues where it stopped if interrupted:
+
+```sh
+switchboard compress-log --admin
+```
+
+A dictionary made by the `zstd` command-line tool compresses better than the built-in one. Make it on the machine that holds the archive, pass it on the first run, and delete the samples, which are messages:
+
+```sh
+mkdir -m 700 /tmp/sb-samples
+sqlite3 -readonly ~/.switchboard/switchboard.db "SELECT body FROM event_log WHERE body != '' AND seq % 250 = 3 LIMIT 4000" \
+  | python3 -c 'import sys; [open(f"/tmp/sb-samples/{i}", "w").write(l) for i, l in enumerate(sys.stdin)]'
+zstd --train -r /tmp/sb-samples -o /tmp/sb.dict --maxdict=112640
+rm -rf /tmp/sb-samples
+switchboard compress-log --admin --dict /tmp/sb.dict && rm /tmp/sb.dict
+```
+
+The file keeps its size after the rewrite: the freed pages are reused by new messages. To give the space back, stop the daemon and rewrite the file with `sqlite3 switchboard.db "VACUUM INTO 'switchboard.new.db'"`, check the copy, and swap it in. In SQL, read an event body as `sb_body(body, body_z)` and a kept raw payload as `sb_unz(raw_z)`; both work in `query-sql`.
+
+
 ### WhatsApp pairing does not finish
 
 A successful phone scan is only the first step. Confirm that `switchboard auth-status whatsapp --admin` reports `connected: true` and `needs_auth: false` before treating setup as complete. Scan the current QR file in your private QR directory; a screenshot copied earlier may have expired.

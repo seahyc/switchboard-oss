@@ -130,13 +130,14 @@ type textRepairCandidate struct {
 
 // findTextRepairCandidates lists Telegram media rows without attachments whose
 // media is empty (an unreadable message with no text) or a link preview. The
-// media is read from the row's own raw payload when it keeps one (an edited
-// row), else from the logged original.
+// media is read from the row's own raw payload when it keeps one (raw_z, or
+// inline in rows written before raw_z), else from the logged original.
 func findTextRepairCandidates(ctx context.Context, q querier, chatID string) ([]textRepairCandidate, error) {
 	query := `SELECT id, chat_id, text, media FROM (
 		SELECT m.id, m.chat_id, m.text, m.ts,
 		       COALESCE(json_extract(m.body,'$.raw.Media'),
-		                (SELECT json_extract(e.body,'$.raw.Media') FROM event_log e WHERE e.id = m.id)) AS media
+		                json_extract(sb_unz(m.raw_z),'$.Media'),
+		                (SELECT json_extract(sb_body(e.body, e.body_z),'$.raw.Media') FROM event_log e WHERE e.id = m.id)) AS media
 		FROM messages m
 		WHERE m.kind = 'media' AND m.platform = 'telegram' AND m.deleted = 0
 		  AND COALESCE(json_array_length(m.body,'$.attachments'), 0) = 0`
@@ -358,7 +359,7 @@ func (s *Store) repairTextChunk(ctx context.Context, chunk []textRepairCandidate
 			return nil, err
 		}
 		if p.write && apply {
-			if err := applyTextRepair(ctx, tx, p, selfIDs); err != nil {
+			if err := applyTextRepair(ctx, tx, s.dictID(), p, selfIDs); err != nil {
 				return nil, err
 			}
 			touched[c.chatID] = true
@@ -443,11 +444,19 @@ func planTextRepair(ctx context.Context, q querier, c textRepairCandidate, got m
 // applyTextRepair writes one plan inside tx. Only what the repair changes is
 // written, so columns filled in later (sender names, self mentions) are kept,
 // and full-text search follows the text.
-func applyTextRepair(ctx context.Context, tx *sql.Tx, p textRepairPlan, selfIDs map[string]bool) error {
+func applyTextRepair(ctx context.Context, tx *sql.Tx, dict uint32, p textRepairPlan, selfIDs map[string]bool) error {
 	m := p.msg
-	body, err := json.Marshal(m)
+	// The payload read again from Telegram is not the logged one, so the row
+	// keeps it, compressed, in raw_z; the body never carries it.
+	body, err := stripRaw(m)
 	if err != nil {
 		return fmt.Errorf("text repair %s: %w", m.ID, err)
+	}
+	var rawZ any
+	if hasRaw(m.Raw) {
+		if rawZ, err = z(dict, m.Raw); err != nil {
+			return fmt.Errorf("text repair %s: %w", m.ID, err)
+		}
 	}
 	var edited any
 	if m.EditedTS != nil {
@@ -461,9 +470,9 @@ func applyTextRepair(ctx context.Context, tx *sql.Tx, p textRepairPlan, selfIDs 
 			break
 		}
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE messages SET kind=?, text=?, mentions=?, mentions_self=MAX(mentions_self, ?), edited_ts=?, body=?
+	res, err := tx.ExecContext(ctx, `UPDATE messages SET kind=?, text=?, mentions=?, mentions_self=MAX(mentions_self, ?), edited_ts=?, body=?, raw_z=?
 		WHERE id=? AND kind='media' AND deleted=0`,
-		m.Kind, m.Text, string(mentions), mentionsSelf, edited, string(body), p.cand.id)
+		m.Kind, m.Text, string(mentions), mentionsSelf, edited, string(body), rawZ, p.cand.id)
 	if err != nil {
 		return fmt.Errorf("text repair %s: update row: %w", p.cand.id, err)
 	}

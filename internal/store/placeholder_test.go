@@ -35,7 +35,7 @@ func TestContentReplacesEmptySystemPlaceholder(t *testing.T) {
 		t.Fatalf("fts rows = %d", n)
 	}
 	var logBody string
-	s.db.QueryRow(`SELECT body FROM event_log WHERE id=?`, real.ID).Scan(&logBody)
+	s.db.QueryRow(`SELECT sb_body(body, body_z) FROM event_log WHERE id=?`, real.ID).Scan(&logBody)
 	if want := "the actual words"; !contains(logBody, want) {
 		t.Fatalf("event_log not upgraded")
 	}

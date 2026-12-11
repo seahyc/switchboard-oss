@@ -74,7 +74,7 @@ func TestPurgeChatRemovesLocalRowsAndKeepsSharedBlob(t *testing.T) {
 		want  int
 	}{
 		{`SELECT COUNT(*) FROM event_log WHERE chat_id=?`, []any{chatID}, 0},
-		{`SELECT COUNT(*) FROM event_log WHERE body LIKE '%private local body%'`, nil, 0},
+		{`SELECT COUNT(*) FROM event_log WHERE sb_body(body, body_z) LIKE '%private local body%'`, nil, 0},
 		{`SELECT COUNT(*) FROM messages WHERE chat_id=?`, []any{chatID}, 0},
 		{`SELECT COUNT(*) FROM messages_fts WHERE chat_id=?`, []any{chatID}, 0},
 		{`SELECT COUNT(*) FROM media WHERE chat_id=?`, []any{chatID}, 0},

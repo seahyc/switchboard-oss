@@ -71,6 +71,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /reproject", s.handleReproject)
 	s.mux.HandleFunc("POST /reextract-lid-phones", s.handleReextractLIDPhones)
 	s.mux.HandleFunc("POST /repair/telegram-edits", s.handleRepairTelegramEdits)
+	s.mux.HandleFunc("POST /maintenance/compress-log", s.handleCompressLog)
 	s.mux.HandleFunc("POST /repair/telegram-text", s.handleRepairTelegramText)
 	s.mux.HandleFunc("POST /media/reextract-refs", s.handleReextractMediaRefs)
 	s.mux.HandleFunc("POST /media/revalidate", s.handleRevalidateMedia)
@@ -817,6 +818,27 @@ func (s *Server) handleReextractLIDPhones(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, map[string]int{"updated": n})
+}
+
+// handleCompressLog rewrites older rows into the compressed storage form (POST
+// /maintenance/compress-log, body: store.CompressOptions). It works in small
+// transactions with pauses, so ingestion goes on meanwhile, and it resumes where
+// an earlier run stopped. Reads are the same before, during and after.
+func (s *Server) handleCompressLog(w http.ResponseWriter, r *http.Request) {
+	var opts store.CompressOptions
+	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	rep, err := s.be.Store().CompressLog(r.Context(), opts)
+	if err != nil {
+		slog.Error("API compress log failed", "events_so_far", rep.EventsRewritten, "err", err)
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	slog.Info("compress log", "events", rep.EventsRewritten, "bytes_in", rep.EventBytesIn, "bytes_out", rep.EventBytesOut,
+		"messages_raw_moved", rep.MessagesRaw, "batches", rep.Batches, "done", rep.Done, "elapsed_ms", rep.ElapsedMs)
+	writeJSON(w, rep)
 }
 
 // handleRepairTelegramEdits gives edits that an old Telegram connector applied to

@@ -122,7 +122,14 @@ Main `messages` columns: `id` (PK, `<platform>:<msgid>`), `platform`, `account_i
 `chat_id`, `chat_type`, `sender_id`, `sender_name`, `sender_handle`, `sender_phone`,
 `sender_email`, `is_self` (0/1), `ts` (RFC3339 text, UTC), `kind`, `text`, `reply_to`,
 `thread_id`, `mentions` (JSON array), `mentions_self` (0/1), `deleted` (0/1), `edited_ts`,
-`source`, `body` (the full event JSON including `raw` — huge, never `SELECT body` in bulk).
+`source`, `body` (the canonical event JSON without the platform's `raw` payload — never
+`SELECT body` in bulk).
+
+The raw payloads are stored compressed. A message's raw payload is
+`sb_unz(messages.raw_z)` when that is set (an edited message), otherwise the `raw` of its
+`event_log` row: `json_extract(sb_body(e.body, e.body_z), '$.raw')` from
+`event_log e WHERE e.id = <message id>`. Always read `event_log` bodies through
+`sb_body(body, body_z)`; `body` alone is empty for compressed rows.
 
 Indexes: `idx_messages_chat_ts(chat_id, ts)`, `idx_messages_platform_ts(platform, ts)`
 (also `idx_messages_mentions_self(mentions_self, ts)`, `idx_messages_kind_ts(kind, ts)`, and
