@@ -199,3 +199,36 @@ func TestBotGroupMentionExpires(t *testing.T) {
 		t.Fatalf("nothing reached the platform: %+v", fc.sent)
 	}
 }
+
+// A reply lands in the chat of the message it answers, whatever chat_id says,
+// so a send naming an allowed chat must not reply to a message in another one.
+func TestBotReplyStaysInItsChat(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:", BotAllow: []string{"lark:ou_me"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	d.Register(fc)
+	ctx := context.Background()
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_me", Platform: event.PlatformLark, ChatID: "lark:oc_me", ChatType: event.ChatDM, SenderID: "ou_me", Text: "hi"})
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_other", Platform: event.PlatformLark, ChatID: "lark:oc_other", ChatType: event.ChatDM, SenderID: "ou_other", Text: "hi"})
+
+	for _, replyTo := range []string{"lark:om_other", "lark:om_unknown"} {
+		if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_me", ReplyTo: replyTo, Text: "x"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+			t.Fatalf("reply to %s from an allowed chat: %v", replyTo, err)
+		}
+		if _, err := d.BotSendFile(ctx, connectors.BotFileRequest{ChatID: "lark:oc_me", ReplyTo: replyTo, Name: "a.txt", Data: []byte("a")}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+			t.Fatalf("file reply to %s from an allowed chat: %v", replyTo, err)
+		}
+	}
+	if len(fc.sent) != 0 {
+		t.Fatalf("nothing reached the platform: %+v", fc.sent)
+	}
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_me", ReplyTo: "lark:om_me", Text: "answer"}); err != nil {
+		t.Fatalf("a reply in the asker's own chat: %v", err)
+	}
+	// The bot's own message (archived by the send) can be replied to in its chat.
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_me", ReplyTo: "lark:om_bot1", Text: "more"}); err != nil {
+		t.Fatalf("a reply to the bot's own message in the same chat: %v", err)
+	}
+}

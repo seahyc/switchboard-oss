@@ -238,6 +238,9 @@ func (d *Daemon) botMayWriteChat(ctx context.Context, chatID string) error {
 // botMayWrite checks a send: a chat the allow list lets the bot write in, or a
 // reply to a request its owner approved (BotRequests) that is still open.
 func (d *Daemon) botMayWrite(ctx context.Context, chatID, replyTo string) error {
+	if err := d.botReplyInChat(ctx, chatID, replyTo); err != nil {
+		return err
+	}
 	err := d.botMayWriteChat(ctx, chatID)
 	if err == nil || !errors.Is(err, connectors.ErrBotNotAllowed) || !d.requestsOn() || replyTo == "" {
 		return err
@@ -248,6 +251,34 @@ func (d *Daemon) botMayWrite(ctx context.Context, chatID, replyTo string) error 
 	}
 	if !open {
 		return fmt.Errorf("%w; nor is it a reply to an approved request that is still open", err)
+	}
+	return nil
+}
+
+// botReplyInChat checks that a reply lands in the chat the send names. A
+// platform posts a reply into the chat of the message replied to, whatever
+// chat_id says, so without this check an allowed chat_id would carry a reply into
+// any chat the bot is in (and the archive would file it under the wrong chat).
+// With an allow list a reply to a message Switchboard does not know is refused:
+// its chat cannot be checked.
+func (d *Daemon) botReplyInChat(ctx context.Context, chatID, replyTo string) error {
+	if replyTo == "" {
+		return nil
+	}
+	replyChat, ok, err := d.store.BotInboxChat(ctx, replyTo)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if replyChat, _, ok, err = d.store.MessageRef(ctx, replyTo); err != nil {
+			return err
+		}
+	}
+	switch {
+	case ok && replyChat != chatID:
+		return fmt.Errorf("%w: message %s is in another chat than %s", connectors.ErrBotNotAllowed, replyTo, chatID)
+	case !ok && d.botAllow != nil:
+		return fmt.Errorf("%w: message %s is unknown, so its chat cannot be checked", connectors.ErrBotNotAllowed, replyTo)
 	}
 	return nil
 }
