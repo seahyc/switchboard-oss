@@ -67,7 +67,8 @@ labeled.json
 scorecard.md
 
 # ── Agent harness / editor / OS noise ──
-.claude/
+.claude/*
+!.claude/skills/
 .DS_Store
 *.swp
 *~
