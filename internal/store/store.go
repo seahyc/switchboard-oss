@@ -136,6 +136,9 @@ func Open(path string) (*Store, error) {
 		roDB.SetMaxOpenConns(4)
 		s.roDB = roDB
 	}
+	// Through the read pool: a lookup on the single writer connection could wait
+	// on the very transaction that needs the dictionary.
+	trackDB(s.roDB, true)
 	opened = true
 	return s, nil
 }
@@ -145,6 +148,7 @@ func (s *Store) Close() error {
 	if s.lease != nil {
 		defer s.lease.Close()
 	}
+	trackDB(s.roDB, false)
 	if s.roDB != nil && s.roDB != s.db {
 		s.roDB.Close()
 	}

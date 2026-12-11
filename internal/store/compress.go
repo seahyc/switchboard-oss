@@ -110,9 +110,8 @@ func rebuildDecoderLocked() error {
 	if err != nil {
 		return fmt.Errorf("zstd decoder: %w", err)
 	}
-	if codec.dec != nil {
-		codec.dec.Close()
-	}
+	// The replaced decoder is never closed: a decode may still be running on it
+	// (Close would make it panic). The garbage collector frees it.
 	codec.dec = dec
 	return nil
 }
@@ -180,10 +179,58 @@ func unz(b []byte) ([]byte, error) {
 	dec := codec.dec
 	codec.mu.RUnlock()
 	out, err := dec.DecodeAll(b, nil)
+	if err != nil && errors.Is(err, zstd.ErrUnknownDictionary) && reloadDicts() {
+		// Another process (the daemon) added a dictionary after this one
+		// opened the database: load it and try again.
+		codec.mu.RLock()
+		dec = codec.dec
+		codec.mu.RUnlock()
+		out, err = dec.DecodeAll(b, nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("zstd decode: %w", err)
 	}
 	return out, nil
+}
+
+// openDBs are the databases this process has open, so a frame naming an
+// unknown dictionary can be resolved by reading their log_dicts again.
+var openDBs struct {
+	mu  sync.Mutex
+	dbs map[*sql.DB]bool
+}
+
+func trackDB(db *sql.DB, open bool) {
+	openDBs.mu.Lock()
+	defer openDBs.mu.Unlock()
+	if openDBs.dbs == nil {
+		openDBs.dbs = map[*sql.DB]bool{}
+	}
+	if open {
+		openDBs.dbs[db] = true
+	} else {
+		delete(openDBs.dbs, db)
+	}
+}
+
+// reloadDicts reads every open database's dictionaries again and reports
+// whether any was new.
+func reloadDicts() bool {
+	openDBs.mu.Lock()
+	dbs := make([]*sql.DB, 0, len(openDBs.dbs))
+	for db := range openDBs.dbs {
+		dbs = append(dbs, db)
+	}
+	openDBs.mu.Unlock()
+	codec.mu.RLock()
+	before := len(codec.dicts)
+	codec.mu.RUnlock()
+	for _, db := range dbs {
+		_, _ = loadDicts(db)
+	}
+	codec.mu.RLock()
+	defer codec.mu.RUnlock()
+	return len(codec.dicts) > before
 }
 
 // logBody returns an event_log row's JSON from its two columns.

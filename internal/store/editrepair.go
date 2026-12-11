@@ -166,6 +166,7 @@ func OpenReadOnly(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	trackDB(db, true)
 	return st, nil
 }
 
