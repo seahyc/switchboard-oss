@@ -29,6 +29,9 @@ type entityIndex struct {
 	channels map[int64]*tg.Channel
 	selfID   int64
 	cache    *peerCache // #54: persistent name fallback when a batch omits the sender entity
+	// qual is the account qualifier ("<self id>") of a further account's
+	// instance, empty for the legacy instance (ids.go).
+	qual string
 }
 
 func newEntityIndex(e tg.Entities, selfID int64, cache *peerCache) entityIndex {
@@ -512,7 +515,7 @@ func mapMessage(m *tg.Message, ix entityIndex, source string, ingestedAt time.Ti
 	msg := event.Message{
 		Platform:    event.PlatformTelegram,
 		AccountID:   event.PlatformTelegram + ":" + strconv.FormatInt(ix.selfID, 10),
-		ChatID:      canonicalChatID(m.PeerID),
+		ChatID:      qualifiedChatID(m.PeerID, ix.qual),
 		ChatType:    ix.chatType(m.PeerID),
 		Sender:      ix.senderFromMessage(m),
 		TS:          time.Unix(int64(m.Date), 0).UTC(),
@@ -526,7 +529,7 @@ func mapMessage(m *tg.Message, ix entityIndex, source string, ingestedAt time.Ti
 		IngestedAt:  ingestedAt.UTC(),
 		Raw:         rawJSON(m),
 	}
-	msg.SetID(platformMsgID(m.PeerID, m.ID))
+	msg.SetID(qualifiedMsgID(m.PeerID, m.ID, ix.qual))
 
 	if h, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok && h.ReplyToMsgID != 0 {
 		// Reply target lives in the same peer unless ReplyToPeerID says otherwise.
@@ -534,7 +537,7 @@ func mapMessage(m *tg.Message, ix entityIndex, source string, ingestedAt time.Ti
 		if h.ReplyToPeerID != nil {
 			peer = h.ReplyToPeerID
 		}
-		msg.ReplyTo = event.MakeID(event.PlatformTelegram, platformMsgID(peer, h.ReplyToMsgID))
+		msg.ReplyTo = event.MakeID(event.PlatformTelegram, qualifiedMsgID(peer, h.ReplyToMsgID, ix.qual))
 	}
 
 	if m.EditDate > 0 {
@@ -560,12 +563,17 @@ func messageText(m *tg.Message) string {
 // mapDelete builds canonical delete events for a set of deleted message ids in a
 // peer. Telegram delete updates carry only ids, so text/sender are empty.
 func mapDelete(peer tg.PeerClass, ids []int, selfID int64, ingestedAt time.Time) []event.Message {
+	return mapDeleteQ(peer, ids, selfID, "", ingestedAt)
+}
+
+// mapDeleteQ is mapDelete for an instance whose ids carry the qualifier qual.
+func mapDeleteQ(peer tg.PeerClass, ids []int, selfID int64, qual string, ingestedAt time.Time) []event.Message {
 	out := make([]event.Message, 0, len(ids))
 	for _, id := range ids {
 		m := event.Message{
 			Platform:  event.PlatformTelegram,
 			AccountID: event.PlatformTelegram + ":" + strconv.FormatInt(selfID, 10),
-			ChatID:    canonicalChatID(peer),
+			ChatID:    qualifiedChatID(peer, qual),
 			Kind:      event.KindDelete,
 			Deleted:   true,
 			// Telegram delete updates carry only ids — no event timestamp. Use the
@@ -575,7 +583,7 @@ func mapDelete(peer tg.PeerClass, ids []int, selfID int64, ingestedAt time.Time)
 			Source:     event.SourceLive,
 			IngestedAt: ingestedAt.UTC(),
 		}
-		m.SetID(platformMsgID(peer, id))
+		m.SetID(qualifiedMsgID(peer, id, qual))
 		out = append(out, m)
 	}
 	return out

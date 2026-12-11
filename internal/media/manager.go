@@ -78,6 +78,7 @@ type Manager struct {
 	mu       sync.RWMutex
 	dls      map[string]connectors.MediaDownloader // platform -> downloader
 	derivers map[string]func(raw []byte) string    // platform -> raw->Ref recovery
+	resolve  DownloaderResolver                    // per-account choice (SetDownloaderResolver)
 
 	rate time.Duration // min interval between downloads (0 = unlimited)
 	rl   chan struct{} // token bucket, refilled by the limiter goroutine
@@ -140,6 +141,32 @@ func (m *Manager) RegisterDownloader(platform string, d connectors.MediaDownload
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dls[platform] = d
+}
+
+// DownloaderResolver picks the downloader for one attachment, by the accounts
+// that saw its event: the instance (and credential) of an account that can
+// fetch it. false falls back to the platform's downloader.
+type DownloaderResolver func(ctx context.Context, row store.MediaRow) (connectors.MediaDownloader, bool)
+
+// SetDownloaderResolver wires the per-account downloader choice.
+func (m *Manager) SetDownloaderResolver(fn DownloaderResolver) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resolve = fn
+}
+
+// downloaderFor is the downloader for a row: the resolver's choice, else the
+// platform's.
+func (m *Manager) downloaderFor(ctx context.Context, row store.MediaRow) (connectors.MediaDownloader, bool) {
+	m.mu.RLock()
+	fn := m.resolve
+	m.mu.RUnlock()
+	if fn != nil {
+		if d, ok := fn(ctx, row); ok && d != nil {
+			return d, true
+		}
+	}
+	return m.downloader(row.Platform)
 }
 
 func (m *Manager) downloader(platform string) (connectors.MediaDownloader, bool) {
@@ -344,7 +371,7 @@ func isPermanentMediaErr(err error) bool {
 // saturation, acquire() blocks until the HTTP ctx times out and the row is left
 // pending (blank-forever for a gated backlog item that only fetches on view).
 func (m *Manager) fetchStore(ctx context.Context, row store.MediaRow, onDemand bool) error {
-	dl, ok := m.downloader(row.Platform)
+	dl, ok := m.downloaderFor(ctx, row)
 	if !ok || row.FetchRef == "" {
 		_ = m.st.MarkMediaFailed(ctx, row.ID, "no downloader or empty ref")
 		return fmt.Errorf("no downloader/ref for %s", row.Platform)

@@ -538,7 +538,8 @@ func main() {
 			logger.Error("accounts file", "err", err)
 			os.Exit(1)
 		}
-		legacy := legacyInstances{larkDir: *larkDir, lark: legacyLark, gdrivePoll: *gdrivePoll}
+		legacy := legacyInstances{larkDir: *larkDir, lark: legacyLark, gdrivePoll: *gdrivePoll,
+			tgAppID: *tgAppID, tgAppHash: *tgAppHash, tgSession: *tgSession, waDB: *waDB}
 		if *gmailOn {
 			legacy.gmail = splitNonEmpty(*gmailAccts)
 			legacy.gmailAll = len(legacy.gmail) == 0

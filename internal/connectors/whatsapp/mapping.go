@@ -376,12 +376,18 @@ func encodeMediaRef(directPath, url string, key, enc, sha []byte, mt string, msg
 //	source    — event.SourceLive or event.SourceBackfill.
 //	ingestedAt — when the pipeline received it (RFC3339 stamp).
 func mapMessage(evt *events.Message, accountID, source string, ingestedAt time.Time) event.Message {
+	return mapMessageQ(evt, accountID, "", source, ingestedAt)
+}
+
+// mapMessageQ is mapMessage for an instance whose per-account chat ids carry
+// the qualifier qual (ids.go); "" is the legacy instance.
+func mapMessageQ(evt *events.Message, accountID, qual, source string, ingestedAt time.Time) event.Message {
 	info := evt.Info
 
 	m := event.Message{
 		Platform:    event.PlatformWhatsApp,
 		AccountID:   accountID,
-		ChatID:      chatIDForJID(info.Chat),
+		ChatID:      qualifiedChatID(info.Chat, qual),
 		ChatType:    chatTypeForJID(info.Chat, info.IsGroup),
 		Sender:      mapSender(info),
 		TS:          info.Timestamp,

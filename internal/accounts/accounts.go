@@ -11,7 +11,9 @@
 //	  {"id": "gdrive:bot@example.com", "platform": "gdrive", "kind": "user", "owner": false,
 //	   "credentials_file": "/private/bot-google.json", "files": ["<file id>"]},
 //	  {"id": "lark:me",  "platform": "lark", "kind": "user", "config_dir": "/private/lark-app"},
-//	  {"id": "lark:bot", "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"}
+//	  {"id": "lark:bot", "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"},
+//	  {"id": "telegram:work", "platform": "telegram", "state_file": "/private/telegram-work.session"},
+//	  {"id": "whatsapp:work", "platform": "whatsapp", "state_file": "/private/whatsapp-work.db"}
 //	]}
 //
 // For Gmail and Drive the id is the account id, "<platform>:<address>". A Lark
@@ -20,8 +22,10 @@
 // learnt at connect and shown by GET /connectors. owner is false for an account
 // that is not the user's own (a bot's mailbox): it never counts as the user.
 //
-// Telegram and WhatsApp count some ids per account, so a second account there
-// needs ids qualified by account first; the file refuses them until then.
+// Telegram and WhatsApp count some ids per account, so a further account there
+// qualifies those ids with its own (the connectors' ids.go); the flags' account
+// keeps bare ids. Its state_file is its session: a Telegram session file or a
+// WhatsApp session database.
 package accounts
 
 import (
@@ -51,7 +55,7 @@ type Account struct {
 	CredentialsFile string   `json:"credentials_file,omitempty"` // gmail, gdrive
 	Keyring         bool     `json:"keyring,omitempty"`          // gmail: the keyrings.alt store instead of a file
 	KeyringPath     string   `json:"keyring_path,omitempty"`     // gmail: default the connector's
-	StateFile       string   `json:"state_file,omitempty"`       // gmail, gdrive: cursor file (default <state dir>/<platform>-<address>.json)
+	StateFile       string   `json:"state_file,omitempty"`       // gmail, gdrive: cursor file (default <state dir>/<platform>-<address>.json); telegram, whatsapp: the session
 	Files           []string `json:"files,omitempty"`            // gdrive: file ids always watched
 	ConfigDir       string   `json:"config_dir,omitempty"`       // lark: the app's config dir
 }
@@ -141,7 +145,15 @@ func Parse(b []byte) ([]Account, error) {
 				larkUsers[a.ConfigDir] = true
 			}
 		case "telegram", "whatsapp":
-			return nil, fmt.Errorf("%s: a further %s account needs ids qualified by account, not supported yet", where, a.Platform)
+			if !strings.HasPrefix(a.ID, a.Platform+":") || a.Address() == "" {
+				return nil, fmt.Errorf("%s: id must be %s:<name>", where, a.Platform)
+			}
+			if a.StateFile != "" && !filepath.IsAbs(a.StateFile) {
+				return nil, fmt.Errorf("%s: state_file must be absolute", where)
+			}
+			if a.CredentialsFile != "" || a.Keyring || a.ConfigDir != "" || len(a.Files) > 0 {
+				return nil, fmt.Errorf("%s: %s takes only state_file (its session)", where, a.Platform)
+			}
 		default:
 			return nil, fmt.Errorf("%s: platform %q is not supported in the accounts file", where, a.Platform)
 		}
@@ -152,16 +164,27 @@ func Parse(b []byte) ([]Account, error) {
 	return f.Accounts, nil
 }
 
-// StatePath is the account's cursor file: StateFile, or one per account in dir.
+// StatePath is the account's cursor (Telegram, WhatsApp: session) file:
+// StateFile, or one per account in dir.
 func (a Account) StatePath(dir string) string {
 	if a.StateFile != "" {
 		return a.StateFile
 	}
-	safe := strings.Map(func(r rune) rune {
+	if a.Platform == "telegram" || a.Platform == "whatsapp" {
+		ext := ".session"
+		if a.Platform == "whatsapp" {
+			ext = ".db"
+		}
+		return filepath.Join(dir, a.Platform+"-"+safeName(a.Address())+ext)
+	}
+	return filepath.Join(dir, a.Platform+"-"+safeName(a.Address())+".json")
+}
+
+func safeName(s string) string {
+	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' || r == '@' {
 			return r
 		}
 		return '_'
-	}, strings.ToLower(a.Address()))
-	return filepath.Join(dir, a.Platform+"-"+safe+".json")
+	}, strings.ToLower(s))
 }

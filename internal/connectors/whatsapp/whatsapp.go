@@ -92,6 +92,9 @@ type Connector struct {
 	mediaRetryWaiters map[types.MessageID][]chan *events.MediaRetry
 
 	problems *connectors.ProblemLog // trouble signals, read by Problems()
+
+	// qualify marks a further account's instance (ids.go).
+	qualify bool
 }
 
 // compile-time interface checks.
@@ -448,7 +451,7 @@ func (c *Connector) BackfillBefore(ctx context.Context, chatID, oldestMsgID stri
 	if !c.client.IsConnected() {
 		return errors.New("whatsapp: not connected — call Connect first")
 	}
-	chat, err := parseChatID(chatID)
+	chat, err := c.chatJID(chatID)
 	if err != nil {
 		return err
 	}
@@ -539,7 +542,7 @@ func clampCount(count int) int {
 // GroupInviteLink returns the WhatsApp invite link for a group chat (#52). reset=true
 // rotates the link. Errors if the chat isn't a group or the user lacks permission.
 func (c *Connector) GroupInviteLink(ctx context.Context, chatID string, reset bool) (string, error) {
-	jid, err := parseChatID(chatID)
+	jid, err := c.chatJID(chatID)
 	if err != nil {
 		return "", err
 	}
@@ -551,7 +554,7 @@ func (c *Connector) GroupInviteLink(ctx context.Context, chatID string, reset bo
 
 // Send delivers an outbound message and returns the canonical sent id.
 func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (string, error) {
-	jid, err := parseChatID(req.ChatID)
+	jid, err := c.chatJID(req.ChatID)
 	if err != nil {
 		return "", err
 	}
@@ -583,7 +586,7 @@ func (c *Connector) Send(ctx context.Context, req connectors.SendRequest) (strin
 // WhatsApp chat. v1 sends all media as a document, which preserves PDFs/files
 // predictably and avoids pretending to be a native provenance-preserving forward.
 func (c *Connector) SendMedia(ctx context.Context, req connectors.MediaSendRequest) (string, error) {
-	jid, err := parseChatID(req.ChatID)
+	jid, err := c.chatJID(req.ChatID)
 	if err != nil {
 		return "", err
 	}
@@ -662,7 +665,7 @@ func (c *Connector) mediaSendContextInfo(req connectors.MediaSendRequest) (*waE2
 // reaction key's participant defaults to the chat, which is correct for DMs and
 // best-effort for groups. (Tracked with core as a possible interface refinement.)
 func (c *Connector) React(ctx context.Context, chatID, msgID, emoji string) error {
-	chat, err := parseChatID(chatID)
+	chat, err := c.chatJID(chatID)
 	if err != nil {
 		return err
 	}
@@ -699,6 +702,7 @@ func (c *Connector) ChatMetadata(ctx context.Context) ([]connectors.ChatMeta, er
 	now := time.Now()
 	seen := make(map[string]bool)
 	var metas []connectors.ChatMeta
+	qual := c.qualifier()
 
 	add := func(jid types.JID, title string) {
 		id := chatIDForJID(jid)
@@ -706,7 +710,7 @@ func (c *Connector) ChatMetadata(ctx context.Context) ([]connectors.ChatMeta, er
 			return
 		}
 		seen[id] = true
-		cm := connectors.ChatMeta{ChatID: id, Title: title, Labels: c.labelsForChat(id)}
+		cm := connectors.ChatMeta{ChatID: qualifiedChatID(jid, qual), Title: title, Labels: c.labelsForChat(id)}
 		if s, err := c.client.Store.ChatSettings.GetChatSettings(ctx, jid); err == nil && s.Found {
 			cm.Archived = s.Archived
 			cm.Pinned = s.Pinned
@@ -791,7 +795,7 @@ func contactTitle(info types.ContactInfo) string {
 // correct (whatsmeow derives Participant + FromMe from this sender). An empty
 // emoji removes a previous reaction.
 func (c *Connector) ReactAs(ctx context.Context, chatID, msgID, senderID, emoji string) error {
-	chat, err := parseChatID(chatID)
+	chat, err := c.chatJID(chatID)
 	if err != nil {
 		return err
 	}
@@ -1055,7 +1059,7 @@ func (c *Connector) handleEvent(evt any) {
 		if keyOnly(v.Message) {
 			return
 		}
-		m := mapMessage(v, c.accountID(), event.SourceLive, nowUTC())
+		m := mapMessageQ(v, c.accountID(), c.qualifier(), event.SourceLive, nowUTC())
 		if m.Kind == event.KindSystem {
 			c.log.Infof("Unclassified message %s: fields=%v raw=%v", v.Info.ID, messageFields(v.Message), messageFields(v.RawMessage))
 		}
@@ -1140,7 +1144,7 @@ func (c *Connector) handleHistorySync(v *events.HistorySync) {
 	if v == nil || v.Data == nil {
 		return
 	}
-	acct := c.accountID()
+	acct, qual := c.accountID(), c.qualifier()
 	for _, conv := range v.Data.GetConversations() {
 		chatJID, err := types.ParseJID(conv.GetID())
 		if err != nil {
@@ -1155,7 +1159,7 @@ func (c *Connector) handleHistorySync(v *events.HistorySync) {
 			if err != nil {
 				continue
 			}
-			c.emit(mapMessage(parsed, acct, event.SourceBackfill, nowUTC()))
+			c.emit(mapMessageQ(parsed, acct, qual, event.SourceBackfill, nowUTC()))
 		}
 	}
 }

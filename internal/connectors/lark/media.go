@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
+	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
@@ -70,8 +72,49 @@ func (c *Connector) DownloadMedia(ctx context.Context, ref string) (io.ReadClose
 	if err != nil {
 		return nil, 0, err
 	}
+	return c.getResource(ctx, r, opt)
+}
+
+// DownloadMediaAs implements connectors.AccountMediaDownloader: an attachment
+// the app's bot account received (a direct message to the bot, which the user
+// cannot see) is fetched with the app's own tenant token, and if the bot
+// cannot fetch it, with the user's; any other account fetches as the user.
+// Each app instance holds its own credentials, so a second app's files are
+// fetched with that app's.
+func (c *Connector) DownloadMediaAs(ctx context.Context, accountID, ref string) (io.ReadCloser, int64, error) {
+	if !c.isBotAccount(accountID) {
+		return c.DownloadMedia(ctx, ref)
+	}
+	r, ok := decodeLarkMediaRef(ref)
+	if !ok {
+		return nil, 0, fmt.Errorf("lark: legacy/bare media ref %q — re-ingest the chat to gain a downloadable ref", clip(ref, 48))
+	}
+	rc, n, err := c.getResource(ctx, r) // no user token: the SDK uses the app's tenant token
+	if err == nil {
+		return rc, n, nil
+	}
+	if opt, uerr := c.userOpt(ctx); uerr == nil {
+		if rc, n, uerr := c.getResource(ctx, r, opt); uerr == nil {
+			return rc, n, nil
+		}
+	}
+	return nil, 0, err
+}
+
+// isBotAccount reports whether accountID is this app's bot.
+func (c *Connector) isBotAccount(accountID string) bool {
+	for _, id := range c.BotAccountIDs() {
+		if id == accountID {
+			return true
+		}
+	}
+	return false
+}
+
+// getResource fetches one message resource with the given request options.
+func (c *Connector) getResource(ctx context.Context, r larkMediaRef, opts ...larkcore.RequestOptionFunc) (io.ReadCloser, int64, error) {
 	req := larkim.NewGetMessageResourceReqBuilder().MessageId(r.MsgID).FileKey(r.Key).Type(r.Type).Build()
-	resp, err := c.client.Im.MessageResource.Get(ctx, req, opt)
+	resp, err := c.client.Im.MessageResource.Get(ctx, req, opts...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("lark resource get: %w", err)
 	}
@@ -90,6 +133,8 @@ func (c *Connector) DownloadMedia(ctx context.Context, ref string) (io.ReadClose
 	}
 	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 }
+
+var _ connectors.AccountMediaDownloader = (*Connector)(nil)
 
 // ReextractMediaRef implements connectors.MediaRefReextractor: rebuild the rich ref from a
 // stored raw Lark Message payload (#48 recovery for the 452 rows that hold only the bare

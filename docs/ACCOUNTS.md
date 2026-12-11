@@ -17,19 +17,21 @@ private `-accounts-file` (0600):
   {"id": "gdrive:bot@example.com", "platform": "gdrive", "owner": false, "credentials_file": "/private/bot-google.json",
    "state_file": "/private/gdrive-state.json", "files": ["<file id>"]},
   {"id": "lark:other-tenant", "platform": "lark", "kind": "user", "config_dir": "/private/lark-other"},
-  {"id": "lark:bot",          "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"}
+  {"id": "lark:bot",          "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"},
+  {"id": "telegram:work",     "platform": "telegram", "state_file": "/private/telegram-work.session"},
+  {"id": "whatsapp:work",     "platform": "whatsapp", "state_file": "/private/whatsapp-work.db"}
 ]}
 ```
 
 | field | meaning |
 |---|---|
 | `id` | the instance name; for Gmail and Drive the account id, `<platform>:<address>` |
-| `platform` | `gmail`, `gdrive` or `lark` |
+| `platform` | `gmail`, `gdrive`, `lark`, `telegram` or `whatsapp` |
 | `kind` | `user` (default) or `bot` (a Lark app's bot) |
 | `owner` | `false` for an account that is not yours (a bot's mailbox). It never counts as you: its address is not one of your ids, mentions of it are not your mentions, and `is_self` on its messages still means *you* sent it |
 | `credentials_file` | Gmail and Drive: an `authorized_user` file or a list of account records |
 | `keyring` | Gmail: use the keyrings.alt store instead (`keyring_path` to override its location) |
-| `state_file` | Gmail and Drive: the cursor file (default `~/.switchboard/<platform>-<address>.json`) |
+| `state_file` | Gmail and Drive: the cursor file (default `~/.switchboard/<platform>-<address>.json`). Telegram: the session file (default `~/.switchboard/telegram-<name>.session`). WhatsApp: the session database (default `~/.switchboard/whatsapp-<name>.db`) |
 | `files` | Drive: file ids this account always watches |
 | `config_dir` | Lark: the app's config directory |
 
@@ -49,9 +51,31 @@ entry with its own `config_dir`.
 
 ## Telegram and WhatsApp
 
-Their DM and basic-group ids count per account, so a second account there needs
-ids qualified by account before it can share the archive. The accounts file
-refuses them until then.
+Some of their ids count per account, so a further account's ids carry its own
+user id or number where they do. The flags' account (`-telegram-*`,
+`-whatsapp-db`) keeps bare ids, so nothing already stored changes.
+
+| what | flags' account | a further account |
+|---|---|---|
+| Telegram direct chat | `telegram:user:<peer>` | `telegram:<self>/user:<peer>` |
+| its message | `telegram:user:<peer>:<n>` | `telegram:<self>/user:<peer>:<n>` |
+| Telegram basic group | `telegram:chat:<id>` | `telegram:chat:<id>` (the same group for every member) |
+| its message | `telegram:chat:<id>:<n>` | `telegram:<self>/chat:<id>:<n>` (Telegram numbers it per account) |
+| channel, supergroup, their messages | `telegram:channel:<id>[:<n>]` | the same: global |
+| WhatsApp direct chat | `whatsapp:<peer jid>` | `whatsapp:<self number>/<peer jid>` |
+| WhatsApp group, its messages | `whatsapp:<group jid>`, `whatsapp:<msg id>` | the same: global |
+
+Two accounts never produce the same id for different messages, and a message
+two accounts see in a shared channel, supergroup or WhatsApp group has one id:
+one event, a sighting per account. A WhatsApp message id is chosen at random by
+the sending device, so a direct message between two connected accounts is one
+event too, seen in each account's own chat.
+
+A further instance takes only chat ids that carry its own account, and refuses
+a bare direct chat id (that conversation is the flags' account's). Telegram
+accounts share the `-telegram-app-id` and app hash. Pair a further account
+before adding it: its session file must already be logged in, because the
+interactive login and the QR file serve the platform's first instance.
 
 ## Seeing instances
 
@@ -60,4 +84,9 @@ refuses them until then.
 - `GET /connectors/<name>/health` is one instance's health. For a further
   instance, `newest_ts` is the newest sighting through its own accounts.
 - Sends and backfills of a chat go to the instance that owns it (Gmail and Drive
-  chat ids name their account), else to the platform's primary.
+  chat ids name their account, a further Telegram or WhatsApp account's
+  qualified ids name it), else to the platform's primary.
+- An attachment is fetched by the instance of an account that saw its event,
+  with that account's credentials: its first account, then its other
+  sightings. A Lark app's bot account fetches with the app's own (tenant)
+  token, so files people send the bot directly download too.

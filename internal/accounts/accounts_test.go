@@ -1,7 +1,6 @@
 package accounts
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -26,8 +25,10 @@ func TestParse(t *testing.T) {
 		t.Fatalf("state = %s", got)
 	}
 	for name, bad := range map[string]string{
-		"telegram":         `{"accounts":[{"id":"telegram:2","platform":"telegram"}]}`,
-		"whatsapp":         `{"accounts":[{"id":"whatsapp:2","platform":"whatsapp"}]}`,
+		"telegram creds":   `{"accounts":[{"id":"telegram:2","platform":"telegram","credentials_file":"/x"}]}`,
+		"whatsapp id":      `{"accounts":[{"id":"wa:2","platform":"whatsapp"}]}`,
+		"relative session": `{"accounts":[{"id":"whatsapp:2","platform":"whatsapp","state_file":"wa.db"}]}`,
+		"telegram bot":     `{"accounts":[{"id":"telegram:2","platform":"telegram","kind":"bot"}]}`,
 		"dup":              `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"/a"},{"id":"lark:a","platform":"lark","config_dir":"/b"}]}`,
 		"gmail id":         `{"accounts":[{"id":"gmail:nobody","platform":"gmail","credentials_file":"/x"}]}`,
 		"no creds":         `{"accounts":[{"id":"gmail:a@b","platform":"gmail"}]}`,
@@ -43,8 +44,24 @@ func TestParse(t *testing.T) {
 	} {
 		if _, err := Parse([]byte(bad)); err == nil {
 			t.Errorf("%s: accepted", name)
-		} else if name == "telegram" && !strings.Contains(err.Error(), "qualified") {
-			t.Errorf("telegram error = %v", err)
 		}
+	}
+}
+
+func TestParseTelegramAndWhatsApp(t *testing.T) {
+	accs, err := Parse([]byte(`{"accounts":[
+	 {"id":"telegram:work","platform":"telegram"},
+	 {"id":"whatsapp:work","platform":"whatsapp","state_file":"/p/wa-work.db"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := accs[0].StatePath("/s"); got != "/s/telegram-work.session" {
+		t.Fatalf("telegram session = %s", got)
+	}
+	if got := accs[1].StatePath("/s"); got != "/p/wa-work.db" {
+		t.Fatalf("whatsapp session = %s", got)
+	}
+	if !accs[0].IsOwner() || accs[0].Kind != KindUser {
+		t.Fatalf("telegram = %+v", accs[0])
 	}
 }
