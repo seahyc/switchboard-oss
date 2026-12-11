@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
@@ -12,6 +13,18 @@ import (
 const lifecycleSchema = `CREATE TABLE IF NOT EXISTS message_versions (
  id TEXT PRIMARY KEY, version_ts TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
 );`
+
+// upgradesSender reports whether an edit names the sender of a message stored
+// without a verified one. A connector that learns who wrote a message only after
+// storing it (gdrive: Google's record of the comment's account can lag the
+// comment) stores a placeholder sender, empty or "name:<display name>", and later
+// sends an edit with the verified sender. Only a placeholder gives way, and only
+// to a real id on the same platform: a known sender is never replaced by an edit.
+func upgradesSender(original, edit event.Message) bool {
+	placeholder := original.Sender.PlatformUserID == "" || strings.HasPrefix(original.Sender.PlatformUserID, "name:")
+	id := edit.Sender.PlatformUserID
+	return placeholder && id != "" && !strings.HasPrefix(id, "name:") && edit.Platform == original.Platform
+}
 
 func (s *Store) projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Message, selfIDs map[string]bool) error {
 	target := m.ID
@@ -68,6 +81,9 @@ func (s *Store) projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Messag
 			projected.UI = m.UI
 			projected.EditedTS = m.EditedTS
 			projected.Raw = m.Raw
+			if upgradesSender(original, m) {
+				projected.Sender = m.Sender
+			}
 		}
 	}
 	if m.Kind == event.KindDelete {

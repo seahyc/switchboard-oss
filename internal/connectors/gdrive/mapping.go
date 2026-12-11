@@ -103,6 +103,13 @@ type raw struct {
 	Resolved  bool   `json:"resolved,omitempty"`
 	Action    string `json:"action,omitempty"`
 	Link      string `json:"link"`
+	// AuthorID is the Google account that wrote the post ("people/<id>", or the
+	// connected address for its own posts), set only when verified (authors.go).
+	AuthorID       string `json:"author_id,omitempty"`
+	AuthorVerified bool   `json:"author_verified,omitempty"`
+	// AuthorEmailGuess is the one sharing-list address with the author's display
+	// name. A display name is chosen by its owner: a hint, never an identity.
+	AuthorEmailGuess string `json:"author_email_guess,omitempty"`
 }
 
 // post is one message of a thread: the comment itself or one reply.
@@ -138,18 +145,25 @@ func (p post) fingerprint() string {
 	return hex.EncodeToString(h[:6])
 }
 
-// emailOf names an author's address: the account's own for its posts, else the
-// one sharing entry with that display name (Drive gives comment authors no
-// address). Empty when the name is not on the sharing list or is ambiguous.
-type emailOf func(Author) string
+// senderOf names a post's sender (see authors.go).
+type senderOf func(Comment, post) sender
 
-// mapPost turns one post of a thread into a canonical event.
-func mapPost(account string, f fileInfo, c Comment, p post, who emailOf, source string, now time.Time) event.Message {
+// mapPost turns one post of a thread into a canonical event. A verified sender's
+// id is its Google account ("people/<id>"; the connected address for the
+// account's own posts, which is also its email). An unverified one is
+// "name:<display name>", with no email: the display name proves nothing.
+func mapPost(account string, f fileInfo, c Comment, p post, who senderOf, source string, now time.Time) event.Message {
 	head := messageID(account, f.ID, c.ID, "")
-	email := who(p.author)
-	senderID := email
-	if senderID == "" && p.author.DisplayName != "" {
-		senderID = "name:" + p.author.DisplayName
+	s := who(c, p)
+	senderID, email := s.ID, ""
+	if p.author.Me {
+		email = s.ID
+	}
+	if !s.Verified {
+		senderID = ""
+		if p.author.DisplayName != "" {
+			senderID = "name:" + p.author.DisplayName
+		}
 	}
 	m := event.Message{
 		Platform:  event.PlatformGDrive,
@@ -181,7 +195,10 @@ func mapPost(account string, f fileInfo, c Comment, p post, who emailOf, source 
 	if m.TS.IsZero() {
 		m.TS = now
 	}
-	r := raw{FileID: f.ID, FileName: f.Name, MimeType: f.MimeType, CommentID: c.ID, ReplyID: p.replyID, Action: p.action, Link: Link(f.ID, f.MimeType, c.ID)}
+	r := raw{FileID: f.ID, FileName: f.Name, MimeType: f.MimeType, CommentID: c.ID, ReplyID: p.replyID, Action: p.action, Link: Link(f.ID, f.MimeType, c.ID), AuthorEmailGuess: s.EmailGuess}
+	if s.Verified {
+		r.AuthorID, r.AuthorVerified = s.ID, true
+	}
 	if p.replyID == "" {
 		r.Quoted, r.Anchor, r.Resolved = c.Quoted, c.Anchor, c.Resolved
 	}

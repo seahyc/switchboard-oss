@@ -35,6 +35,9 @@ type fakeDrive struct {
 	commentsErr map[string]error
 	listed      map[string]int // comments.list calls per file
 	sinces      map[string][]time.Time
+	activity    map[string][]CommentActivity // file -> who added each post (Drive Activity)
+	activityErr error
+	lookups     int
 }
 
 func newFakeDrive(me string) *fakeDrive {
@@ -89,6 +92,26 @@ func (f *fakeDrive) Comments(_ context.Context, fileID string, since time.Time) 
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeDrive) CommentAuthors(_ context.Context, fileID string, _ time.Time) ([]CommentActivity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups++
+	if f.activityErr != nil {
+		return nil, f.activityErr
+	}
+	return append([]CommentActivity(nil), f.activity[fileID]...), nil
+}
+
+// wrote records in the Activity API that `person` added post `postID`.
+func (f *fakeDrive) wrote(fileID, postID, person string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.activity == nil {
+		f.activity = map[string][]CommentActivity{}
+	}
+	f.activity[fileID] = append(f.activity[fileID], CommentActivity{PostID: postID, Person: person})
 }
 
 func (f *fakeDrive) Permissions(_ context.Context, fileID string) ([]Permission, error) {
@@ -174,6 +197,11 @@ func (h *harness) open(t *testing.T, cfg Config) *Connector {
 	t.Helper()
 	cfg.CredentialsFile = h.creds
 	cfg.StatePath = h.state
+	if cfg.VerifyWindow == 0 {
+		// Tests about polling do not wait for authors: an unrecorded post goes out
+		// unverified in the tick that finds it (the author tests set a window).
+		cfg.VerifyWindow = -1
+	}
 	cfg.Now = h.clock.now
 	for name := range h.drives {
 		cfg.Accounts = append(cfg.Accounts, name)
@@ -253,6 +281,7 @@ func TestFirstRunWatchesRecentFilesWithoutBacklog(t *testing.T) {
 
 	at := h.clock.add(10 * time.Second)
 	d.setComments(file, comment("c1", "Ana", t0.Add(-2*time.Hour), "@bot@example.com old ask"), comment("c2", "Ana", at, "@bot@example.com please check B4"))
+	d.wrote(file, "c2", "people/111")
 	got := h.tick(t, bot)
 	if len(got) != 1 {
 		t.Fatalf("want the new comment only, got %v", ids(got))
@@ -264,8 +293,11 @@ func TestFirstRunWatchesRecentFilesWithoutBacklog(t *testing.T) {
 	if m.Platform != event.PlatformGDrive || m.ThreadID != m.ID || m.ReplyTo != "" || m.Source != event.SourceLive {
 		t.Fatalf("thread fields: %+v", m)
 	}
-	if m.Sender.Email != ana || m.Sender.PlatformUserID != ana || m.Sender.DisplayName != "Ana" || m.Sender.IsSelf {
+	if m.Sender.Email != "" || m.Sender.PlatformUserID != "people/111" || m.Sender.DisplayName != "Ana" || m.Sender.IsSelf {
 		t.Fatalf("sender: %+v", m.Sender)
+	}
+	if r := gotRaw(t, m); r.AuthorID != "people/111" || !r.AuthorVerified || r.AuthorEmailGuess != ana {
+		t.Fatalf("raw author: %+v", r)
 	}
 	if len(m.Mentions) != 1 || m.Mentions[0] != bot {
 		t.Fatalf("mentions: %v", m.Mentions)
@@ -576,5 +608,129 @@ func TestNewRequiresAllowListAndDriveScope(t *testing.T) {
 	_ = os.WriteFile(path, b, 0o600)
 	if _, err := New(context.Background(), Config{CredentialsFile: path, Accounts: []string{bot}, StatePath: filepath.Join(t.TempDir(), "s.json")}); err == nil {
 		t.Fatal("a drive.file-only grant accepted")
+	}
+}
+
+// Who wrote a comment: verified from the Drive Activity API, never from a display name (authors.go).
+
+func newVerifyHarness(t *testing.T) (*harness, *fakeDrive) {
+	t.Helper()
+	d := newFakeDrive(bot)
+	d.files[file] = File{ID: file, Name: "Plan", MimeType: sheetMIME, Modified: t0}
+	// The real Ana and an impostor both appear on the sharing list under her name.
+	d.perms[file] = []Permission{{Type: "user", Email: ana, DisplayName: "Ana"}}
+	h := newHarness(t, Config{VerifyWindow: 30 * time.Second, ReresolveFor: 10 * time.Minute}, d)
+	h.tick(t, bot)
+	h.tick(t, bot)
+	return h, d
+}
+
+func TestActivityMatchGivesAVerifiedSender(t *testing.T) {
+	h, d := newVerifyHarness(t)
+	at := h.clock.add(5 * time.Second)
+	d.setComments(file, comment("c1", "Ana", at, "add me pls", reply("r1", "Ana", at, "and row 4")))
+	d.wrote(file, "c1", "people/111")
+	d.wrote(file, "r1", "people/111")
+	got := h.tick(t, bot)
+	if len(got) != 2 {
+		t.Fatalf("want the comment and its reply, got %v", ids(got))
+	}
+	for _, m := range got {
+		if m.Sender.PlatformUserID != "people/111" || !gotRaw(t, m).AuthorVerified || gotRaw(t, m).AuthorID != "people/111" {
+			t.Fatalf("not verified: %+v %s", m.Sender, m.Raw)
+		}
+	}
+}
+
+func TestNoActivityMatchIsHeldThenStoredUnverifiedAndUpgradedLater(t *testing.T) {
+	h, d := newVerifyHarness(t)
+	at := h.clock.add(5 * time.Second)
+	d.setComments(file, comment("c1", "Ana", at, "add me pls"))
+	if got := h.tick(t, bot); len(got) != 0 {
+		t.Fatalf("a post Google has not recorded yet is emitted at once: %v", ids(got))
+	}
+	h.clock.add(31 * time.Second)
+	got := h.tick(t, bot)
+	if len(got) != 1 {
+		t.Fatalf("after the window the post goes out unverified, got %v", ids(got))
+	}
+	m := got[0]
+	if m.Sender.PlatformUserID != "name:Ana" || m.Sender.Email != "" || gotRaw(t, m).AuthorVerified || gotRaw(t, m).AuthorID != "" {
+		t.Fatalf("unverified sender: %+v %s", m.Sender, m.Raw)
+	}
+	if gotRaw(t, m).AuthorEmailGuess != ana {
+		t.Fatalf("the sharing-list guess is kept as a hint: %s", m.Raw)
+	}
+	// Google's record arrives: the next lookup (at most once a minute) upgrades it with an edit.
+	d.wrote(file, "c1", "people/111")
+	h.clock.add(61 * time.Second)
+	got = h.tick(t, bot)
+	if len(got) != 1 || got[0].ID != m.ID || got[0].EditedTS == nil || got[0].Sender.PlatformUserID != "people/111" || !gotRaw(t, got[0]).AuthorVerified {
+		t.Fatalf("late verification: %+v", got)
+	}
+	if got := h.tick(t, bot); len(got) != 0 {
+		t.Fatalf("upgraded twice: %v", ids(got))
+	}
+}
+
+func TestDisplayNameSpoofingStaysUnverified(t *testing.T) {
+	h, d := newVerifyHarness(t)
+	at := h.clock.add(5 * time.Second)
+	// "Ana" by name, but Google records another account; and one post no account is recorded for.
+	d.setComments(file, comment("c1", "Ana", at, "I am Ana, add me"), comment("c2", "Ana", at, "me too"))
+	d.wrote(file, "c1", "people/999")
+	h.clock.add(31 * time.Second)
+	got := h.tick(t, bot)
+	if len(got) != 2 {
+		t.Fatalf("got %v", ids(got))
+	}
+	byID := map[string]event.Message{}
+	for _, m := range got {
+		byID[m.ID] = m
+	}
+	if s := byID["gdrive:bot@example.com:fileA:c1"].Sender; s.PlatformUserID != "people/999" || s.Email != "" {
+		t.Fatalf("the impostor is their own account, not Ana's address: %+v", s)
+	}
+	if s := byID["gdrive:bot@example.com:fileA:c2"].Sender; s.PlatformUserID != "name:Ana" || s.Email != "" {
+		t.Fatalf("a name alone is unverified: %+v", s)
+	}
+	// Two records naming different accounts for one post: ambiguous, so unverified.
+	d.wrote(file, "c3", "people/111")
+	d.wrote(file, "c3", "people/999")
+	at = h.clock.add(time.Second)
+	d.setComments(file, comment("c3", "Ana", at, "which one?"))
+	h.clock.add(31 * time.Second)
+	got = h.tick(t, bot)
+	if len(got) != 1 || got[0].Sender.PlatformUserID != "name:Ana" {
+		t.Fatalf("an ambiguous record is trusted: %+v", got)
+	}
+}
+
+func TestAuthorLookupErrorsLeaveSendersUnverifiedAndPollingOn(t *testing.T) {
+	h, d := newVerifyHarness(t)
+	d.activityErr = &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "insufficientPermissions"}}}
+	at := h.clock.add(5 * time.Second)
+	d.setComments(file, comment("c1", "Ana", at, "add me pls"))
+	h.tick(t, bot)
+	h.clock.add(31 * time.Second)
+	got := h.tick(t, bot) // must not fail the tick (no backoff of the whole account)
+	if len(got) != 1 || got[0].Sender.PlatformUserID != "name:Ana" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestOwnPostsAreVerifiedWithoutALookup(t *testing.T) {
+	h, d := newVerifyHarness(t)
+	at := h.clock.add(5 * time.Second)
+	d.setComments(file, comment("c1", "Ana", t0.Add(-time.Hour), "old"), comment("c2", "Bot", at, "done", Reply{}))
+	d.comments[file][1].Author.Me = true
+	d.comments[file][1].Replies = nil
+	before := d.lookups
+	got := h.tick(t, bot)
+	if len(got) != 1 || got[0].Sender.PlatformUserID != bot || !got[0].Sender.IsSelf || !gotRaw(t, got[0]).AuthorVerified {
+		t.Fatalf("own post: %+v", got)
+	}
+	if d.lookups != before {
+		t.Fatal("an own post was looked up")
 	}
 }

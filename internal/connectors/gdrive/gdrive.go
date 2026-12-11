@@ -7,7 +7,7 @@
 //   - A file is a chat, a comment thread a thread in it, and each comment and
 //     reply a message (mapping.go). Mentions are the addresses tagged in the text.
 //   - Drive has no feed of comments: adding one does not show in the changes feed,
-//     and the Drive Activity API covers only files the account owns. So each
+//     and the Drive Activity API answers per file, not per account. So each
 //     account keeps a watch set of the files it is working on and polls their
 //     comments (comments.list since the last poll). The changes feed
 //     (changes.list from a persisted page token) adds files as they are edited or
@@ -21,6 +21,8 @@
 //   - Quota and server errors back off exponentially per account; a cursor Drive
 //     no longer accepts is replaced with a fresh one, and every watched file is
 //     listed in full once to cover the gap.
+//   - Authors are verified with the Drive Activity API (authors.go): a sender
+//     is a Google account ("people/<id>") Google recorded, never a display name.
 //   - Read-only: Send and React are unsupported. Capture is pure (no model calls).
 package gdrive
 
@@ -28,6 +30,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +39,7 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	driveapi "google.golang.org/api/drive/v3"
+	activityapi "google.golang.org/api/driveactivity/v2"
 	"google.golang.org/api/option"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
@@ -80,6 +84,8 @@ type Config struct {
 	ActiveWindow time.Duration // default 14 days
 	FullEvery    time.Duration // a full listing of a polled file, in case a change filter missed one (default 10m)
 	MaxFiles     int           // files polled per account per tick (default 40)
+	VerifyWindow time.Duration // how long a new post waits for its author's verification (default 30s; negative: no wait; authors.go)
+	ReresolveFor time.Duration // how long an unverified post is looked up again (default 30m)
 
 	Logger *slog.Logger
 
@@ -95,9 +101,10 @@ type account struct {
 	api  API
 
 	// Guarded by the connector's lock.
-	dirty       map[string]bool      // files the changes feed reported since their last poll
-	perms       map[string]permEntry // file -> sharing list, for authors' addresses
-	unreachable map[string]time.Time // pinned files the account cannot read, until when
+	dirty        map[string]bool      // files the changes feed reported since their last poll
+	perms        map[string]permEntry // file -> sharing list, for authors' addresses
+	unreachable  map[string]time.Time // pinned files the account cannot read, until when
+	lookupWarned time.Time            // when a failed author lookup was last logged
 }
 
 type permEntry struct {
@@ -162,7 +169,11 @@ func New(ctx context.Context, cfg Config) (*Connector, error) {
 			if err != nil {
 				return nil, err
 			}
-			return liveAPI{svc: svc}, nil
+			act, err := activityapi.NewService(ctx, option.WithTokenSource(ts))
+			if err != nil {
+				return nil, err
+			}
+			return liveAPI{svc: svc, act: act}, nil
 		}
 	}
 	creds, err := loadCredentials(cfg.CredentialsFile)
@@ -475,8 +486,15 @@ type pending struct {
 	delete  bool
 }
 
+// listed is a post found in a listing.
+type listed struct {
+	comment Comment
+	post    post
+}
+
 // pollFile lists a file's comments changed since its last poll (all of them in a
-// full listing) and returns the events for what is new, edited or deleted.
+// full listing) and returns the events for what is new, edited or deleted. New
+// posts by someone else wait for their author's verification (authors.go).
 func (c *Connector) pollFile(ctx context.Context, acc *account, id string, now time.Time) ([]event.Message, error) {
 	c.mu.Lock()
 	st := c.state.account(acc.addr)
@@ -489,6 +507,10 @@ func (c *Connector) pollFile(ctx context.Context, acc *account, id string, now t
 	since := time.Time{}
 	if !full {
 		since = fs.Cursor.Add(-cursorOverlap)
+		// Posts held or still looked up must be in the listing.
+		if oldest := fs.oldestPending(); !oldest.IsZero() && oldest.Add(-cursorOverlap).Before(since) {
+			since = oldest.Add(-cursorOverlap)
+		}
 	}
 	c.mu.Unlock()
 
@@ -506,45 +528,129 @@ func (c *Connector) pollFile(ctx context.Context, acc *account, id string, now t
 	if fs.Posts == nil {
 		fs.Posts = map[string]string{}
 	}
+	if fs.Held == nil {
+		fs.Held = map[string]time.Time{}
+	}
+	if fs.Unverified == nil {
+		fs.Unverified = map[string]time.Time{}
+	}
 	var todo []pending
+	seen := map[string]listed{}
 	for _, cm := range comments {
 		for _, p := range postsOf(cm) {
 			k := p.key(cm.ID)
+			seen[k] = listed{cm, p}
 			old, known := fs.Posts[k]
 			fp := p.fingerprint()
+			_, held := fs.Held[k]
 			switch {
 			case p.deleted:
 				if known {
 					delete(fs.Posts, k)
-					todo = append(todo, pending{comment: cm, post: p, delete: true})
+					delete(fs.Unverified, k)
+					if held {
+						delete(fs.Held, k) // never emitted: nothing to delete
+					} else {
+						todo = append(todo, pending{comment: cm, post: p, delete: true})
+					}
 				}
 			case !known:
 				fs.Posts[k] = fp
-				if !p.created.Before(fs.Since) {
+				if p.created.Before(fs.Since) {
+					break
+				}
+				if p.author.Me || fs.Authors[k] != "" {
 					todo = append(todo, pending{comment: cm, post: p})
+				} else {
+					fs.Held[k] = p.created
 				}
 			case old != fp:
 				fs.Posts[k] = fp
-				todo = append(todo, pending{comment: cm, post: p, edit: true})
+				if !held { // a held post goes out once, with its latest text
+					todo = append(todo, pending{comment: cm, post: p, edit: true})
+				}
 			}
 		}
 		if cm.Modified.After(fs.Activity) {
 			fs.Activity = cm.Modified
 		}
 	}
+	// Which posts to ask the Activity API about: every held one, and the
+	// unverified ones at most once a minute.
+	ask := map[string]post{}
+	postIDs := map[string]string{}
+	var oldest time.Time
+	want := func(k string) {
+		l, ok := seen[k]
+		if !ok {
+			return
+		}
+		ask[k] = l.post
+		postIDs[k] = l.post.postID(l.comment.ID)
+		if oldest.IsZero() || l.post.created.Before(oldest) {
+			oldest = l.post.created
+		}
+	}
+	for k := range fs.Held {
+		want(k)
+	}
+	if len(fs.Unverified) > 0 && now.Sub(fs.LastLookup) >= reresolveEvery {
+		for k := range fs.Unverified {
+			want(k)
+		}
+		fs.LastLookup = now
+	}
 	fs.Cursor = now
 	if full {
 		fs.LastFull = now
 	}
 	delete(acc.dirty, id)
-	file := fileInfo{ID: id, Name: fs.Name, MimeType: fs.MimeType}
 	c.mu.Unlock()
 
-	if len(todo) == 0 {
+	c.lookupAuthors(ctx, acc, id, ask, postIDs, oldest)
+
+	c.mu.Lock()
+	window, keep := c.verifyWindow(), c.reresolveFor()
+	var upgrades []pending
+	for k, created := range fs.Held {
+		l, ok := seen[k]
+		switch {
+		case !ok:
+			// Not in this listing (deleted meanwhile, or a listing error): give up
+			// after the window, as for an unverified one.
+			if now.Sub(created) >= keep {
+				delete(fs.Held, k)
+			}
+		case fs.Authors[k] != "":
+			delete(fs.Held, k)
+			todo = append(todo, pending{comment: l.comment, post: l.post})
+		case now.Sub(created) >= window:
+			delete(fs.Held, k)
+			fs.Unverified[k] = created
+			todo = append(todo, pending{comment: l.comment, post: l.post})
+		}
+	}
+	for k, created := range fs.Unverified {
+		if fs.Authors[k] != "" {
+			if l, ok := seen[k]; ok {
+				delete(fs.Unverified, k)
+				upgrades = append(upgrades, pending{comment: l.comment, post: l.post, edit: true})
+			}
+			continue
+		}
+		if now.Sub(created) >= keep {
+			delete(fs.Unverified, k)
+		}
+	}
+	file := fileInfo{ID: id, Name: fs.Name, MimeType: fs.MimeType}
+	authors := maps.Clone(fs.Authors)
+	c.mu.Unlock()
+
+	if len(todo) == 0 && len(upgrades) == 0 {
 		return nil, nil
 	}
-	who := c.resolver(ctx, acc, id, todo, now)
-	msgs := make([]event.Message, 0, len(todo))
+	who := c.resolver(ctx, acc, id, append(todo, upgrades...), authors, now)
+	msgs := make([]event.Message, 0, len(todo)+len(upgrades))
 	for _, t := range todo {
 		m := mapPost(acc.addr, file, t.comment, t.post, who, event.SourceLive, now)
 		switch {
@@ -560,12 +666,41 @@ func (c *Connector) pollFile(ctx context.Context, acc *account, id string, now t
 		}
 		msgs = append(msgs, m)
 	}
+	// A late verification is an edit of the stored post carrying its sender: the
+	// store replaces an unverified (name:) sender with it.
+	for _, t := range upgrades {
+		m := mapPost(acc.addr, file, t.comment, t.post, who, event.SourceLive, now)
+		at := now
+		m.EditedTS = &at
+		msgs = append(msgs, m)
+	}
 	return msgs, nil
 }
 
-// resolver maps authors to addresses through the file's sharing list, read only
-// when a post by someone else is about to be emitted, and cached for permsTTL.
-func (c *Connector) resolver(ctx context.Context, acc *account, fileID string, todo []pending, now time.Time) emailOf {
+// verifyWindow is how long a new post waits for its author; a negative
+// VerifyWindow waits for nothing (one lookup, in the tick that finds the post).
+func (c *Connector) verifyWindow() time.Duration {
+	switch {
+	case c.cfg.VerifyWindow < 0:
+		return 0
+	case c.cfg.VerifyWindow > 0:
+		return c.cfg.VerifyWindow
+	}
+	return DefaultVerifyWindow
+}
+
+func (c *Connector) reresolveFor() time.Duration {
+	if c.cfg.ReresolveFor > 0 {
+		return c.cfg.ReresolveFor
+	}
+	return DefaultReresolveFor
+}
+
+// resolver names each post's sender: the account itself for its own posts, the
+// verified Google account from the Activity API (authors), else unverified. The
+// sharing list (read only when a post by someone else is about to be emitted, and
+// cached for permsTTL) gives only a guessed address for the raw payload.
+func (c *Connector) resolver(ctx context.Context, acc *account, fileID string, todo []pending, authors map[string]string, now time.Time) senderOf {
 	needed := false
 	for _, t := range todo {
 		if !t.post.author.Me && t.post.author.DisplayName != "" {
@@ -582,7 +717,7 @@ func (c *Connector) resolver(ctx context.Context, acc *account, fileID string, t
 			got, err := acc.api.Permissions(ctx, fileID)
 			e = permEntry{at: now, list: got, error: err != nil}
 			if err != nil {
-				c.log.Debug("gdrive: sharing list unavailable; authors stay without addresses", "account", acc.addr, "file", fileID, "err", err)
+				c.log.Debug("gdrive: sharing list unavailable; no address guesses", "account", acc.addr, "file", fileID, "err", err)
 			}
 			c.mu.Lock()
 			acc.perms[fileID] = e
@@ -590,11 +725,15 @@ func (c *Connector) resolver(ctx context.Context, acc *account, fileID string, t
 		}
 		list = e.list
 	}
-	return func(a Author) string {
-		if a.Me {
-			return acc.addr
+	return func(cm Comment, p post) sender {
+		if p.author.Me {
+			return sender{ID: acc.addr, Verified: true}
 		}
-		return emailByName(list, a.DisplayName)
+		s := sender{EmailGuess: emailByName(list, p.author.DisplayName)}
+		if person := authors[p.key(cm.ID)]; person != "" {
+			s.ID, s.Verified = person, true
+		}
+		return s
 	}
 }
 
@@ -693,7 +832,8 @@ func (c *Connector) Backfill(ctx context.Context, chatID string, since time.Time
 				}
 			}
 		}
-		who := c.resolver(ctx, acc, t.file, todo, now)
+		authors := c.backfillAuthors(ctx, acc, t.file, todo, since)
+		who := c.resolver(ctx, acc, t.file, todo, authors, now)
 		msgs := make([]event.Message, 0, len(todo))
 		for _, p := range todo {
 			msgs = append(msgs, mapPost(t.acc, file, p.comment, p.post, who, event.SourceBackfill, now))
@@ -701,6 +841,43 @@ func (c *Connector) Backfill(ctx context.Context, chatID string, since time.Time
 		c.emit(ctx, out, msgs)
 	}
 	return nil
+}
+
+// backfillAuthors looks up who wrote the posts of a backfill: the verified
+// authors the connector already knows, and the Activity API for the rest.
+func (c *Connector) backfillAuthors(ctx context.Context, acc *account, fileID string, todo []pending, since time.Time) map[string]string {
+	authors := map[string]string{}
+	c.mu.Lock()
+	if fs := c.state.account(acc.addr).Files[fileID]; fs != nil {
+		maps.Copy(authors, fs.Authors)
+	}
+	c.mu.Unlock()
+	need := false
+	for _, t := range todo {
+		if !t.post.author.Me && authors[t.post.key(t.comment.ID)] == "" {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return authors
+	}
+	from := time.Time{}
+	if !since.IsZero() {
+		from = since.Add(-lookupSlack)
+	}
+	acts, err := acc.api.CommentAuthors(ctx, fileID, from)
+	if err != nil {
+		c.log.Warn("gdrive backfill: author lookup failed; senders stay unverified", "account", acc.addr, "file", fileID, "err", err)
+		return authors
+	}
+	found := authorsByPost(acts)
+	for _, t := range todo {
+		if a, ok := found[t.post.postID(t.comment.ID)]; ok && a.Person != "" {
+			authors[t.post.key(t.comment.ID)] = a.Person
+		}
+	}
+	return authors
 }
 
 // ChatMetadata names each watched file's chat after the file.

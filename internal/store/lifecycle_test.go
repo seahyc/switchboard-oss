@@ -356,3 +356,43 @@ func TestSameSecondEditsLastArrivalWins(t *testing.T) {
 		t.Fatalf("final row: %q %v", msg.Text, err)
 	}
 }
+
+func TestALateVerifiedSenderReplacesOnlyAPlaceholder(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	base := time.Now().UTC().Truncate(time.Second)
+	stored := mkMsg(event.PlatformGDrive, "bot@x:f:c1", "gdrive:bot@x:f", "add me pls", base)
+	stored.Sender = event.Sender{PlatformUserID: "name:Ana", DisplayName: "Ana"}
+	verified := stored
+	at := base.Add(time.Minute)
+	verified.EditedTS = &at
+	verified.Sender = event.Sender{PlatformUserID: "people/111", DisplayName: "Ana"}
+	for _, m := range []event.Message{stored, verified} {
+		if _, err := s.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _, err := s.MessageByID(ctx, stored.ID)
+	if err != nil || got.Sender.PlatformUserID != "people/111" || got.Text != "add me pls" {
+		t.Fatalf("placeholder not upgraded: %+v %v", got.Sender, err)
+	}
+	// A known sender is never replaced by an edit, nor a placeholder by another placeholder.
+	other := verified
+	later := base.Add(2 * time.Minute)
+	other.EditedTS = &later
+	other.Text = "edited"
+	other.Sender = event.Sender{PlatformUserID: "people/999", DisplayName: "Ana"}
+	if _, err := s.Append(ctx, other, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ = s.MessageByID(ctx, stored.ID)
+	if got.Sender.PlatformUserID != "people/111" || got.Text != "edited" {
+		t.Fatalf("a verified sender was replaced: %+v", got.Sender)
+	}
+	if upgradesSender(stored, event.Message{Platform: event.PlatformGDrive, Sender: event.Sender{PlatformUserID: "name:Mallory"}}) {
+		t.Fatal("a placeholder replaced a placeholder")
+	}
+	if upgradesSender(stored, event.Message{Platform: event.PlatformTelegram, Sender: event.Sender{PlatformUserID: "people/111"}}) {
+		t.Fatal("another platform's edit named the sender")
+	}
+}
