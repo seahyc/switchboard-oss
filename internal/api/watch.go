@@ -360,11 +360,14 @@ func (s *Server) handleOutcomes(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return page, err
 		}
-		os, err := st.Outcomes(r.Context(), store.OutcomeQuery{Subscriber: sub, After: after, Outcomes: outs, Watchers: list(q.Get("watcher")), NotWatchers: list(q.Get("exclude_watcher")), ChatID: q.Get("chat_id"), Limit: limit})
+		os, err := st.Outcomes(r.Context(), store.OutcomeQuery{Subscriber: sub, After: after, Outcomes: outs, Watchers: list(q.Get("watcher")), NotWatchers: list(q.Get("exclude_watcher")), ChatID: q.Get("chat_id"), Limit: limit, Desc: q.Get("order") == "desc"})
 		if err != nil {
 			return page, err
 		}
 		page.Outcomes = os
+		if q.Get("order") == "desc" {
+			return page, nil // a look back, not a read to acknowledge
+		}
 		if len(os) == limit || len(os) > 0 && head < os[len(os)-1].ID {
 			page.Next = os[len(os)-1].ID
 		} else if head > after {
