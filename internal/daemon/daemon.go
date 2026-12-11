@@ -1810,6 +1810,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	if d.extract != nil {
 		go d.extract.Run(ctx)
 	}
+	go d.buildGrepIndex(ctx)
 
 	// Salience tick worker (#59/#15): periodically recomputes tiers so they SELF-HEAL
 	// after an interrupted startup reproject (the only other periodic RecomputeSalience

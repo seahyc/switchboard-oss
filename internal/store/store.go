@@ -330,6 +330,9 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(mediaTextSchema); err != nil {
 		return fmt.Errorf("migrate media text: %w", err)
 	}
+	if err := s.migrateGrepIndex(); err != nil {
+		return fmt.Errorf("migrate grep index: %w", err)
+	}
 	if _, err := s.db.Exec(watchSchema); err != nil {
 		return fmt.Errorf("migrate watch: %w", err)
 	}
@@ -1993,56 +1996,14 @@ func (s *Store) Grep(ctx context.Context, pattern, platform string, senders []Se
 	if err != nil {
 		return GrepResult{}, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
 	}
-	q := `SELECT text, body FROM messages WHERE 1=1`
-	var args []any
-	if platform != "" {
-		q += " AND platform = ?"
-		args = append(args, platform)
-	}
-	if len(senders) > 0 {
-		clauses := make([]string, 0, len(senders))
-		for _, sr := range senders {
-			clauses = append(clauses, "(platform = ? AND sender_id = ?)")
-			args = append(args, sr.Platform, sr.SenderID)
-		}
-		q += " AND (" + strings.Join(clauses, " OR ") + ")"
-	}
-	if !since.IsZero() {
-		q += " AND ts >= ?"
-		args = append(args, since.UTC().Format(time.RFC3339Nano))
-	}
-	q += " ORDER BY ts DESC"
-
-	rows, err := s.roDB.QueryContext(ctx, q, args...)
-	if err != nil {
-		return GrepResult{}, err
-	}
-	defer rows.Close()
-	res := GrepResult{}
-	for rows.Next() {
-		if res.Scanned >= grepMaxScan {
-			res.Truncated = true // hit the scan cap with rows still pending — not exhaustive
-			break
-		}
-		res.Scanned++
-		var text string
-		var body []byte
-		if err := rows.Scan(&text, &body); err != nil {
-			return res, err
-		}
-		if !re.MatchString(text) {
-			continue
-		}
-		var m event.Message
-		if json.Unmarshal(body, &m) != nil {
-			continue
-		}
-		res.Matches = append(res.Matches, m)
-		if limit > 0 && len(res.Matches) >= limit {
-			break // result limit reached — expected, NOT a scan-cap truncation
+	// With the grep index built, read only the rows that contain the literal
+	// strings the pattern requires (grepindex.go); otherwise scan, newest rows first.
+	if fts, ok := trigramQuery(pattern); ok {
+		if _, _, ready := s.GrepIndexState(ctx); ready {
+			return s.grepIndexed(ctx, re, fts, platform, senders, since, limit)
 		}
 	}
-	return res, rows.Err()
+	return s.grepScan(ctx, re, platform, senders, since, limit)
 }
 
 // ReextractSenderPhones recovers a blank sender_phone by re-parsing each affected

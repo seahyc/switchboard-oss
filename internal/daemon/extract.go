@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
@@ -27,7 +28,9 @@ func (d *Daemon) ExtractStatus(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"enabled": d.extract != nil, "recorded": stats}
+	cursor, upto, ready := d.store.GrepIndexState(ctx)
+	out := map[string]any{"enabled": d.extract != nil, "recorded": stats,
+		"grep_index": map[string]any{"ready": ready, "indexed_rows": cursor, "rows_to_index": upto}}
 	if d.extract != nil {
 		out["worker"] = d.extract.Status()
 	}
@@ -40,6 +43,24 @@ func (d *Daemon) ExtractNow(ctx context.Context, id string) (any, error) {
 		return nil, fmt.Errorf("extraction is off (-extract)")
 	}
 	return d.extract.ExtractNow(ctx, id)
+}
+
+// buildGrepIndex indexes, in the background, the messages written before the
+// grep index existed; grep scans until it is done (store/grepindex.go).
+func (d *Daemon) buildGrepIndex(ctx context.Context) {
+	if _, _, ready := d.store.GrepIndexState(ctx); ready {
+		return
+	}
+	start := time.Now()
+	d.log.Info("grep index: building")
+	if err := d.store.BuildGrepIndex(ctx, 1000, 500*time.Millisecond); err != nil {
+		if ctx.Err() == nil {
+			d.log.Warn("grep index: build stopped; it resumes at the next start", "err", err)
+		}
+		return
+	}
+	_, upto, _ := d.store.GrepIndexState(ctx)
+	d.log.Info("grep index: ready", "rows", upto, "took", time.Since(start).Round(time.Second))
 }
 
 // docFetcher reads documents linked from messages through the connectors that
