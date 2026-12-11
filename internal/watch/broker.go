@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -116,6 +117,12 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 	b := &Broker{cfg: cfg, minute: map[string][]time.Time{}}
 	if cfg.JevKeyFile != "" {
 		raw, err := os.ReadFile(cfg.JevKeyFile)
+		if errors.Is(err, fs.ErrNotExist) {
+			// A key not provisioned yet: watchers still run; decisions that need
+			// a model go to the digest (Ready is false) rather than the daemon
+			// failing to start.
+			return b, nil
+		}
 		if err != nil {
 			return nil, fmt.Errorf("jev key: %w", err)
 		}

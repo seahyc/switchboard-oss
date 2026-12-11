@@ -436,3 +436,14 @@ func TestDryRunComparesWithoutWriting(t *testing.T) {
 		t.Fatal("a dry run saved a watcher")
 	}
 }
+
+func TestMissingJevKeyRunsWithoutModels(t *testing.T) {
+	st := openStore(t)
+	b, err := NewBroker(BrokerConfig{Store: st, JevKeyFile: filepath.Join(t.TempDir(), "absent.key")})
+	if err != nil {
+		t.Fatalf("a key not provisioned yet must not stop the daemon: %v", err)
+	}
+	if b.Ready() {
+		t.Fatal("no key: models must not be ready")
+	}
+}
