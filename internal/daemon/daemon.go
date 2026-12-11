@@ -60,9 +60,14 @@ type Daemon struct {
 	addr       string          // bound API address (for building media http_url); set in Run
 	events     chan event.Message
 	connectors map[string]connectors.Connector
-	ig         *igweb.Client // read-only Instagram private-web browser (#25); nil = disabled
-	x          *xweb.Client  // read-only X.com private-web browser (#50); nil = disabled
-	llm        *llm.Client   // local-only ollama client (qwen); nil = disabled. Shared by the
+	// instances holds every connector instance by instance name: the first one
+	// of each platform (also in connectors, under the platform) and any further
+	// accounts of that platform (instances.go).
+	instances map[string]connectors.Connector
+	notOwner  map[string]bool
+	ig        *igweb.Client // read-only Instagram private-web browser (#25); nil = disabled
+	x         *xweb.Client  // read-only X.com private-web browser (#50); nil = disabled
+	llm       *llm.Client   // local-only ollama client (qwen); nil = disabled. Shared by the
 	// idmatch matcher (#19) + the X briefing importance classifier (#55).
 	honcho *honchoSink // user-model ingestion sink (flagged via HONCHO_INGEST_ENABLED); nil = off
 
@@ -298,6 +303,7 @@ func New(cfg Config) (*Daemon, error) {
 		botRequests:    cfg.BotRequests.withDefaults(),
 		events:         make(chan event.Message, 4096), // buffer so the live socket never blocks on projection
 		connectors:     map[string]connectors.Connector{},
+		instances:      map[string]connectors.Connector{},
 		llm:            llmClient,
 		honcho:         honchoHS,
 		reprojectDone:  make(chan struct{}),
@@ -309,6 +315,23 @@ func New(cfg Config) (*Daemon, error) {
 
 // Register adds a connector under its Name(). Call before Run.
 func (d *Daemon) Register(c connectors.Connector) {
+	d.RegisterAs(c.Name(), c)
+}
+
+// RegisterAs adds a connector instance under name (an account id or the
+// platform). The first instance of a platform is its primary: it serves the
+// platform-wide paths (sends and backfills of chats no other instance owns,
+// media downloads, the Lark directory, the bot inbox). Further instances run
+// their own live stream, backfill and health. Call before Run.
+func (d *Daemon) RegisterAs(name string, c connectors.Connector) {
+	if _, dup := d.instances[name]; dup {
+		d.log.Error("connector instance registered twice; keeping the first", "instance", name)
+		return
+	}
+	d.instances[name] = c
+	if _, primary := d.connectors[c.Name()]; primary {
+		return
+	}
 	d.connectors[c.Name()] = c
 	// A connector with a bot of its own files what people address to the bot
 	// in the bot inbox (bot.go).
@@ -655,7 +678,7 @@ func (d *Daemon) GroupInvite(ctx context.Context, chatID string, reset bool) (st
 // down the daemon or block the others.
 func (d *Daemon) Backfill(ctx context.Context, chatID string, since time.Time) error {
 	if chatID == "" || chatID == "all" {
-		if len(d.connectors) == 0 {
+		if len(d.instances) == 0 {
 			return fmt.Errorf("backfill all: no connectors registered")
 		}
 		// Fan out per-connector backfills CONCURRENTLY: a slow connector (e.g.
@@ -667,7 +690,7 @@ func (d *Daemon) Backfill(ctx context.Context, chatID string, since time.Time) e
 			mu       sync.Mutex
 			firstErr error
 		)
-		for name, c := range d.connectors {
+		for name, c := range d.instances {
 			name, c := name, c
 			wg.Add(1)
 			go func() {
@@ -780,7 +803,10 @@ func (d *Daemon) AuthStatus(ctx context.Context, platform string) (connectors.Lo
 // a monitor's re-auth check. connected/last_error come from the connector's Status();
 // newest_ts + account come from the store (newest ingested message for the platform).
 func (d *Daemon) ConnectorHealth(ctx context.Context, name string) (api.ConnectorHealth, error) {
-	c, ok := d.connectors[name]
+	c, ok := d.instances[name]
+	if !ok {
+		c, ok = d.connectors[name]
+	}
 	if !ok {
 		return api.ConnectorHealth{}, fmt.Errorf("no connector registered for platform %q", name)
 	}
@@ -801,6 +827,19 @@ func (d *Daemon) ConnectorHealth(ctx context.Context, name string) (api.Connecto
 			}
 			h.Problems[kind] = api.ProblemCount{LastHour: n.LastHour, LastDay: n.LastDay, LastAt: n.LastAt.UTC().Format(time.RFC3339)}
 		}
+	}
+	if ah, ok := c.(connectors.AccountHealth); ok {
+		h.Accounts = ah.AccountIDs()
+	}
+	if name != c.Name() {
+		// A further instance: the newest message seen through its own accounts.
+		if newest, account, err := d.store.AccountsNewest(ctx, h.Accounts); err == nil {
+			if !newest.IsZero() {
+				h.NewestTS = newest.Format(time.RFC3339)
+			}
+			h.Account = account
+		}
+		return h, nil
 	}
 	if newest, account, err := d.store.PlatformNewestAndAccount(ctx, name); err == nil {
 		if !newest.IsZero() {
@@ -1579,7 +1618,8 @@ func (d *Daemon) MediaStream(ctx context.Context, id string) (io.ReadCloser, api
 // and upserts the names + org signals into the store's chat projection. Best
 // effort — a connector that errors is logged and skipped.
 func (d *Daemon) refreshChatMetadata(ctx context.Context) {
-	for name, c := range d.connectors {
+	for _, c := range d.instances {
+		name := c.Name()
 		cmp, ok := c.(connectors.ChatMetadataProvider)
 		if !ok {
 			continue
@@ -1671,7 +1711,8 @@ func toGbrainContacts(cs []connectors.Contact) []gbrainfeed.Contact {
 // message history never backfilled). Best-effort; a connector that can't
 // enumerate contacts or errors is skipped.
 func (d *Daemon) refreshContacts(ctx context.Context) {
-	for name, c := range d.connectors {
+	for _, c := range d.instances {
+		name := c.Name()
 		cp, ok := c.(connectors.ContactsProvider)
 		if !ok {
 			continue
@@ -1688,6 +1729,9 @@ func (d *Daemon) refreshContacts(ctx context.Context) {
 
 func (d *Daemon) connectorFor(chatID string) (connectors.Connector, error) {
 	platform := platformOf(chatID)
+	if c := d.ownerOf(platform, chatID); c != nil {
+		return c, nil
+	}
 	c, ok := d.connectors[platform]
 	if !ok {
 		// Wrap the sentinel so the API layer classifies this as a caller fault (400)
@@ -1783,6 +1827,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	// not on a tick.)
 
 	// Pipeline drains the shared events channel (live + backfill).
+	d.pipe.SetNotOwner(d.isNotOwner)
 	pipeDone := make(chan struct{})
 	go func() {
 		defer close(pipeDone)
@@ -1793,7 +1838,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	// live stream into the shared channel. connWG tracks the connector goroutines so
 	// shutdown can DRAIN them before closing the store (#38).
 	var connWG sync.WaitGroup
-	for name, c := range d.connectors {
+	for name, c := range d.instances {
 		c := c
 		name := name
 		connWG.Add(1)
@@ -1875,7 +1920,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
-	d.log.Info("switchboardd listening", "addr", addr, "connectors", len(d.connectors), "version", d.version)
+	d.log.Info("switchboardd listening", "addr", addr, "connectors", len(d.instances), "version", d.version)
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
 	}
@@ -1929,7 +1974,7 @@ const relinkInterval = 30 * time.Second
 // relinkRevoked starts a re-pairing driveLogin for each Relinker connector that
 // reports a revoked session, at most one in flight per connector.
 func (d *Daemon) relinkRevoked(ctx context.Context) {
-	for name, c := range d.connectors {
+	for name, c := range d.instances {
 		r, ok := c.(connectors.Relinker)
 		if !ok || !r.NeedsRelink() {
 			continue

@@ -80,7 +80,11 @@ type Connector struct {
 	enricher *Enricher
 	// botInbox receives live messages addressed to the app's bot (bot.go); bot
 	// caches the bot's identity, botFailedAt when looking it up last failed.
-	botInbox    func(context.Context, connectors.BotInboxItem)
+	botInbox func(context.Context, connectors.BotInboxItem)
+	// botAccount files what arrives over the app's websocket (what the bot
+	// receives) under the bot's own account, lark:<bot open_id>, instead of the
+	// user's (accounts.go).
+	botAccount  bool
 	bot         connectors.BotIdentity
 	botFailedAt time.Time
 }
@@ -186,6 +190,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 	return dispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(func(_ context.Context, ev *larkim.P2MessageReceiveV1) error {
 			if m, ok := mapMessageEvent(ev, self, c.now().UTC()); ok {
+				c.sightAsBot(ctx, &m)
 				// Register a live p2p chat so backfill + poll cover its history too
 				// (#31): DMs never appear in Im.Chat.List, so a live message is often
 				// the first time we learn the chat exists.
@@ -207,12 +212,14 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 		}).
 		OnP2MessageRecalledV1(func(_ context.Context, ev *larkim.P2MessageRecalledV1) error {
 			if m, ok := mapRecalled(ev, self, c.now().UTC()); ok {
+				c.sightAsBot(ctx, &m)
 				c.emit(ctx, out, m)
 			}
 			return nil
 		}).
 		OnP2MessageReactionCreatedV1(func(_ context.Context, ev *larkim.P2MessageReactionCreatedV1) error {
 			if m, ok := mapReactionCreated(ev, self, c.now().UTC()); ok {
+				c.sightAsBot(ctx, &m)
 				c.emit(ctx, out, m)
 			}
 			return nil
@@ -226,6 +233,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 		}).
 		OnP2CardActionTrigger(func(_ context.Context, ev *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
 			if m, ok := mapCardAction(ev, self, c.now().UTC()); ok {
+				c.sightAsBot(ctx, &m)
 				c.emit(ctx, out, m)
 			}
 			// Acknowledge without mutating the card.

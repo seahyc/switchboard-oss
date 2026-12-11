@@ -65,3 +65,15 @@ func TestLoadCredentialsFileRequiresPrivateRegularFile(t *testing.T) {
 		t.Fatal("accepted credentials symlink")
 	}
 }
+
+func TestLoadCredentialsFileAuthorizedUser(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "user.json")
+	data := `{"type":"authorized_user","email":"bot@example.test","refresh_token":"r","client_id":"c","client_secret":"s","token":"t","expiry":"2026-01-01T00:00:00Z","scopes":["https://mail.google.com/"]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadCredentialsFile(path)
+	if err != nil || len(got) != 1 || got[0].Email != "bot@example.test" || got[0].TokenURI != defaultGoogleTokenURI {
+		t.Fatalf("authorized_user = %#v %v", got, err)
+	}
+}

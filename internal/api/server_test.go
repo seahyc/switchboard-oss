@@ -182,6 +182,7 @@ func (f *fakeBackend) Grep(ctx context.Context, pattern, platform, person string
 func (f *fakeBackend) QuerySQL(ctx context.Context, query string) (store.QuerySQLResult, error) {
 	return f.st.QuerySQL(ctx, query, 1000)
 }
+func (f *fakeBackend) Instances() []InstanceInfo { return []InstanceInfo{} }
 func (f *fakeBackend) MediaInfo(_ context.Context, id string) (MediaMeta, error) {
 	return MediaMeta{ID: id, Type: "image", MIME: "image/jpeg", Size: 3, Stored: true, LocalPath: "/blobs/" + id}, nil
 }
