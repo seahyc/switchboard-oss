@@ -16,11 +16,15 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/igweb"
 	"github.com/seahyc/switchboard-oss/internal/store"
+	"github.com/seahyc/switchboard-oss/internal/watch"
 	"github.com/seahyc/switchboard-oss/internal/xweb"
 )
 
+func (b *fakeBackend) Watch() *watch.Service { return b.ws }
+
 // fakeBackend implements Backend over a real store with stubbed write actions.
 type fakeBackend struct {
+	ws        *watch.Service // nil: watchers off
 	st        *store.Store
 	fetch     store.TelegramFetcher // for the text repair; nil = no Telegram connection
 	lastSend  connectors.SendRequest

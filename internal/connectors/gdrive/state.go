@@ -62,6 +62,14 @@ func (fs *fileState) oldestPending() time.Time {
 type accountState struct {
 	PageToken string                `json:"page_token,omitempty"`
 	Files     map[string]*fileState `json:"files,omitempty"`
+	// LastChanges is when the changes feed was last read: a share newer than
+	// it (less a little skew) is new.
+	LastChanges time.Time `json:"last_changes,omitzero"`
+	// Shared: files already reported shared with the account, by when.
+	Shared map[string]time.Time `json:"shared,omitempty"`
+	// Edited: when a "modified" event was last emitted per file (edits are
+	// coalesced to one per EditEvery).
+	Edited map[string]time.Time `json:"edited,omitempty"`
 }
 
 type stateFile struct {

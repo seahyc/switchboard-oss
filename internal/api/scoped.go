@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
 	"github.com/seahyc/switchboard-oss/internal/store"
+	"github.com/seahyc/switchboard-oss/internal/watch"
 )
 
 // RoleScoped is a subscriber credential: it reads only what its scope admits.
@@ -24,6 +26,12 @@ type Subscriber struct {
 	Name        string      `json:"name"`
 	TokenSHA256 string      `json:"token_sha256"`
 	Scope       store.Scope `json:"scope"`
+	// Budget caps the subscriber's decision-model calls (internal/watch);
+	// none: watch.DefaultBudget.
+	Budget *watch.Budget `json:"budget,omitempty"`
+	// ContextFiles are the context files (path patterns relative to the
+	// daemon's -watch-context-dir) its decision models may be given.
+	ContextFiles []string `json:"context_files,omitempty"`
 }
 
 // SubscribersFile is the -subscribers-file format.
@@ -69,6 +77,14 @@ func ParseSubscribers(b []byte) ([]Subscriber, error) {
 		if err := s.Scope.Validate(); err != nil {
 			return nil, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
 		}
+		if b := s.Budget; b != nil && (b.CallsPerMinute < 0 || b.CallsPerDay < 0 || b.USDPerDay < 0) {
+			return nil, fmt.Errorf("subscribers[%d] %s: budget values are not negative", i, s.Name)
+		}
+		for _, pat := range s.ContextFiles {
+			if _, err := path.Match(pat, ""); err != nil || pat == "" || strings.HasPrefix(pat, "/") || strings.Contains(pat, "..") {
+				return nil, fmt.Errorf("subscribers[%d] %s: context_files %q: a relative path pattern", i, s.Name, pat)
+			}
+		}
 	}
 	return f.Subscribers, nil
 }
@@ -107,6 +123,11 @@ func matchSubscriber(credential string, subs []Subscriber) (*Subscriber, bool) {
 // network, coverage, administration, sends, the bot endpoints) is refused until
 // it does.
 func scopedPath(r *http.Request) bool {
+	// Watchers, models, outcomes, dead letters and the context note: each acts
+	// only on the caller's own subscriber (watch.go).
+	if watchPath(r) {
+		return true
+	}
 	if r.Method == http.MethodPost {
 		return r.URL.Path == "/feed/ack"
 	}
@@ -140,4 +161,19 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 	scope := sub.Scope
 	next.ServeHTTP(w, r.WithContext(withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope})))
+}
+
+// WatchGrants are the subscribers' grants for the watch service: each one's
+// scope, decision budget and context files.
+func WatchGrants(subs []Subscriber) map[string]watch.Grant {
+	out := map[string]watch.Grant{}
+	for _, s := range subs {
+		scope := s.Scope
+		g := watch.Grant{Scope: &scope, ContextFiles: s.ContextFiles}
+		if s.Budget != nil {
+			g.Budget = *s.Budget
+		}
+		out[s.Name] = g
+	}
+	return out
 }

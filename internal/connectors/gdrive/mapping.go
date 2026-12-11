@@ -102,7 +102,10 @@ type raw struct {
 	Anchor    string `json:"anchor,omitempty"`
 	Resolved  bool   `json:"resolved,omitempty"`
 	Action    string `json:"action,omitempty"`
-	Link      string `json:"link"`
+	// Change is set on file activity from the changes feed: shared_with_me,
+	// modified or removed (activity.go).
+	Change string `json:"change,omitempty"`
+	Link   string `json:"link"`
 	// AuthorID is the Google account that wrote the post ("people/<id>", or the
 	// connected address for its own posts), set only when verified (authors.go).
 	AuthorID       string `json:"author_id,omitempty"`

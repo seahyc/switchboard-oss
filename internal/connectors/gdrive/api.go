@@ -18,6 +18,20 @@ type File struct {
 	MimeType string
 	Trashed  bool
 	Modified time.Time
+	// From the changes feed only: who last modified it (Me: the account
+	// itself), and when and by whom it was shared with the account.
+	LastModifier  Person
+	SharedWithMe  time.Time
+	SharingUser   Person
+	OwnerAccounts []string
+}
+
+// Person is a Drive user as file metadata names them: Google gives the
+// account's address, so it identifies them (unlike a comment's display name).
+type Person struct {
+	Name  string
+	Email string
+	Me    bool
 }
 
 // Change is one entry of the Drive changes feed.
@@ -123,7 +137,7 @@ func sortedMIME() []string {
 const (
 	commentFields = "nextPageToken,comments(id,content,quotedFileContent(value),anchor,resolved,deleted,createdTime,modifiedTime," +
 		"author(displayName,me),replies(id,content,action,deleted,createdTime,modifiedTime,author(displayName,me)))"
-	changeFields = "nextPageToken,newStartPageToken,changes(fileId,time,removed,changeType,file(id,name,mimeType,trashed,modifiedTime))"
+	changeFields = "nextPageToken,newStartPageToken,changes(fileId,time,removed,changeType,file(id,name,mimeType,trashed,modifiedTime,sharedWithMeTime,sharingUser(displayName,emailAddress,me),lastModifyingUser(displayName,emailAddress,me),owners(emailAddress)))"
 )
 
 // liveAPI is API over the Drive v3 and Drive Activity v2 clients.
@@ -165,7 +179,19 @@ func (a liveAPI) Changes(ctx context.Context, pageToken string) (ChangesPage, er
 		}
 		ch := Change{FileID: c.FileId, Time: parseTime(c.Time), Removed: c.Removed}
 		if c.File != nil {
-			ch.File = &File{ID: c.File.Id, Name: c.File.Name, MimeType: c.File.MimeType, Trashed: c.File.Trashed, Modified: parseTime(c.File.ModifiedTime)}
+			f := c.File
+			ch.File = &File{ID: f.Id, Name: f.Name, MimeType: f.MimeType, Trashed: f.Trashed, Modified: parseTime(f.ModifiedTime), SharedWithMe: parseTime(f.SharedWithMeTime)}
+			if u := f.LastModifyingUser; u != nil {
+				ch.File.LastModifier = Person{Name: u.DisplayName, Email: strings.ToLower(u.EmailAddress), Me: u.Me}
+			}
+			if u := f.SharingUser; u != nil {
+				ch.File.SharingUser = Person{Name: u.DisplayName, Email: strings.ToLower(u.EmailAddress), Me: u.Me}
+			}
+			for _, o := range f.Owners {
+				if o != nil && o.EmailAddress != "" {
+					ch.File.OwnerAccounts = append(ch.File.OwnerAccounts, strings.ToLower(o.EmailAddress))
+				}
+			}
 		}
 		page.Changes = append(page.Changes, ch)
 	}

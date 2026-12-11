@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS event_feed (
 );
 CREATE INDEX IF NOT EXISTS idx_event_feed_chat ON event_feed(chat_id, first);
 CREATE INDEX IF NOT EXISTS idx_event_feed_account ON event_feed(account_id, seq);
+CREATE INDEX IF NOT EXISTS idx_event_feed_at ON event_feed(at);
 CREATE TABLE IF NOT EXISTS chat_accounts (
     chat_id    TEXT NOT NULL,
     account_id TEXT NOT NULL,
@@ -82,6 +83,36 @@ type FeedPage struct {
 	Entries []FeedEntry `json:"entries"`
 	Next    int64       `json:"next"`
 	Head    int64       `json:"head"`
+	// Gap is set when the position asked from is older than the oldest row kept
+	// (retention pruned what was between): the page starts at the oldest kept row.
+	Gap bool `json:"gap,omitempty"`
+	// Oldest is the oldest seq still kept, reported with Gap.
+	Oldest int64 `json:"oldest,omitempty"`
+}
+
+// FeedOpts narrows a feed read beyond the scope.
+type FeedOpts struct {
+	// Partition and Partitions split the feed between workers: a row belongs to
+	// partition k of n when a stable hash of its chat id mod n is k, so one chat
+	// always goes to the same worker and keeps its order. Partitions 0 or 1: all.
+	Partition, Partitions int
+	// KeepRaw keeps each event's raw platform payload (the watch engine reduces
+	// it to the fields rules use; it never leaves the daemon).
+	KeepRaw bool
+}
+
+// ChatPartition is the partition (0..n-1) a chat belongs to among n: FNV-1a of
+// the chat id. Stable across restarts and versions; the API documents it.
+func ChatPartition(chatID string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	h := uint32(2166136261)
+	for i := 0; i < len(chatID); i++ {
+		h ^= uint32(chatID[i])
+		h *= 16777619
+	}
+	return int(h % uint32(n))
 }
 
 // recordSighting writes a feed row (and the chat's account) for event id seen
@@ -139,8 +170,18 @@ func (s *Store) notifyFeed() {
 // Feed returns up to limit sightings after seq after, oldest first, that scope
 // admits (nil: all).
 func (s *Store) Feed(ctx context.Context, after int64, limit int, scope *Scope) (FeedPage, error) {
+	return s.FeedWith(ctx, after, limit, scope, FeedOpts{})
+}
+
+// FeedWith is Feed with a partition filter. A partitioned read scans on past
+// rows of other partitions; Next is then the last row scanned, so a reader that
+// acknowledges it never sees those rows (they are another worker's).
+func (s *Store) FeedWith(ctx context.Context, after int64, limit int, scope *Scope, o FeedOpts) (FeedPage, error) {
 	if limit <= 0 || limit > MaxFeedLimit {
 		limit = 100
+	}
+	if o.Partitions > 1 && (o.Partition < 0 || o.Partition >= o.Partitions) {
+		return FeedPage{}, fmt.Errorf("feed: partition %d of %d", o.Partition, o.Partitions)
 	}
 	// One read transaction: the head and the rows come from the same snapshot.
 	tx, err := s.roDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -149,7 +190,8 @@ func (s *Store) Feed(ctx context.Context, after int64, limit int, scope *Scope) 
 	}
 	defer tx.Rollback()
 	page := FeedPage{Entries: []FeedEntry{}}
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM event_feed`).Scan(&page.Head); err != nil {
+	var oldest int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM event_feed`).Scan(&page.Head, &oldest); err != nil {
 		return FeedPage{}, fmt.Errorf("feed head: %w", err)
 	}
 	if after < 0 {
@@ -159,22 +201,65 @@ func (s *Store) Feed(ctx context.Context, after int64, limit int, scope *Scope) 
 	if after >= page.Head {
 		return page, nil
 	}
+	// Retention pruned rows the reader never saw: start at the oldest kept and say so.
+	// seq starts at 1, so after 0 with oldest 1 is no gap.
+	if oldest > after+1 {
+		var pruned int64
+		_ = tx.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?`, feedPrunedKey).Scan(&pruned)
+		if pruned > after {
+			page.Gap, page.Oldest = true, oldest
+		}
+	}
+	scan := limit
+	if o.Partitions > 1 {
+		scan = MaxFeedLimit
+	}
 	q := `SELECT f.seq, f.event_id, f.platform, f.account_id, f.chat_id, f.first, e.body, e.body_z
 	      FROM event_feed f JOIN event_log e ON e.id = f.event_id
 	      WHERE f.seq > ? AND f.seq <= ?`
-	args := []any{after, page.Head}
+	var scopeArgs []any
 	if scope != nil {
 		acc, accArgs := scope.accountSQL("f.account_id")
 		chat, chatArgs := scope.chatSQL("f.platform", "f.chat_id")
 		q += " AND " + acc + " AND " + chat
-		args = append(append(args, accArgs...), chatArgs...)
+		scopeArgs = append(accArgs, chatArgs...)
 	}
-	q += fmt.Sprintf(" ORDER BY f.seq LIMIT %d", limit)
+	q += fmt.Sprintf(" ORDER BY f.seq LIMIT %d", scan)
+	from, scanned, full := after, after, false
+	for !full {
+		args := append([]any{from, page.Head}, scopeArgs...)
+		n, last, err := s.feedBatch(ctx, tx, q, args, &page, limit, o)
+		if err != nil {
+			return FeedPage{}, err
+		}
+		if last > scanned {
+			scanned = last
+		}
+		full = len(page.Entries) == limit
+		if n < scan || o.Partitions <= 1 {
+			break
+		}
+		from = last
+	}
+	switch {
+	case full:
+		page.Next = page.Entries[len(page.Entries)-1].Seq
+	default:
+		page.Next = page.Head
+	}
+	return page, nil
+}
+
+// feedBatch reads one batch of rows into page (up to limit entries in all) and
+// returns how many rows it scanned and the last seq scanned.
+func (s *Store) feedBatch(ctx context.Context, tx *sql.Tx, q string, args []any, page *FeedPage, limit int, o FeedOpts) (int, int64, error) {
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
-		return FeedPage{}, fmt.Errorf("feed: %w", err)
+		return 0, 0, fmt.Errorf("feed: %w", err)
 	}
 	defer rows.Close()
+	n := 0
+	var last int64
 	for rows.Next() {
 		var (
 			e        FeedEntry
@@ -184,31 +269,83 @@ func (s *Store) Feed(ctx context.Context, after int64, limit int, scope *Scope) 
 			bodyZ    []byte
 		)
 		if err := rows.Scan(&e.Seq, &e.ID, &platform, &e.AccountID, &e.ChatID, &first, &body, &bodyZ); err != nil {
-			return FeedPage{}, err
+			return 0, 0, err
+		}
+		n++
+		last = e.Seq
+		if o.Partitions > 1 && ChatPartition(e.ChatID, o.Partitions) != o.Partition {
+			continue
 		}
 		raw, err := logBody(body, bodyZ)
 		if err != nil {
-			return FeedPage{}, fmt.Errorf("feed: event %s: %w", e.ID, err)
+			return 0, 0, fmt.Errorf("feed: event %s: %w", e.ID, err)
 		}
 		if err := json.Unmarshal(raw, &e.Event); err != nil {
-			return FeedPage{}, fmt.Errorf("feed: event %s: %w", e.ID, err)
+			return 0, 0, fmt.Errorf("feed: event %s: %w", e.ID, err)
 		}
-		e.Event.Raw = nil
+		if !o.KeepRaw {
+			e.Event.Raw = nil
+		}
 		e.First = first != 0
 		if !e.First {
 			e.Event.Platform, e.Event.AccountID, e.Event.ChatID = platform, e.AccountID, e.ChatID
 		}
 		page.Entries = append(page.Entries, e)
+		if len(page.Entries) == limit {
+			break
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return FeedPage{}, err
+	return n, last, rows.Err()
+}
+
+// FeedSeqAt is the position to read from to get the rows written at or after t:
+// the seq just before the first such row, or the head when there is none.
+func (s *Store) FeedSeqAt(ctx context.Context, t time.Time) (int64, error) {
+	var seq sql.NullInt64
+	err := s.roDB.QueryRowContext(ctx, `SELECT MIN(seq) FROM event_feed WHERE at >= ?`, t.UTC().Format(time.RFC3339Nano)).Scan(&seq)
+	if err != nil {
+		return 0, err
 	}
-	if len(page.Entries) == limit {
-		page.Next = page.Entries[len(page.Entries)-1].Seq
-	} else {
-		page.Next = page.Head
+	if !seq.Valid {
+		return s.FeedHead(ctx)
 	}
-	return page, nil
+	return seq.Int64 - 1, nil
+}
+
+// FeedRetention is how long feed rows are kept. The events themselves (the
+// archive) are kept for good; only the order of sightings is pruned.
+const FeedRetention = 400 * 24 * time.Hour
+
+const feedPrunedKey = "feed_pruned_through_seq"
+
+// PruneFeed deletes feed rows written before cutoff, at most batch at a time,
+// and returns how many it deleted. The newest row is never deleted, so the head
+// (and with it every stored cursor's meaning) survives. It records the highest
+// pruned seq, so a reader from before it learns of the gap.
+func (s *Store) PruneFeed(ctx context.Context, cutoff time.Time, batch int) (int64, error) {
+	if batch <= 0 {
+		batch = 5000
+	}
+	var maxSeq sql.NullInt64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(seq) FROM (SELECT seq FROM event_feed WHERE at < ? AND seq < (SELECT MAX(seq) FROM event_feed) ORDER BY seq LIMIT ?)`,
+		cutoff.UTC().Format(time.RFC3339Nano), batch).Scan(&maxSeq); err != nil {
+		return 0, fmt.Errorf("feed prune: %w", err)
+	}
+	if !maxSeq.Valid {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM event_feed WHERE seq <= ? AND at < ?`, maxSeq.Int64, cutoff.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, fmt.Errorf("feed prune: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 && maxSeq.Int64 > s.metaInt(ctx, feedPrunedKey) {
+		if err := s.SetMeta(ctx, feedPrunedKey, fmt.Sprint(maxSeq.Int64)); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // ErrBadCursor is returned for a cursor name or position that cannot be stored.
@@ -573,4 +710,24 @@ func (s *Store) AccountsNewest(ctx context.Context, accounts []string) (newest t
 		}
 	}
 	return newest, account, nil
+}
+
+// FeedRow returns the feed entry at seq with its raw payload (false when
+// retention or a requeue removed it).
+func (s *Store) FeedRow(ctx context.Context, seq int64) (FeedEntry, bool, error) {
+	tx, err := s.roDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return FeedEntry{}, false, err
+	}
+	defer tx.Rollback()
+	var page FeedPage
+	q := `SELECT f.seq, f.event_id, f.platform, f.account_id, f.chat_id, f.first, e.body, e.body_z
+	      FROM event_feed f JOIN event_log e ON e.id = f.event_id WHERE f.seq = ?`
+	if _, _, err := s.feedBatch(ctx, tx, q, []any{seq}, &page, 1, FeedOpts{KeepRaw: true}); err != nil {
+		return FeedEntry{}, false, err
+	}
+	if len(page.Entries) == 0 {
+		return FeedEntry{}, false, nil
+	}
+	return page.Entries[0], true, nil
 }

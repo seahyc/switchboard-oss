@@ -140,3 +140,27 @@ func TestFeedLongPollWakesOnWrite(t *testing.T) {
 		t.Fatal("long poll did not wake")
 	}
 }
+
+func TestParseSince(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	for in, want := range map[string]time.Time{
+		"7d":                   now.Add(-7 * 24 * time.Hour),
+		"36h":                  now.Add(-36 * time.Hour),
+		"2026-12-01T00:00:00Z": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		got, err := ParseSince(in, now)
+		if err != nil || !got.Equal(want) {
+			t.Fatalf("ParseSince(%q) = %v, %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"", "yesterday", "-3h", "7x"} {
+		if _, err := ParseSince(bad, now); err == nil {
+			t.Fatalf("ParseSince(%q) should fail", bad)
+		}
+	}
+	for _, bad := range []string{"1/1", "a/2", "0/0", "-1/2", "2"} {
+		if _, _, err := parsePartition(bad); err == nil {
+			t.Fatalf("parsePartition(%q) should fail", bad)
+		}
+	}
+}
