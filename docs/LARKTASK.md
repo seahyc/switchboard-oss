@@ -29,18 +29,21 @@ switchboardd -lark-config ~/.lark-config \
 
 ## Polling and cost
 
-Lark offers no change feed this token can read, and a tasklist listing has neither custom fields nor an update time. Each
-tick (`-larktask-poll-interval`, default 20 s) lists the sources: one call per tasklist and one for the user's tasks (100
-tasks a page). A task is then read in full, and its comments listed, when:
+A tasklist listing has neither custom fields nor an update time, and a comment does not change a task's update time.
+Each tick (`-larktask-poll-interval`, default 20 s):
 
-- it is new, its listing changed, or it left the listings (completed, deleted or moved: read once);
-- it is hot: it changed or got a comment in the last 30 minutes (every tick);
-- otherwise every `-larktask-warm-interval` (default 2 minutes) while it is open. Comments do not change a task's
-  update time, so this is also how a comment on a quiet task is found.
+- asks Lark which tasks related to the user changed since a cursor (`task_v2/list_related_task`, ordered by update time;
+  one call when quiet) and reads those in the sources in full (custom fields such as a status are only in the full task);
+- lists each open task's comments (`-larktask-comment-interval`, default every tick), so a comment on any open task is
+  seen within one tick.
 
-The listing of the user's own tasks carries the update time, so those tasks are read only when it changes. At most 25
-reads a tick; changed tasks go first. With 10 open tasks in a list, about 6 calls a minute when quiet, plus 6 a minute for
-each hot task. Errors back off exponentially up to 10 minutes.
+Every `-larktask-list-interval` (default 2 minutes) it also lists the sources (one call per tasklist and one for the
+user's tasks), to see tasks that were deleted or moved out of a tasklist (Lark keeps no change for those). Each open task
+is read in full every `-larktask-warm-interval` (default 30 minutes) as a safety net. At most 80 reads a tick; changed
+tasks go first. Errors back off exponentially up to 10 minutes.
+
+Cost: about 3 + 3 × (open tasks) calls a minute when quiet (comments dominate), plus one read per change. The connector
+logs `larktask: lark calls` with the measured rate every 10 minutes.
 
 The first listing of each source is remembered without emitting anything; later tasks and comments are emitted as they
 appear. `POST /backfill` with a task chat (or none, for all known tasks) emits each task's current version and its

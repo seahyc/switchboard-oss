@@ -103,8 +103,10 @@ func main() {
 		larkTaskLists    = flag.String("larktask-tasklists", "", "comma-separated Lark tasklist guids whose tasks are archived (Lark Tasks connector; shares the Lark connector's user session)")
 		larkTaskMine     = flag.Bool("larktask-my-tasks", false, "archive the Lark user's own open tasks, including ones colleagues assign (Lark Tasks connector)")
 		larkTaskState    = flag.String("larktask-state", "", "Lark Tasks state file (default: ~/.switchboard/larktask-state.json)")
-		larkTaskPoll     = flag.Duration("larktask-poll-interval", larktask.DefaultPollInterval, "how often Lark Tasks listings and recently active tasks are polled (at least 5s)")
-		larkTaskWarm     = flag.Duration("larktask-warm-interval", larktask.DefaultWarmInterval, "how often other open tasks are read in full and their comments listed")
+		larkTaskPoll     = flag.Duration("larktask-poll-interval", larktask.DefaultPollInterval, "how often Lark Tasks are asked what changed (one call; at least 5s)")
+		larkTaskComments = flag.Duration("larktask-comment-interval", 0, "how often each open task's comments are listed (default: the poll interval)")
+		larkTaskList     = flag.Duration("larktask-list-interval", larktask.DefaultListInterval, "how often the tasklists are listed, to see deleted and moved tasks")
+		larkTaskWarm     = flag.Duration("larktask-warm-interval", larktask.DefaultWarmInterval, "how often each open task is read in full anyway (a safety net)")
 		oeURL            = flag.String("openenvelope-url", "", "OpenEnvelope base URL whose change feed (/api/agent/events) is archived, e.g. http://127.0.0.1:3101 (OpenEnvelope connector; read-only)")
 		oeTokenFile      = flag.String("openenvelope-token-file", "", "private file holding an OpenEnvelope read token with the events scope")
 		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
@@ -400,13 +402,15 @@ func main() {
 			}
 			if *larkTaskLists != "" || *larkTaskMine {
 				lt, err := larktask.New(larktask.Config{
-					Token:        lk.UserAccessToken,
-					Tasklists:    splitNonEmpty(*larkTaskLists),
-					MyTasks:      *larkTaskMine,
-					StatePath:    *larkTaskState,
-					PollInterval: *larkTaskPoll,
-					WarmInterval: *larkTaskWarm,
-					Logger:       logger,
+					Token:           lk.UserAccessToken,
+					Tasklists:       splitNonEmpty(*larkTaskLists),
+					MyTasks:         *larkTaskMine,
+					StatePath:       *larkTaskState,
+					PollInterval:    *larkTaskPoll,
+					CommentInterval: *larkTaskComments,
+					ListInterval:    *larkTaskList,
+					WarmInterval:    *larkTaskWarm,
+					Logger:          logger,
 				})
 				if err != nil {
 					logger.Error("lark tasks connector init failed — skipping", "err", err)

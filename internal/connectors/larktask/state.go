@@ -42,8 +42,10 @@ type stateFile struct {
 	// Self: the account the state belongs to. Another account's state is not reused.
 	Self string `json:"self,omitempty"`
 	// Bootstrapped: sources ("tasklist:<guid>", "my_tasks") whose first listing was remembered.
-	Bootstrapped map[string]bool       `json:"bootstrapped,omitempty"`
-	Tasks        map[string]*taskState `json:"tasks,omitempty"`
+	Bootstrapped map[string]bool `json:"bootstrapped,omitempty"`
+	// Cursor: the update time (microseconds) up to which changes were read (API.Updated).
+	Cursor string                `json:"cursor,omitempty"`
+	Tasks  map[string]*taskState `json:"tasks,omitempty"`
 }
 
 type stateStore struct {
