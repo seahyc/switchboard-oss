@@ -17,8 +17,8 @@ var ErrBotNotAllowed = errors.New("not allowed for the bot")
 var ErrBotRateLimited = errors.New("bot acknowledgement cap reached")
 
 // BotInboxItem is one message a platform delivered to the connector's bot
-// because it was addressed to the bot: a direct chat with the bot, or a group
-// message that mentions it. It is what an agent that answers as the bot reads
+// because it was addressed to the bot: a direct chat with the bot, a group
+// message that mentions it, or a group reply in a thread the bot is part of. It is what an agent that answers as the bot reads
 // from GET /bot/inbox. Ids carry the platform prefix ("lark:oc_…", "lark:om_…")
 // except SenderID, which is the platform's own user id (a Lark open_id).
 type BotInboxItem struct {
@@ -49,6 +49,10 @@ type BotInboxItem struct {
 	Attachments []BotAttachment `json:"attachments,omitempty"`
 	// TS is the platform's creation time, RFC 3339.
 	TS string `json:"ts"`
+	// Via is "thread" for a group message that does not mention the bot but
+	// replies in a thread the bot is part of; empty otherwise. Such a message
+	// continues a conversation, so it is never a request from someone new.
+	Via string `json:"via,omitempty"`
 }
 
 // BotAttachment describes a file or image on a bot inbox message.

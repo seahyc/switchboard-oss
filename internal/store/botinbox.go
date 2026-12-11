@@ -97,10 +97,13 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 		}
 		cond, condArgs := sendersCond(from.Senders)
 		if from.Requests {
-			// Everyone else's direct messages and group @mentions, marked.
+			// Everyone else's direct messages and group @mentions, marked. A
+			// reply in the bot's thread without a mention ("via": "thread")
+			// continues a conversation: it is not a request from someone new.
 			query = `SELECT seq, item, CASE WHEN ` + cond + ` THEN '' ELSE '` + ClassNeedsApproval + `' END FROM bot_inbox WHERE platform = ? AND seq > ?`
 			args = append(append([]any{}, condArgs...), platform, after)
-			query += ` AND ((` + types + ` AND ` + cond + `) OR (json_extract(item, '$.chat_type') IN ('dm', 'group') AND NOT ` + cond + `))`
+			query += ` AND ((` + types + ` AND ` + cond + `) OR (json_extract(item, '$.chat_type') IN ('dm', 'group') AND NOT ` + cond +
+				` AND COALESCE(json_extract(item, '$.via'), '') != 'thread'))`
 			args = append(append(args, condArgs...), condArgs...)
 		} else {
 			query += ` AND ` + types + ` AND ` + cond

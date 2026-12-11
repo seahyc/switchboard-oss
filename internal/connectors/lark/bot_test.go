@@ -112,3 +112,54 @@ func TestCardContent(t *testing.T) {
 		t.Fatalf("card=%+v", card)
 	}
 }
+
+func TestBotInboxItemTakesGroupRepliesInTheBotsThread(t *testing.T) {
+	text := func(s string) string { b, _ := json.Marshal(map[string]string{"text": s}); return string(b) }
+	reply := func() *larkim.P2MessageReceiveV1 {
+		ev := received("group", "user", text("and the second one?"))
+		ev.Event.Message.ParentId = strp("om_bot_answer")
+		return ev
+	}
+	var asked []string
+	botThread := func(ids []string) bool { asked = ids; return ids[0] == "om_bot_answer" }
+	item, ok := botInboxItemIn(reply(), testBot, "Assistant", botThread)
+	if !ok || item.Text != "and the second one?" || item.ParentID != "lark:om_bot_answer" || item.Via != "thread" {
+		t.Fatalf("reply in the bot's thread: ok=%v item=%+v", ok, item)
+	}
+	if len(asked) != 2 || asked[0] != "om_bot_answer" || asked[1] != "om_root" {
+		t.Fatalf("asked about %v, want the parent then the root", asked)
+	}
+	if _, ok := botInboxItemIn(reply(), testBot, "Assistant", func([]string) bool { return false }); ok {
+		t.Fatal("a reply in someone else's thread must not reach the bot")
+	}
+	if _, ok := botInboxItemIn(reply(), "", "Assistant", botThread); ok {
+		t.Fatal("without the bot's id no group message reaches it")
+	}
+	if _, ok := botInboxItem(reply(), testBot, "Assistant"); ok {
+		t.Fatal("botInboxItem keeps the mention-only rule")
+	}
+	if _, ok := botInboxItemIn(reply(), testBot, "Assistant", nil); ok {
+		t.Fatal("no thread lookup means mention only")
+	}
+	plain := received("group", "user", text("hello"))
+	plain.Event.Message.RootId = nil
+	if _, ok := botInboxItemIn(plain, testBot, "Assistant", func([]string) bool { t.Fatal("no thread: no lookup"); return true }); ok {
+		t.Fatal("a plain group message without mention must not reach the bot")
+	}
+}
+
+func TestMessageAddressesBot(t *testing.T) {
+	app := &larkim.Message{Sender: &larkim.Sender{Id: strp("cli_app"), IdType: strp("app_id"), SenderType: strp("app")}}
+	other := &larkim.Message{Sender: &larkim.Sender{Id: strp("cli_other"), SenderType: strp("app")}}
+	person := &larkim.Message{Sender: &larkim.Sender{Id: strp("ou_person"), SenderType: strp("user")}}
+	mentioning := &larkim.Message{Sender: person.Sender, Mentions: []*larkim.Mention{{Id: strp(testBot)}}}
+	for name, tc := range map[string]struct {
+		msg  *larkim.Message
+		want bool
+	}{"sent by the bot": {app, true}, "another app": {other, false}, "a person": {person, false},
+		"mentions the bot": {mentioning, true}, "nil": {nil, false}} {
+		if got := messageAddressesBot(tc.msg, "cli_app", testBot); got != tc.want {
+			t.Errorf("%s: got %v want %v", name, got, tc.want)
+		}
+	}
+}

@@ -3,8 +3,9 @@ package lark
 // The Lark app's own bot. The websocket that captures live events authenticates
 // as the app, so every im.message.receive_v1 it gets was delivered to the bot: a
 // direct chat with the bot, or a group message the bot may see. Those that
-// address the bot (any direct message; a group message that mentions it) go to
-// the bot inbox as well as the archive, for an agent that answers as the bot.
+// address the bot (any direct message; a group message that mentions it, or
+// that replies in a thread the bot is part of) go to the bot inbox as well as
+// the archive, for an agent that answers as the bot.
 // BotSend and BotReact act with the app's tenant token, so they always appear as
 // the bot and never as the user whose token the rest of this connector holds.
 
@@ -100,10 +101,66 @@ func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV
 		// messages still are.
 		c.log.Warn("lark bot identity unknown; group mentions are not recognised", "err", err)
 	}
-	if item, ok := botInboxItem(ev, bot.ID, bot.Name); ok {
+	inThread := func(ids []string) bool { return c.botInThread(ctx, bot.ID, ids) }
+	if item, ok := botInboxItemIn(ev, bot.ID, bot.Name, inThread); ok {
 		c.nameBotInboxItem(ctx, &item)
 		sink(ctx, item)
 	}
+}
+
+// botThreadCacheMax bounds the remembered answers of botInThread.
+const botThreadCacheMax = 2000
+
+// botInThread reports whether any of the given messages (a reply's parent and
+// its thread's root) was sent by this app's bot or mentions it: a reply there
+// continues a conversation with the bot, so it addresses the bot without a new
+// @mention. Looked up as the bot (a member of the chat) and cached; a failed
+// lookup counts as no, so the reply waits for a mention as before.
+func (c *Connector) botInThread(ctx context.Context, botID string, ids []string) bool {
+	ctx, cancel := context.WithTimeout(ctx, botNameTimeout)
+	defer cancel()
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		c.mu.Lock()
+		known, ok := c.botThreads[id]
+		c.mu.Unlock()
+		if !ok {
+			resp, err := c.client.Im.Message.Get(ctx, larkim.NewGetMessageReqBuilder().MessageId(id).Build())
+			if err != nil || resp == nil || !resp.Success() || resp.Data == nil || len(resp.Data.Items) == 0 {
+				continue
+			}
+			known = messageAddressesBot(resp.Data.Items[0], c.cfg.AppID, botID)
+			c.mu.Lock()
+			if c.botThreads == nil || len(c.botThreads) > botThreadCacheMax {
+				c.botThreads = map[string]bool{}
+			}
+			c.botThreads[id] = known
+			c.mu.Unlock()
+		}
+		if known {
+			return true
+		}
+	}
+	return false
+}
+
+// messageAddressesBot: the message was sent by the app (its bot) or mentions
+// the bot by open_id.
+func messageAddressesBot(msg *larkim.Message, appID, botID string) bool {
+	if msg == nil {
+		return false
+	}
+	if s := msg.Sender; s != nil && deref(s.SenderType) == "app" && appID != "" && deref(s.Id) == appID {
+		return true
+	}
+	for _, m := range msg.Mentions {
+		if m != nil && botID != "" && deref(m.Id) == botID {
+			return true
+		}
+	}
+	return false
 }
 
 // botNameTimeout bounds the name lookups of one bot inbox message.
@@ -156,6 +213,13 @@ func (c *Connector) botChatName(ctx context.Context, rawChatID string) string {
 // message does not address the bot: not from a person, or a group message that
 // does not mention the bot (botID empty: no group message does).
 func botInboxItem(ev *larkim.P2MessageReceiveV1, botID, botName string) (connectors.BotInboxItem, bool) {
+	return botInboxItemIn(ev, botID, botName, nil)
+}
+
+// botInboxItemIn is botInboxItem where a group reply without a mention also
+// addresses the bot when inThread says its parent or thread root belongs to a
+// conversation with the bot (sent by it, or mentioning it).
+func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThread func(ids []string) bool) (connectors.BotInboxItem, bool) {
 	if ev == nil || ev.Event == nil || ev.Event.Message == nil || ev.Event.Sender == nil {
 		return connectors.BotInboxItem{}, false
 	}
@@ -165,14 +229,23 @@ func botInboxItem(ev *larkim.P2MessageReceiveV1, botID, botName string) (connect
 	}
 	msg := ev.Event.Message
 	chatType := chatTypeFor(deref(msg.ChatType))
-	mentioned := false
+	mentioned, via := false, ""
 	for _, m := range msg.Mentions {
 		if m != nil && m.Id != nil && botID != "" && deref(m.Id.OpenId) == botID {
 			mentioned = true
 		}
 	}
 	if chatType != event.ChatDM && !mentioned {
-		return connectors.BotInboxItem{}, false
+		var ids []string
+		for _, id := range []string{deref(msg.ParentId), deref(msg.RootId)} {
+			if id != "" && (len(ids) == 0 || ids[0] != id) {
+				ids = append(ids, id)
+			}
+		}
+		if botID == "" || len(ids) == 0 || inThread == nil || !inThread(ids) {
+			return connectors.BotInboxItem{}, false
+		}
+		via = "thread"
 	}
 	msgType := deref(msg.MessageType)
 	parsed := parseContent(msgType, deref(msg.Content))
@@ -186,6 +259,7 @@ func botInboxItem(ev *larkim.P2MessageReceiveV1, botID, botName string) (connect
 		MsgType:  msgType,
 		Text:     readableText(parsed.Text, msg.Mentions, botID, botName),
 		TS:       parseMillis(deref(msg.CreateTime)).Format(time.RFC3339),
+		Via:      via,
 	}
 	if root := deref(msg.RootId); root != "" {
 		item.RootID = canonMsgID(root)
