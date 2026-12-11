@@ -241,3 +241,11 @@ func stripBodies(rawMsg []byte) json.RawMessage {
 	b, _ := json.Marshal(obj)
 	return b
 }
+
+// MapMessage maps one Lark Mail message object (the "message" value of
+// GET /messages/{id}) for account as ingest does; src is the event's source
+// tag. For tools and tests that need a mailbox's events without a running
+// connector.
+func MapMessage(rawMsg []byte, account, src string, now time.Time) (event.Message, bool) {
+	return mapMessage(rawMsg, account, src, now)
+}

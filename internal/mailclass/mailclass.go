@@ -40,6 +40,9 @@ type Class struct {
 	Important bool     `json:"important"`
 	Labels    []string `json:"labels"`
 	Reasons   []string `json:"reasons"`
+	// Thread is the Message-ID the mail's thread started with (ThreadRoot),
+	// the same in every mailbox. Set by callers that know the mail's id.
+	Thread string `json:"thread,omitempty"`
 }
 
 // IsMail reports whether platform is a mail platform this package classifies.

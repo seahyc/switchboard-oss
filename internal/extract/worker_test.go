@@ -154,3 +154,59 @@ func TestWorkerLinksNotStarvedByBacklog(t *testing.T) {
 		t.Fatal("a message without links must say so")
 	}
 }
+
+// The same file reaching two mailboxes (two events, one content hash) is read
+// once: the second copy takes the first's text. The sandbox always fails, so
+// the second copy can only be done by reuse, and its path holds other bytes.
+func TestWorkerReadsAFileOnceAcrossMailboxes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	second := filepath.Join(t.TempDir(), "b")
+	os.WriteFile(second, []byte("read a second time"), 0o600)
+	ts := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	msgs := []event.Message{
+		{ID: "gmail:m1@example.com", Platform: "gmail", ChatID: "gmail:a@example.com:t", ChatType: event.ChatEmail, TS: ts},
+		{ID: "larkmail:m2@example.com", Platform: "larkmail", ChatID: "larkmail:b@example.org:t", ChatType: event.ChatEmail, TS: ts.Add(time.Minute)},
+	}
+	for i, m := range msgs {
+		m.Kind, m.Attachments = event.KindMedia, []event.Attachment{{Type: "document", MIME: "text/plain", Name: "budget.txt"}}
+		m.Text = fmt.Sprintf("budget %d", i)
+		if _, err := st.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueMedia(ctx, []store.MediaItem{{ID: m.ID + "#0", EventID: m.ID, ChatID: m.ChatID, Platform: m.Platform, Type: "document", MIME: "text/plain", Name: "budget.txt", MsgTS: m.TS}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.DB().Exec(`UPDATE media SET status='stored', stored=1, hash='same-bytes'`); err != nil {
+		t.Fatal(err)
+	}
+	// The Gmail copy was read earlier.
+	if err := st.SaveMediaText(ctx, store.MediaText{ID: "gmail:m1@example.com#0", Source: store.SourceAttachment, EventID: msgs[0].ID,
+		ChatID: msgs[0].ChatID, Platform: "gmail", Name: "budget.txt", MsgTS: ts, Hash: "same-bytes",
+		Status: store.TextDone, Extractor: "text", Text: "Quarterly budget for the orchard project"}); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorker(st, fakeSource{paths: map[string]string{"larkmail:m2@example.com#0": second}}, nil,
+		WorkerConfig{Extract: Config{Sandbox: Sandbox{Bwrap: "/bin/false"}}, RatePerMin: 600, MaxLoadPerCPU: 1000}, slog.Default())
+	go w.Run(ctx)
+	for ctx.Err() == nil && w.Status().Done < 1 {
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	r, ok, _ := st.MediaTextByID(context.Background(), "larkmail:m2@example.com#0")
+	if !ok || r.Status != store.TextDone || r.Extractor != "text" {
+		t.Fatalf("lark copy = %+v %v", r, ok)
+	}
+	if hits, _ := st.SearchMediaText(context.Background(), "second time", "", nil, time.Time{}, 10); len(hits) != 0 {
+		t.Fatalf("the second copy was extracted again: %+v", hits)
+	}
+	if hits, _ := st.SearchMediaText(context.Background(), "orchard budget", "", nil, time.Time{}, 10); len(hits) != 2 {
+		t.Fatalf("both copies should carry the one text: %+v", hits)
+	}
+}

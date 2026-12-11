@@ -172,7 +172,13 @@ func ViewOf(e store.FeedEntry, now time.Time) map[string]any {
 		"event":     canon,
 	}
 	if mailclass.IsMail(m.Platform) {
-		v["mail"] = mailclass.Of(m.Platform, m.Raw, m.Sender.Email, m.Sender.IsSelf)
+		mc := mailclass.Of(m.Platform, m.Raw, m.Sender.Email, m.Sender.IsSelf)
+		own := m.ID
+		if i := strings.IndexByte(own, ':'); i >= 0 {
+			own = own[i+1:]
+		}
+		mc.Thread = mailclass.ThreadRoot(m.Platform, m.Raw, own)
+		v["mail"] = mc
 	}
 	// gojq wants plain JSON values: round-trip once.
 	b, _ := json.Marshal(v)

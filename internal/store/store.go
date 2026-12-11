@@ -30,6 +30,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/mailclass"
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
 )
 
@@ -236,6 +237,20 @@ CREATE TABLE IF NOT EXISTS email_keys (
     key      TEXT PRIMARY KEY,
     event_id TEXT NOT NULL
 ) WITHOUT ROWID;
+-- An email's content key (mailclass.Fingerprints: sender, recipients, subject,
+-- sent minute, body without quotes or signature), so a copy under another
+-- Message-ID (an auto-forward, a mail without one) joins the same event.
+CREATE TABLE IF NOT EXISTS mail_fingerprints (
+    key      TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL
+) WITHOUT ROWID;
+-- The Message-ID each stored email's thread started with, the same in every
+-- mailbox, so a thread reads across Gmail and Lark Mail.
+CREATE TABLE IF NOT EXISTS mail_threads (
+    event_id TEXT PRIMARY KEY,
+    root     TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_mail_threads_root ON mail_threads(root);
 -- (kind, ts) so the social_activity / kind-filtered briefing read (#49) seeks straight
 -- to its rows already in ts order, instead of full-scanning the whole firehose + sorting
 -- (the GET /social/activity 16s regression: 56 matching rows hidden behind a 100k-row
@@ -452,7 +467,7 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 
 	// 0. Emails reach several mailboxes; keep one copy per RFC822 Message-ID.
 	if m.ChatType == event.ChatEmail && m.TargetID == "" {
-		owner, err := claimEmailKey(ctx, tx, m.ID)
+		owner, fresh, err := claimEmailKey(ctx, tx, m.ID)
 		if err != nil {
 			return AppendResult{}, err
 		}
@@ -460,6 +475,19 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 			// Stored once, under the mailbox that had it first; this mailbox's
 			// sighting makes it visible to this account's subscribers.
 			return s.commitSighting(ctx, tx, owner, m)
+		}
+		// A Message-ID not seen before may still be a mail already stored: an
+		// auto-forwarded copy, or a mail whose id is the mailbox's own.
+		same, err := claimMailContent(ctx, tx, m, fresh)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		if same != "" {
+			return s.commitSighting(ctx, tx, same, m)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO mail_threads(event_id, root) VALUES (?,?)`,
+			m.ID, mailclass.ThreadRoot(m.Platform, m.Raw, emailKey(m.ID))); err != nil {
+			return AppendResult{}, fmt.Errorf("mail thread: %w", err)
 		}
 	}
 
@@ -538,15 +566,49 @@ func emailKey(eventID string) string {
 
 // claimEmailKey records eventID as the copy of its email and returns the event
 // id that holds it: eventID, or another mailbox's event that had it first.
-func claimEmailKey(ctx context.Context, tx *sql.Tx, eventID string) (owner string, err error) {
+// fresh reports whether the key was claimed just now.
+func claimEmailKey(ctx context.Context, tx *sql.Tx, eventID string) (owner string, fresh bool, err error) {
 	key := emailKey(eventID)
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO email_keys(key, event_id) VALUES (?,?)`, key, eventID); err != nil {
-		return "", fmt.Errorf("email key: %w", err)
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO email_keys(key, event_id) VALUES (?,?)`, key, eventID)
+	if err != nil {
+		return "", false, fmt.Errorf("email key: %w", err)
 	}
+	n, _ := res.RowsAffected()
 	if err := tx.QueryRowContext(ctx, `SELECT event_id FROM email_keys WHERE key = ?`, key).Scan(&owner); err != nil {
-		return "", fmt.Errorf("email key lookup: %w", err)
+		return "", false, fmt.Errorf("email key lookup: %w", err)
 	}
-	return owner, nil
+	return owner, n == 1, nil
+}
+
+// claimMailContent returns the stored event m is a copy of by content, or ""
+// after recording m's content key as its own. Only a Message-ID claimed just
+// now (fresh) can join another event: an event already stored under its own
+// id stays itself, so re-reading a mailbox never orphans one. When m joins,
+// its Message-ID points at that event too, so the next read of it is a plain
+// sighting.
+func claimMailContent(ctx context.Context, tx *sql.Tx, m event.Message, fresh bool) (string, error) {
+	keys := mailclass.Fingerprints(mailclass.CopyOf(m.Platform, m.Raw, m.Sender.Email, m.Mentions, m.Text, m.TS))
+	if len(keys) == 0 {
+		return "", nil
+	}
+	if fresh {
+		var other string
+		err := tx.QueryRowContext(ctx, `SELECT event_id FROM mail_fingerprints WHERE key IN (?,?,?) AND event_id != ? LIMIT 1`,
+			keys[0], keys[1], keys[2], m.ID).Scan(&other)
+		switch {
+		case err == nil:
+			if _, err := tx.ExecContext(ctx, `UPDATE email_keys SET event_id = ? WHERE key = ?`, other, emailKey(m.ID)); err != nil {
+				return "", fmt.Errorf("email key: %w", err)
+			}
+			return other, nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return "", fmt.Errorf("mail fingerprint lookup: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO mail_fingerprints(key, event_id) VALUES (?,?)`, keys[0], m.ID); err != nil {
+		return "", fmt.Errorf("mail fingerprint: %w", err)
+	}
+	return "", nil
 }
 
 // projectMessage writes the messages row and its FTS entry. replacing reports

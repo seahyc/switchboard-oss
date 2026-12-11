@@ -62,3 +62,15 @@ account.
   hour), to keep inside Gmail's per-user quota.
 - **The same mail in two mailboxes** (Gmail and Lark Mail, or two Gmail
   accounts) is one event, keyed on its Message-ID, with a sighting per mailbox.
+  A copy under another Message-ID (an auto-forward that rewrote it, a mail
+  without one) joins the same event when its content matches exactly:
+  sender, recipients, subject, the minute it was sent (a minute either side)
+  and the body without quoted history or signature, compared as letters and
+  digits only (`mailclass.Fingerprints`). Exact means two alerts that differ
+  in a site, an amount or a link stay two events. Only a Message-ID seen for
+  the first time can join another event, so re-reading a mailbox never
+  orphans a stored one.
+- **The same attachment** in two mails is read once: extraction reuses an
+  earlier result for the same content hash.
+- **Threads** read across mailboxes by the Message-ID they started with
+  (`.mail.thread`, `GET /mail/thread?event=<id>`).

@@ -89,7 +89,10 @@ A watcher is declarative JSON:
   `changes`, `fields`, `task_guid`.
 - `mail` (Gmail and Lark Mail only) is what the mail is, from its headers, the
   mailbox's own labels and its sender, never its body (`internal/mailclass`):
-  `{"kind", "bulk", "automated", "list", "important", "labels", "reasons"}`.
+  `{"kind", "bulk", "automated", "list", "important", "labels", "reasons",
+  "thread"}`. `thread` is the Message-ID the thread started with (the first
+  of References, else In-Reply-To, else the mail's own), the same in every
+  mailbox; `GET /mail/thread?event=<id>` lists the thread across mailboxes.
   `kind` is `person`, `notification` (a system: alerts, receipts, bookings,
   signing requests), `newsletter`, `promotion`, `social`, `spam` or `self`.
   `bulk` is true for newsletters, promotions, social digests and spam: their

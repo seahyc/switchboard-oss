@@ -243,3 +243,10 @@ func mapMessage(msg *gmailapi.Message, account, src string, now time.Time) (even
 
 	return m, true
 }
+
+// MapMessage maps one full Gmail API message for account (lowercased address)
+// as ingest does; src is the event's source tag. For tools and tests that
+// need a mailbox's events without a running connector.
+func MapMessage(msg *gmailapi.Message, account, src string, now time.Time) (event.Message, bool) {
+	return mapMessage(msg, account, src, now)
+}
