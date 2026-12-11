@@ -32,6 +32,31 @@ type fileState struct {
 	// Posts maps each post (comment id, or comment/reply id) to the fingerprint
 	// of the text last emitted for it: a changed fingerprint is an edit.
 	Posts map[string]string `json:"posts,omitempty"`
+	// Authors maps a post to the Google account that wrote it ("people/<id>"),
+	// as the Drive Activity API told it (authors.go).
+	Authors map[string]string `json:"authors,omitempty"`
+	// Held: new posts not emitted yet while their author is looked up, with their
+	// creation time.
+	Held map[string]time.Time `json:"held,omitempty"`
+	// Unverified: posts emitted without a verified author, with their creation
+	// time; looked up again until ReresolveFor has passed.
+	Unverified map[string]time.Time `json:"unverified,omitempty"`
+	// LastLookup is when the unverified posts were last looked up.
+	LastLookup time.Time `json:"last_lookup,omitzero"`
+}
+
+// oldestPending is the creation time of the oldest post still held or being
+// looked up; zero when there is none.
+func (fs *fileState) oldestPending() time.Time {
+	var oldest time.Time
+	for _, m := range []map[string]time.Time{fs.Held, fs.Unverified} {
+		for _, t := range m {
+			if oldest.IsZero() || t.Before(oldest) {
+				oldest = t
+			}
+		}
+	}
+	return oldest
 }
 
 type accountState struct {

@@ -21,15 +21,35 @@ give two chats, so each account's view stays separate.
 The raw payload has the file id, name and MIME type, the comment and reply ids, the text the comment is anchored to
 (`quoted`), its anchor, whether the thread is resolved, and a link that opens the file at the thread.
 
-Drive gives a comment's author as a display name only. The connector fills in the sender's address when exactly one
-person on the file's sharing list has that name (it reads the list only when it has a new comment by someone else, and
-only if the account may see it). Otherwise the sender id is `name:<display name>`. A display name is chosen by its
-owner, so treat it as a label, not as proof of identity.
+## Who wrote a comment
+
+Drive gives a comment's author as a display name only, and its owner chooses it: anyone can call themselves anything.
+So the connector asks the Drive Activity API, which records each comment and reply with the Google account that added
+it (`people/<id>`, set by Google from the signed-in account). It works on files the account owns and on files shared
+with it. The lookup matches the post's own id (Activity's `legacyCommentId`), never a name.
+
+| Sender | `sender.platform_user_id` | `sender.email` | raw `author_verified` |
+| --- | --- | --- | --- |
+| the connected account's own post (Drive's `author.me`) | the account's address | the account's address | true |
+| an Activity record names the account | `people/<id>` | empty | true, `author_id` = `people/<id>` |
+| no record (yet), several conflicting ones, or an anonymous or deleted account | `name:<display name>` | empty | false |
+
+A new post by someone else waits up to 30 seconds for Google's record, which can lag the comment by a few seconds,
+and is then stored with the sender it has. An unverified post is looked up again, at most once a minute, for 30
+minutes; a late match is sent as an edit of the stored message carrying the verified sender, and the store replaces
+the `name:` placeholder with it (a known sender is never replaced by an edit). A lookup error leaves posts unverified
+and polling goes on.
+
+A `people/<id>` is the same across files and accounts, so a person's comments link to one identity in the people
+graph. Google does not tell the address behind it: link it to the person's other identities with a merge
+(`POST /people/merge`). The one address on the file's sharing list with the author's display name is kept as
+`author_email_guess` in the raw payload: a hint, never the sender. Consumers that act on who wrote a comment should
+require `author_verified` (or a `people/` sender id) and map account ids to people in their own configuration.
 
 ## How it finds comments
 
-Adding a comment does not show in Drive's changes feed, and the Drive Activity API covers only files the account
-owns, so the connector keeps a watch set for each account and polls the comments of the files in it:
+Adding a comment does not show in Drive's changes feed, and the Drive Activity API answers about one file (or folder)
+at a time, not everything an account can see, so the connector keeps a watch set for each account and polls the comments of the files in it:
 
 - On the first run it stores a changes cursor and watches the files modified in the last 14 days (at most 200). The
   comments already on a file when it is first watched are remembered, not emitted; use backfill for history.
@@ -54,7 +74,8 @@ owns, so the connector keeps a watch set for each account and polls the comments
 - one `authorized_user` file as Google's tools write it, with an `email` field.
 
 The grant needs `https://www.googleapis.com/auth/drive.readonly` (or `.../auth/drive`). `drive.file` is not enough:
-it covers only files the app created. Only accounts named in `-gdrive-accounts` are used.
+it covers only files the app created. Verifying authors also needs `https://www.googleapis.com/auth/drive.activity.readonly`
+(or `.../auth/drive.activity`); without it every sender stays unverified and a warning is logged every ten minutes. Only accounts named in `-gdrive-accounts` are used.
 
 ```sh
 switchboardd ... \

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	driveapi "google.golang.org/api/drive/v3"
+	activityapi "google.golang.org/api/driveactivity/v2"
 	"google.golang.org/api/googleapi"
 )
 
@@ -86,6 +87,9 @@ type API interface {
 	// a zero `since` lists them all.
 	Comments(ctx context.Context, fileID string, since time.Time) ([]Comment, error)
 	Permissions(ctx context.Context, fileID string) ([]Permission, error)
+	// CommentAuthors lists, from the Drive Activity API, which account added each
+	// post on a file since `since` (all history when zero). See authors.go.
+	CommentAuthors(ctx context.Context, fileID string, since time.Time) ([]CommentActivity, error)
 }
 
 // watchedMIME is what the connector follows: files people comment on in Drive.
@@ -122,8 +126,11 @@ const (
 	changeFields = "nextPageToken,newStartPageToken,changes(fileId,time,removed,changeType,file(id,name,mimeType,trashed,modifiedTime))"
 )
 
-// liveAPI is API over the Drive v3 client.
-type liveAPI struct{ svc *driveapi.Service }
+// liveAPI is API over the Drive v3 and Drive Activity v2 clients.
+type liveAPI struct {
+	svc *driveapi.Service
+	act *activityapi.Service
+}
 
 func (a liveAPI) Me(ctx context.Context) (string, error) {
 	about, err := a.svc.About.Get().Fields("user(emailAddress)").Context(ctx).Do()
