@@ -120,12 +120,23 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 
 Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
 id (a Lark `open_id`) and the text, with other people's mentions shown as `@Name` and the bot's own mention removed.
-Switchboard files every addressed message; deciding whom the agent obeys is the agent's job.
+Switchboard files every addressed message.
+
+To let the bot serve only some people, list them in a private file (mode `600`), one `<platform>:<user id>` per line
+(`lark:ou_…`), and pass `-bot-allow-file` (or `SWITCHBOARD_BOT_ALLOW_FILE`). Then:
+
+- `GET /bot/inbox` returns only their direct messages to the bot; group mentions and other people's messages stay
+  out of it (they are still archived).
+- `/bot/send` and `/bot/file` are refused (`403`) unless `chat_id` is a direct chat in which one of them wrote to the
+  bot in the last 14 days, and `/bot/edit` and `/bot/react` unless the message is in such a chat.
+
+Without the file the bot can post in any chat it is in, and the inbox shows everyone; deciding whom the agent obeys is
+then the agent's job alone. Set it whenever the agent's sandbox could leak the bot credential.
 
 - The bot credential is refused everywhere else: it cannot read the archive, search, stream events or send as you.
   The read token can read the bot inbox but cannot send as the bot.
-- Sending as the bot does not need `-allow-outbound`, and the outbound allow list does not apply: the bot can only
-  post where people added it. `-bot-rate-per-min` (default 30) and `-bot-rate-per-day` (default 1000) cap it
+- Sending as the bot does not need `-allow-outbound`, and the outbound allow list does not apply (`-bot-allow-file`
+  does). `-bot-rate-per-min` (default 30) and `-bot-rate-per-day` (default 1000) cap it
   separately from your own sends.
 - What the bot sends is archived as the bot's message, never as yours.
 - On Lark the bot receives group messages only when it is mentioned, unless the app has the permission to read every

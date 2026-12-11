@@ -87,3 +87,52 @@ func TestBotInboxAndBotSend(t *testing.T) {
 		t.Fatalf("an unknown platform: %v", err)
 	}
 }
+
+func TestBotAllowList(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:", BotAllow: []string{"lark:ou_me"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	d.Register(fc)
+	ctx := context.Background()
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_me", Platform: event.PlatformLark, ChatID: "lark:oc_me", ChatType: event.ChatDM, SenderID: "ou_me", Text: "hi"})
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_other", Platform: event.PlatformLark, ChatID: "lark:oc_other", ChatType: event.ChatDM, SenderID: "ou_other", Text: "hi"})
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_group", Platform: event.PlatformLark, ChatID: "lark:oc_group", ChatType: event.ChatGroup, SenderID: "ou_me", Text: "@bot hi"})
+
+	res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+	if err != nil || len(res.Items) != 1 {
+		t.Fatalf("the inbox shows only allowed people's direct messages: %+v err=%v", res, err)
+	}
+
+	for _, chat := range []string{"lark:oc_other", "lark:oc_group", "lark:oc_unknown"} {
+		if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: chat, Text: "x"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+			t.Fatalf("send to %s: %v", chat, err)
+		}
+		if _, err := d.BotSendFile(ctx, connectors.BotFileRequest{ChatID: chat, Name: "a.txt", Data: []byte("a")}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+			t.Fatalf("file to %s: %v", chat, err)
+		}
+	}
+	if len(fc.sent) != 0 {
+		t.Fatalf("nothing reached the platform: %+v", fc.sent)
+	}
+	if err := d.BotReact(ctx, "lark:om_other", "OK"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		t.Fatalf("react in another person's chat: %v", err)
+	}
+	if err := d.BotEdit(ctx, "lark:om_unknown", "x"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		t.Fatalf("edit an unknown message: %v", err)
+	}
+
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_me", Text: "answer", Card: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.BotSendFile(ctx, connectors.BotFileRequest{ChatID: "lark:oc_me", Name: "a.txt", Data: []byte("a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BotReact(ctx, "lark:om_me", "OK"); err != nil {
+		t.Fatalf("react to an allowed person's message: %v", err)
+	}
+	if err := d.BotEdit(ctx, "lark:om_bot1", "updated"); err != nil {
+		t.Fatalf("edit the bot's own card in an allowed chat: %v", err)
+	}
+}

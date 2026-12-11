@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -248,5 +249,11 @@ func TestBotEndpointsWithoutBotBackend(t *testing.T) {
 	NewServer(&fakeBackend{}, NewHub()).Handler().ServeHTTP(w, httptest.NewRequest("GET", "/bot/inbox?platform=lark", nil))
 	if w.Code != 501 {
 		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestBotStatusRefusesWhatTheAllowListForbids(t *testing.T) {
+	if got := botStatus(fmt.Errorf("%w: chat x", connectors.ErrBotNotAllowed)); got != http.StatusForbidden {
+		t.Fatalf("status = %d", got)
 	}
 }

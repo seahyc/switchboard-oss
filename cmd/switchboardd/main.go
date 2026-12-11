@@ -50,6 +50,7 @@ func main() {
 		outboundPerMin = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
 		outboundPerDay = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
 		botTokenFile   = flag.String("bot-token-file", "", "private bot API credential file, generated when missing; empty disables it. The bot credential reads only the bot inbox and sends only as a connector's own bot (the Lark app's bot), never as the user")
+		botAllowFile   = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
 		botPerMin      = flag.Int("bot-rate-per-min", 30, "cap on messages and reactions sent as a bot per minute (0 = no cap)")
 		botPerDay      = flag.Int("bot-rate-per-day", 1000, "cap on messages and reactions sent as a bot per 24 hours (0 = no cap)")
 		slackTokenFile = flag.String("slack-token-file", "", "private Slack user token file; set to enable polling")
@@ -211,6 +212,16 @@ func main() {
 		}
 		logger.Info("bot credential enabled", "per_min", *botPerMin, "per_day", *botPerDay)
 	}
+	var botAllow []string
+	if *botAllowFile != "" {
+		if botAllow, err = api.LoadBotAllow(*botAllowFile); err != nil {
+			logger.Error("bot allow list", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("bots serve only the people on the allow list", "people", len(botAllow))
+	} else if botToken != "" {
+		logger.Warn("bots read and write every chat people opened with them; set -bot-allow-file to restrict them")
+	}
 	var outbound *api.OutboundGuard
 	if *allowOutbound {
 		var recipients []string
@@ -245,6 +256,7 @@ func main() {
 
 	d, err := daemon.New(daemon.Config{
 		DBPath:              *dbPath,
+		BotAllow:            botAllow,
 		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound},
 		SelfIDs:             splitNonEmpty(*selfIDs),
 		GBrain:              gb,

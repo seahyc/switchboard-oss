@@ -150,3 +150,20 @@ func dropBefore(times []time.Time, cutoff time.Time) []time.Time {
 	}
 	return times[i:]
 }
+
+// LoadBotAllow reads the bot allow list file: one person per line as
+// "<platform>:<user id>" ("lark:ou_…"), blank lines and # comments ignored.
+// The file must be private. A wildcard is refused: the list names people.
+func LoadBotAllow(path string) ([]string, error) {
+	entries, err := LoadOutboundRecipients(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		platform, id, ok := strings.Cut(e, ":")
+		if !ok || platform == "" || id == "" || strings.ContainsAny(id, "*: \t") {
+			return nil, fmt.Errorf("bot allow list %s: entry %q: want <platform>:<user id>, such as lark:ou_…", path, e)
+		}
+	}
+	return entries, nil
+}

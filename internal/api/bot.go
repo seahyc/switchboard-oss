@@ -101,6 +101,9 @@ func (s *Server) bot(w http.ResponseWriter) (BotBackend, bool) {
 // botStatus maps a backend error: an unknown platform or one without a bot is
 // the caller's fault, anything else the platform's.
 func botStatus(err error) int {
+	if errors.Is(err, connectors.ErrBotNotAllowed) {
+		return http.StatusForbidden
+	}
 	if errors.Is(err, connectors.ErrNoConnector) || errors.Is(err, connectors.ErrNoBot) {
 		return http.StatusBadRequest
 	}
