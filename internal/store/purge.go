@@ -84,6 +84,19 @@ func (s *Store) PurgeChat(ctx context.Context, chatID string) (PurgeResult, erro
 	if err := deleteCount(ctx, tx, nil, `DELETE FROM chats WHERE chat_id=?`, chatID); err != nil {
 		return PurgeResult{}, fmt.Errorf("purge chat: delete chat summary: %w", err)
 	}
+	if err := deleteCount(ctx, tx, nil, `DELETE FROM event_feed WHERE chat_id=?`, chatID); err != nil {
+		return PurgeResult{}, fmt.Errorf("purge chat: delete feed rows: %w", err)
+	}
+	if len(messageIDs) > 0 {
+		for _, id := range messageIDs {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM event_feed WHERE event_id=?`, id); err != nil {
+				return PurgeResult{}, fmt.Errorf("purge chat: delete sightings: %w", err)
+			}
+		}
+	}
+	if err := deleteCount(ctx, tx, nil, `DELETE FROM chat_accounts WHERE chat_id=?`, chatID); err != nil {
+		return PurgeResult{}, fmt.Errorf("purge chat: delete chat accounts: %w", err)
+	}
 
 	for _, hash := range hashes {
 		var remaining int
