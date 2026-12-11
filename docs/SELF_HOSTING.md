@@ -116,6 +116,7 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 | `POST /bot/send` with `card: true` | Sends `text` (Markdown) as a card the bot can edit later, for a message that shows progress. |
 | `POST /bot/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
 | `POST /bot/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
+| `POST /bot/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
 
 Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
 id (a Lark `open_id`) and the text, with other people's mentions shown as `@Name` and the bot's own mention removed.

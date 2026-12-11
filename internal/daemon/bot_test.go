@@ -23,6 +23,9 @@ func (f *fakeBotConnector) BotSend(_ context.Context, req connectors.BotSendRequ
 	f.sent = append(f.sent, req)
 	return connectors.BotSent{SentID: "lark:om_bot1", Format: "markdown"}, nil
 }
+func (f *fakeBotConnector) BotSendFile(_ context.Context, req connectors.BotFileRequest) (connectors.BotSent, error) {
+	return connectors.BotSent{SentID: "lark:om_file1", Format: "file"}, nil
+}
 func (f *fakeBotConnector) BotReact(context.Context, string, string) error { return nil }
 func (f *fakeBotConnector) BotEdit(context.Context, string, string) error  { return nil }
 func (f *fakeBotConnector) BotIdentity(context.Context) (connectors.BotIdentity, error) {
@@ -65,6 +68,15 @@ func TestBotInboxAndBotSend(t *testing.T) {
 	}
 	if err := d.BotEdit(ctx, "lark:om_bot1", "card, updated"); err != nil {
 		t.Fatal(err)
+	}
+
+	if _, err := d.BotSendFile(ctx, connectors.BotFileRequest{ChatID: "lark:oc_1", ReplyTo: "lark:om_1", Name: "report.pdf", Data: []byte("%PDF-1.4")}); err != nil {
+		t.Fatal(err)
+	}
+	f, ok, err := d.store.MessageByID(ctx, "lark:om_file1")
+	if err != nil || !ok || f.Sender.IsSelf || f.Sender.PlatformUserID != "ou_bot" || f.Kind != event.KindMedia ||
+		len(f.Attachments) != 1 || f.Attachments[0].Name != "report.pdf" || f.Attachments[0].Type != "file" || f.Attachments[0].Size != 8 {
+		t.Fatalf("a bot's file is archived as the bot's: ok=%v err=%v %+v", ok, err, f)
 	}
 
 	d.Register(&fakeConnector{name: event.PlatformWhatsApp})
