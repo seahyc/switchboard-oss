@@ -22,8 +22,11 @@ var (
 	extractRate        = flag.Int("extract-rate-per-min", 6, "most attachments read per minute")
 	extractEvicted     = flag.Int("extract-evicted-per-hour", 0, "attachments of important chats whose bytes were evicted before they were read, fetched again and read per hour, newest first (0 = none)")
 	extractLinks       = flag.Int("extract-links-per-hour", 0, "documents linked from messages exported and read per hour, newest first (0 = none)")
-	extractAudioMax    = flag.Int("extract-audio-max-seconds", 300, "how much of a recording is transcribed")
+	extractAudioMax    = flag.Int("extract-audio-max-seconds", 4*3600, "how much of a recording is transcribed at most")
+	extractChunk       = flag.Int("extract-chunk-seconds", 120, "seconds of a recording transcribed per sandboxed run; progress is saved after each")
+	extractFrames      = flag.Int("extract-video-frames", 3, "frames of a video OCR'd for on-screen text (0 = none)")
 	extractMaxMB       = flag.Int("extract-max-file-mb", 64, "larger files are not read")
+	extractMaxRecMB    = flag.Int("extract-max-recording-mb", 512, "larger recordings (voice, audio, video) are not read")
 	extractMinMemMB    = flag.Int("extract-min-mem-mb", 1536, "pause while less memory than this is available")
 	extractMaxLoadCPU  = flag.Float64("extract-max-load-per-cpu", 8, "pause while the 1-minute load average per CPU is above this")
 	extractMemLimitMB  = flag.Int("extract-mem-limit-mb", 3072, "address-space limit of a parser")
@@ -68,6 +71,8 @@ func extractConfig(logger *slog.Logger) *extract.WorkerConfig {
 		OCRMinConf:      *extractOCRMinConf,
 		PDFOCRPages:     *extractPDFOCRPages,
 		AudioMaxSeconds: *extractAudioMax,
+		ChunkSeconds:    *extractChunk,
+		VideoFrames:     *extractFrames,
 		Threads:         *extractThreads,
 	}
 	if *extractTools != "" {
@@ -81,14 +86,15 @@ func extractConfig(logger *slog.Logger) *extract.WorkerConfig {
 		}
 	}
 	return &extract.WorkerConfig{
-		Extract:        ec,
-		RatePerMin:     *extractRate,
-		EvictedPerHour: *extractEvicted,
-		LinksPerHour:   *extractLinks,
-		MaxBytes:       int64(*extractMaxMB) << 20,
-		MinMemAvailMB:  int64(*extractMinMemMB),
-		MaxLoadPerCPU:  *extractMaxLoadCPU,
-		RetryAfter:     time.Hour,
+		Extract:           ec,
+		RatePerMin:        *extractRate,
+		EvictedPerHour:    *extractEvicted,
+		LinksPerHour:      *extractLinks,
+		MaxBytes:          int64(*extractMaxMB) << 20,
+		MaxRecordingBytes: int64(*extractMaxRecMB) << 20,
+		MinMemAvailMB:     int64(*extractMinMemMB),
+		MaxLoadPerCPU:     *extractMaxLoadCPU,
+		RetryAfter:        time.Hour,
 	}
 }
 

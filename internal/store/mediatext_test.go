@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ func TestMediaTextCandidatesAndRetries(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE media SET status='stored', stored=1, hash=id`); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.MediaTextCandidates(ctx, false, nil, time.Hour, 10)
+	got, err := s.MediaTextCandidates(ctx, CandidateQuery{Evicted: false, Types: nil, RetryAfter: time.Hour, Limit: 10})
 	if err != nil || len(got) != 2 || got[0].ID != "b#0" {
 		t.Fatalf("newest first: %+v %v", got, err)
 	}
@@ -103,10 +104,10 @@ func TestMediaTextCandidatesAndRetries(t *testing.T) {
 	if err := s.SaveMediaText(ctx, fail); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.MediaTextCandidates(ctx, false, nil, time.Hour, 10); len(got) != 1 || got[0].ID != "a#0" {
+	if got, _ := s.MediaTextCandidates(ctx, CandidateQuery{Evicted: false, Types: nil, RetryAfter: time.Hour, Limit: 10}); len(got) != 1 || got[0].ID != "a#0" {
 		t.Fatalf("failed item retried too soon: %+v", got)
 	}
-	if got, _ := s.MediaTextCandidates(ctx, false, nil, -time.Second, 10); len(got) != 2 {
+	if got, _ := s.MediaTextCandidates(ctx, CandidateQuery{Evicted: false, Types: nil, RetryAfter: -time.Second, Limit: 10}); len(got) != 2 {
 		t.Fatalf("failed item not retried: %+v", got)
 	}
 	for i := 1; i < MaxExtractAttempts; i++ {
@@ -114,21 +115,106 @@ func TestMediaTextCandidatesAndRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, _ := s.MediaTextCandidates(ctx, false, nil, -time.Second, 10); len(got) != 1 {
+	if got, _ := s.MediaTextCandidates(ctx, CandidateQuery{Evicted: false, Types: nil, RetryAfter: -time.Second, Limit: 10}); len(got) != 1 {
 		t.Fatalf("gave up item still listed: %+v", got)
 	}
 	// Evicted: only important chats.
 	if _, err := s.db.Exec(`UPDATE media SET status='evicted', stored=0 WHERE id='a#0'`); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.MediaTextCandidates(ctx, true, []string{"image"}, time.Hour, 10); len(got) != 0 {
+	if got, _ := s.MediaTextCandidates(ctx, CandidateQuery{Evicted: true, Types: []string{"image"}, RetryAfter: time.Hour, Limit: 10}); len(got) != 0 {
 		t.Fatalf("evicted from an unranked chat: %+v", got)
 	}
 	if _, err := s.db.Exec(`INSERT INTO chats(chat_id, platform, chat_type, last_ts, importance) VALUES ('c','telegram','group','2026-11-01T00:00:00Z','important')`); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.MediaTextCandidates(ctx, true, []string{"image"}, time.Hour, 10); len(got) != 1 {
+	if got, _ := s.MediaTextCandidates(ctx, CandidateQuery{Evicted: true, Types: []string{"image"}, RetryAfter: time.Hour, Limit: 10}); len(got) != 1 {
 		t.Fatalf("evicted from an important chat: %+v", got)
+	}
+}
+
+func TestMediaTextRecordingsQueueRequeueAndProgress(t *testing.T) {
+	s := openMediaTextStore(t)
+	ctx := context.Background()
+	ts := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	items := []MediaItem{
+		{ID: "v#0", EventID: "v", ChatID: "c", Platform: "whatsapp", Type: "voice", MsgTS: ts},
+		{ID: "m#0", EventID: "m", ChatID: "c", Platform: "whatsapp", Type: "video", MsgTS: ts.Add(time.Minute)},
+		{ID: "d#0", EventID: "d", ChatID: "c", Platform: "whatsapp", Type: "document", MIME: "audio/mpeg", MsgTS: ts.Add(2 * time.Minute)},
+		{ID: "p#0", EventID: "p", ChatID: "c", Platform: "whatsapp", Type: "image", MsgTS: ts.Add(3 * time.Minute)},
+	}
+	if _, err := s.EnqueueMedia(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE media SET status='stored', stored=1, hash=id`); err != nil {
+		t.Fatal(err)
+	}
+	ids := func(rows []MediaRow) string {
+		var out []string
+		for _, r := range rows {
+			out = append(out, r.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	av, _ := s.MediaTextCandidates(ctx, CandidateQuery{AV: 1, RetryAfter: time.Hour})
+	other, _ := s.MediaTextCandidates(ctx, CandidateQuery{AV: -1, RetryAfter: time.Hour})
+	if ids(av) != "d#0,m#0,v#0" || ids(other) != "p#0" {
+		t.Fatalf("recordings %q, others %q", ids(av), ids(other))
+	}
+
+	// A voice note read only in part, and a video left unsupported, are read again
+	// once; the old text stays searchable meanwhile.
+	for _, r := range []MediaText{
+		{ID: "v#0", Source: SourceAttachment, EventID: "v", ChatID: "c", Platform: "whatsapp", MsgTS: ts, Hash: "v#0", Status: TextDone, Extractor: "whisper", Text: "the quarterly harbour figures"},
+		{ID: "m#0", Source: SourceAttachment, EventID: "m", ChatID: "c", Platform: "whatsapp", MsgTS: ts, Hash: "m#0", Status: TextUnsupported, Err: "video"},
+		{ID: "d#0", Source: SourceAttachment, EventID: "d", ChatID: "c", Platform: "whatsapp", MsgTS: ts, Hash: "d#0", Status: TextDone, Extractor: "pdftotext", Text: "unrelated"},
+	} {
+		if err := s.SaveMediaText(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if av, _ := s.MediaTextCandidates(ctx, CandidateQuery{AV: 1, RetryAfter: time.Hour}); len(av) != 0 {
+		t.Fatalf("nothing due yet: %q", ids(av))
+	}
+	if n, err := s.RequeueMediaText(ctx, "v1"); err != nil || n != 2 {
+		t.Fatalf("requeue: %d %v", n, err)
+	}
+	if n, _ := s.RequeueMediaText(ctx, "v1"); n != 0 {
+		t.Fatalf("requeue ran twice: %d", n)
+	}
+	if av, _ := s.MediaTextCandidates(ctx, CandidateQuery{AV: 1, RetryAfter: time.Hour}); ids(av) != "m#0,v#0" {
+		t.Fatalf("requeued: %q", ids(av))
+	}
+	if _, _, _, ok, _ := s.MediaTextByHash(ctx, "v#0"); ok {
+		t.Fatal("a requeued result must not be reused by hash")
+	}
+	if hits, err := s.SearchMediaText(ctx, "harbour", "", nil, time.Time{}, 5); err != nil || len(hits) != 1 {
+		t.Fatalf("old text not searchable while requeued: %d %v", len(hits), err)
+	}
+
+	// Progress through a long recording survives until the result is saved.
+	if err := s.SaveMediaTextProgress(ctx, "v#0", "c", 240, "first part"); err != nil {
+		t.Fatal(err)
+	}
+	if off, txt, ok, _ := s.MediaTextProgress(ctx, "v#0"); !ok || off != 240 || txt != "first part" {
+		t.Fatalf("progress: %d %q %v", off, txt, ok)
+	}
+	fail := MediaText{ID: "v#0", Source: SourceAttachment, EventID: "v", ChatID: "c", Platform: "whatsapp", MsgTS: ts, Status: TextFailed, Err: "killed"}
+	if err := s.SaveMediaText(ctx, fail); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, _ := s.MediaTextProgress(ctx, "v#0"); !ok {
+		t.Fatal("a failure must keep the progress to resume from")
+	}
+	done := MediaText{ID: "v#0", Source: SourceAttachment, EventID: "v", ChatID: "c", Platform: "whatsapp", MsgTS: ts, Hash: "v#0", Status: TextDone, Extractor: "whisper", Text: "first part second part"}
+	if err := s.SaveMediaText(ctx, done); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, _ := s.MediaTextProgress(ctx, "v#0"); ok {
+		t.Fatal("progress kept after the result was saved")
+	}
+	if av, _ := s.MediaTextCandidates(ctx, CandidateQuery{AV: 1, RetryAfter: time.Hour}); ids(av) != "m#0" {
+		t.Fatalf("after reading v#0 again: %q", ids(av))
 	}
 }
 

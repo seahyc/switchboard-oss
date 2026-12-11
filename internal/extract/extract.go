@@ -21,6 +21,7 @@ const (
 	KindPDF         Kind = "pdf"
 	KindImage       Kind = "image"
 	KindAudio       Kind = "audio"
+	KindVideo       Kind = "video"
 	KindOffice      Kind = "office"
 	KindText        Kind = "text"
 	KindHTML        Kind = "html"
@@ -34,7 +35,7 @@ func Classify(attType, mime, name string, head []byte) Kind {
 	mime = strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0]))
 	ext := strings.ToLower(filepath.Ext(name))
 	switch attType {
-	case "sticker", "video", "carousel":
+	case "sticker", "carousel":
 		return KindUnsupported
 	}
 	if len(head) > 0 {
@@ -57,11 +58,11 @@ func Classify(attType, mime, name string, head []byte) Kind {
 			return KindImage
 		case strings.HasPrefix(sniffed, "audio/") || sniffed == "application/ogg" || isAudioHead(head):
 			return KindAudio
-		case strings.HasPrefix(sniffed, "video/"):
+		case strings.HasPrefix(sniffed, "video/") || isVideoHead(head):
 			if attType == "voice" || attType == "audio" || strings.HasPrefix(mime, "audio/") {
 				return KindAudio // m4a sniffs as video/mp4
 			}
-			return KindUnsupported
+			return KindVideo
 		case strings.HasPrefix(sniffed, "text/html"):
 			return KindHTML
 		}
@@ -69,6 +70,8 @@ func Classify(attType, mime, name string, head []byte) Kind {
 	switch {
 	case attType == "voice" || attType == "audio" || strings.HasPrefix(mime, "audio/"):
 		return KindAudio
+	case attType == "video" || strings.HasPrefix(mime, "video/"):
+		return KindVideo
 	case attType == "image" || strings.HasPrefix(mime, "image/"):
 		if mime == "image/gif" || mime == "image/svg+xml" {
 			return KindUnsupported
@@ -88,6 +91,19 @@ func Classify(attType, mime, name string, head []byte) Kind {
 	return KindUnsupported
 }
 
+// isVideoHead spots MP4 and QuickTime files Go's sniffer misses (it only
+// knows brands starting "mp4").
+func isVideoHead(h []byte) bool {
+	if len(h) < 12 || !bytes.Equal(h[4:8], []byte("ftyp")) {
+		return false
+	}
+	switch string(h[8:12]) {
+	case "isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "qt  ", "avc1", "3gp4", "3gp5", "3gp6", "3g2a", "M4V ", "dash", "mmp4", "MSNV":
+		return true
+	}
+	return false
+}
+
 func isAudioHead(h []byte) bool {
 	return len(h) >= 12 && bytes.Equal(h[4:8], []byte("ftyp")) && (bytes.Contains(h[8:12], []byte("M4A")) || bytes.Contains(h[8:12], []byte("M4B")))
 }
@@ -104,8 +120,13 @@ type Config struct {
 	// WhisperBin and WhisperModel are paths inside the sandbox (under /tools).
 	WhisperBin   string
 	WhisperModel string
-	// AudioMaxSeconds is how much of a recording is transcribed.
+	// AudioMaxSeconds is how much of a recording is transcribed at most.
 	AudioMaxSeconds int
+	// ChunkSeconds is how much of a recording one sandboxed run transcribes;
+	// progress is saved after each, so a long recording survives restarts.
+	ChunkSeconds int
+	// VideoFrames is how many frames of a video are OCR'd for on-screen text.
+	VideoFrames int
 	// Threads for whisper.
 	Threads int
 }
@@ -151,24 +172,8 @@ for p in /tmp/p*.png; do [ -f "$p" ] || continue; tesseract "$p" - -l "$2" --psm
 			return Result{}, err
 		}
 		return Result{Text: OCRText(out, c.OCRMinConf), Extractor: "tesseract", Note: note(trunc)}, nil
-	case KindAudio:
-		if c.WhisperBin == "" || c.WhisperModel == "" {
-			return Result{}, fmt.Errorf("transcription not configured")
-		}
-		secs := max(c.AudioMaxSeconds, 10)
-		threads := max(c.Threads, 1)
-		// Transcription is slow on a busy CPU: allow CPU time in proportion.
-		asb := *sb
-		asb.CPUSeconds = max(sb.CPUSeconds, secs*threads*6+300)
-		sb := &asb
-		script := `ffmpeg -nostdin -hide_banner -loglevel error -t "$1" -i /in/f -vn -ar 16000 -ac 1 -c:a pcm_s16le -f wav /tmp/a.wav || exit 1
-exec "$2" -m "$3" -f /tmp/a.wav -t "$4" -l auto -nt -np`
-		out, trunc, err := sb.Run(ctx, path, time.Duration(secs)*8*time.Second+2*time.Minute, nil,
-			"sh", "-c", script, "sh", strconv.Itoa(secs), c.WhisperBin, c.WhisperModel, strconv.Itoa(threads))
-		if err != nil {
-			return Result{}, err
-		}
-		return Result{Text: whisperText(string(out)), Extractor: "whisper", Note: note(trunc)}, nil
+	case KindAudio, KindVideo:
+		return Transcribe(ctx, c, kind, path, Progress{}, nil)
 	case KindOffice, KindText, KindHTML:
 		if sb.Helper == "" {
 			return Result{}, fmt.Errorf("no helper binary")

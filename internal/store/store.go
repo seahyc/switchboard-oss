@@ -332,6 +332,9 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(mediaTextSchema); err != nil {
 		return fmt.Errorf("migrate media text: %w", err)
 	}
+	if err := s.addMissingColumns("media_text", map[string]string{"requeue": "INTEGER NOT NULL DEFAULT 0"}); err != nil {
+		return err
+	}
 	if err := s.migrateGrepIndex(); err != nil {
 		return fmt.Errorf("migrate grep index: %w", err)
 	}

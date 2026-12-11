@@ -14,11 +14,12 @@ attachment.
 | Word, Excel, PowerPoint, OpenDocument, EPUB | the XML inside the zip, in Go | none |
 | text, CSV, Markdown, HTML | read directly; HTML without scripts and styles | none |
 | images | OCR, keeping words recognised with confidence ≥ `-extract-ocr-min-conf`; a photo without writing yields nothing | `tesseract` with `-extract-ocr-langs` |
-| voice notes and audio | the first `-extract-audio-max-seconds`, transcribed | `ffmpeg` + whisper.cpp (`-extract-tools`) |
+| voice notes and audio | the whole recording (up to `-extract-audio-max-seconds`, 4 h by default), transcribed in chunks of `-extract-chunk-seconds` | `ffmpeg` + whisper.cpp (`-extract-tools`) |
+| videos | the sound track, transcribed the same way, and on-screen text in `-extract-video-frames` frames (OCR) | `ffmpeg`, whisper.cpp, `tesseract` |
 | linked Google Docs, Sheets (first sheet), Slides, Drive files | exported as text with a connected Drive account that can read them | the gdrive connector |
 | linked Lark docs and wiki pages | the document's plain text, with the user's Lark token | the lark connector |
 
-Videos, stickers and archives are not read. The kind of a file is decided from
+Stickers and archives are not read. The kind of a file is decided from
 its first bytes, not from the name or type the sender declared.
 
 ## Files are hostile
@@ -59,14 +60,27 @@ other message content.
 
 ## Pacing and backpressure
 
-One file at a time, newest message first:
+Two queues, each one file at a time, newest message first.
 
-1. attachments already stored, as they arrive, at most `-extract-rate-per-min`
-2. then, at most `-extract-evicted-per-hour`, attachments of chats ranked
-   important whose bytes were evicted before they were read: they are fetched
-   again and read
-3. then, at most `-extract-links-per-hour`, documents linked from messages, new
-   links first and then further back through history
+Recordings (voice notes, audio, video) have a queue of their own, because a
+long one takes a while. Each chunk of `-extract-chunk-seconds` is cut and
+transcribed in its own sandboxed run, so the CPU and memory limits hold per
+chunk. The text so far is saved after each chunk (`media_text_progress`), and
+a restart resumes where it stopped. `extract-status` shows the recording in
+progress and its offset. Recordings up to `-extract-max-recording-mb` are read.
+
+Everything else shares the other queue:
+
+- at most `-extract-evicted-per-hour` attachments of chats ranked important
+  whose bytes were evicted before they were read: they are fetched again and read
+- at most `-extract-links-per-hour` documents linked from messages, new links
+  first and then further back through history
+- in between, attachments already stored, as they arrive and then the backlog,
+  at most `-extract-rate-per-min`
+
+The first two keep their own clocks, so a long backlog does not starve them.
+Recordings that an earlier version read only in part, or skipped as videos,
+are read again once; their old text stays searchable until it is replaced.
 
 The worker pauses while less than `-extract-min-mem-mb` of memory is available,
 under memory pressure, or while the load average per CPU is above
