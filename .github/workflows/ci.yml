@@ -17,10 +17,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # the commit-email check reads the pull request's commits
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
+      # The repository is public: a commit must not carry a personal or work
+      # address. Only GitHub noreply addresses are accepted.
+      - name: Commit emails are GitHub noreply addresses
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          bad="$(git log --format='%h %ae%n%h %ce' "$BASE..$HEAD" | grep -vE ' ([^ ]+@users\.noreply\.github\.com|noreply@github\.com)$' || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::commits with a non-noreply author or committer email (set git config user.email to your GitHub noreply address and amend):"
+            echo "$bad" | cut -d' ' -f1 | sort -u
+            exit 1
+          fi
       - run: go test ./...
       - run: go vet ./...
       - name: Known vulnerabilities in Go dependencies and the toolchain
