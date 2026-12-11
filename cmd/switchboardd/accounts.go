@@ -12,6 +12,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
+	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/telegram"
 	"github.com/seahyc/switchboard-oss/internal/connectors/whatsapp"
 	"github.com/seahyc/switchboard-oss/internal/daemon"
@@ -33,6 +34,7 @@ type legacyInstances struct {
 	tgAppHash string
 	tgSession string
 	waDB      string
+	larkmail  string // the address the -larkmail instance reads, "" when off
 }
 
 func hasFold(list []string, s string) bool {
@@ -165,6 +167,39 @@ func registerAccounts(ctx context.Context, d *daemon.Daemon, accs []accounts.Acc
 			d.RegisterAs(a.ID, wa)
 			log.Info("registered connector instance", "instance", a.ID, "platform", "whatsapp")
 		}
+	}
+	// A Lark Mail mailbox reads with its Lark app's user token: the app's
+	// instance above, or one started for the token alone.
+	for _, a := range accs {
+		if a.Platform != "larkmail" {
+			continue
+		}
+		if strings.EqualFold(legacy.larkmail, a.Address()) {
+			log.Warn("account is already read by the -larkmail instance — skipping", "instance", a.ID)
+			continue
+		}
+		lk, ok := larkApps[a.ConfigDir]
+		if !ok {
+			var err error
+			if lk, err = lark.New(a.ConfigDir); err != nil {
+				log.Error("larkmail instance: lark app init failed — skipping", "instance", a.ID, "err", err)
+				continue
+			}
+			larkApps[a.ConfigDir] = lk
+		}
+		lm, err := larkmail.New(larkmail.Config{
+			Token:     lk.UserAccessToken,
+			Account:   a.Address(),
+			Folders:   a.Folders,
+			StatePath: a.StatePath(stateDir),
+			Logger:    log,
+		})
+		if err != nil {
+			log.Error("larkmail instance init failed — skipping", "instance", a.ID, "err", err)
+			continue
+		}
+		d.RegisterAs(a.ID, lm)
+		log.Info("registered connector instance", "instance", a.ID, "platform", "larkmail", "owner", a.IsOwner())
 	}
 	// A Lark app's bot reads through its app's instance.
 	for _, a := range accs {

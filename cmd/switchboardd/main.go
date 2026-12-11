@@ -544,6 +544,9 @@ func main() {
 		}
 		legacy := legacyInstances{larkDir: *larkDir, lark: legacyLark, gdrivePoll: *gdrivePoll,
 			tgAppID: *tgAppID, tgAppHash: *tgAppHash, tgSession: *tgSession, waDB: *waDB}
+		if *larkMailOn && legacyLark != nil {
+			legacy.larkmail = *larkMailAcct
+		}
 		if *gmailOn {
 			legacy.gmail = splitNonEmpty(*gmailAccts)
 			legacy.gmailAll = len(legacy.gmail) == 0

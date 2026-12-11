@@ -195,6 +195,7 @@ type fakeAPI struct {
 	folders  map[string][][]string // folder -> pages of ids (newest first)
 	messages map[string]map[string]any
 	fail429  int // remaining 429 responses
+	failRate int // remaining Lark rate-limit (code 99991400) responses
 	lastAuth string
 	getCount map[string]int
 }
@@ -210,6 +211,12 @@ func (f *fakeAPI) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	p := strings.TrimPrefix(r.URL.Path, "/base")
 	w.Header().Set("Content-Type", "application/json")
+	if f.failRate > 0 {
+		f.failRate--
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"code": 99991400, "msg": "request trigger frequency limit"})
+		return
+	}
 	if p == "/messages" {
 		pages := f.folders[r.URL.Query().Get("folder_id")]
 		idx := 0
@@ -251,6 +258,7 @@ func newConn(t *testing.T, base string, folders []string) *Connector {
 		Folders:      folders,
 		PollInterval: 20 * time.Millisecond,
 		BaseURL:      base,
+		MinInterval:  -1,
 	})
 	if err != nil {
 		t.Fatal(err)

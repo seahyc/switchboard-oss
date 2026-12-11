@@ -24,11 +24,25 @@ func TestParse(t *testing.T) {
 	if got := accs[0].StatePath("/s"); got != "/s/gmail-bot@example.com.json" {
 		t.Fatalf("state = %s", got)
 	}
+	mail, err := Parse([]byte(`{"accounts":[{"id":"larkmail:Me@Work.example","platform":"larkmail","config_dir":"/p/lark/","folders":["INBOX"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := mail[0]; m.ID != "larkmail:me@work.example" || m.ConfigDir != "/p/lark" || !m.IsOwner() ||
+		m.StatePath("/s") != "/s/larkmail-me@work.example.json" {
+		t.Fatalf("larkmail = %+v", m)
+	}
 	for name, bad := range map[string]string{
 		"telegram creds":   `{"accounts":[{"id":"telegram:2","platform":"telegram","credentials_file":"/x"}]}`,
 		"whatsapp id":      `{"accounts":[{"id":"wa:2","platform":"whatsapp"}]}`,
 		"relative session": `{"accounts":[{"id":"whatsapp:2","platform":"whatsapp","state_file":"wa.db"}]}`,
 		"telegram bot":     `{"accounts":[{"id":"telegram:2","platform":"telegram","kind":"bot"}]}`,
+		"larkmail id":      `{"accounts":[{"id":"larkmail:me","platform":"larkmail","config_dir":"/a"}]}`,
+		"larkmail no dir":  `{"accounts":[{"id":"larkmail:a@b","platform":"larkmail"}]}`,
+		"larkmail creds":   `{"accounts":[{"id":"larkmail:a@b","platform":"larkmail","config_dir":"/a","credentials_file":"/x"}]}`,
+		"larkmail bot":     `{"accounts":[{"id":"larkmail:a@b","platform":"larkmail","kind":"bot","config_dir":"/a"}]}`,
+		"folders on gmail": `{"accounts":[{"id":"gmail:a@b","platform":"gmail","keyring":true,"folders":["INBOX"]}]}`,
+		"folders on lark":  `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"/a","folders":["INBOX"]}]}`,
 		"dup":              `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"/a"},{"id":"lark:a","platform":"lark","config_dir":"/b"}]}`,
 		"gmail id":         `{"accounts":[{"id":"gmail:nobody","platform":"gmail","credentials_file":"/x"}]}`,
 		"no creds":         `{"accounts":[{"id":"gmail:a@b","platform":"gmail"}]}`,

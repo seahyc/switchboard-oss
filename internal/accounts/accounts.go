@@ -13,13 +13,16 @@
 //	  {"id": "lark:me",  "platform": "lark", "kind": "user", "config_dir": "/private/lark-app"},
 //	  {"id": "lark:bot", "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"},
 //	  {"id": "telegram:work", "platform": "telegram", "state_file": "/private/telegram-work.session"},
-//	  {"id": "whatsapp:work", "platform": "whatsapp", "state_file": "/private/whatsapp-work.db"}
+//	  {"id": "whatsapp:work", "platform": "whatsapp", "state_file": "/private/whatsapp-work.db"},
+//	  {"id": "larkmail:me@work.example", "platform": "larkmail", "config_dir": "/private/lark-app"}
 //	]}
 //
 // For Gmail and Drive the id is the account id, "<platform>:<address>". A Lark
 // app is one instance that reads as its user and, when a "kind": "bot" entry
 // names the same config_dir, as its bot; their account ids (lark:<open_id>) are
-// learnt at connect and shown by GET /connectors. owner is false for an account
+// learnt at connect and shown by GET /connectors. A Lark Mail mailbox
+// (larkmail:<address>) reads with the user token of the Lark app in its
+// config_dir, read-only, and keeps its cursor in its state file. owner is false for an account
 // that is not the user's own (a bot's mailbox): it never counts as the user.
 //
 // Telegram and WhatsApp count some ids per account, so a further account there
@@ -57,7 +60,8 @@ type Account struct {
 	KeyringPath     string   `json:"keyring_path,omitempty"`     // gmail: default the connector's
 	StateFile       string   `json:"state_file,omitempty"`       // gmail, gdrive: cursor file (default <state dir>/<platform>-<address>.json); telegram, whatsapp: the session
 	Files           []string `json:"files,omitempty"`            // gdrive: file ids always watched
-	ConfigDir       string   `json:"config_dir,omitempty"`       // lark: the app's config dir
+	ConfigDir       string   `json:"config_dir,omitempty"`       // lark, larkmail: the app's config dir
+	Folders         []string `json:"folders,omitempty"`          // larkmail: default INBOX and SENT
 
 	// Sending as the account (POST /accounts/<account>/send…, for a subscriber
 	// whose send_as lists it): only a bot (kind bot) or an account that is not
@@ -97,7 +101,7 @@ func (a Account) IsOwner() bool {
 	return a.Owner == nil || *a.Owner
 }
 
-// Address is the part of a Gmail or Drive id after the platform.
+// Address is the part of a Gmail, Drive or Lark Mail id after the platform.
 func (a Account) Address() string {
 	_, addr, _ := strings.Cut(a.ID, ":")
 	return addr
@@ -156,15 +160,30 @@ func Parse(b []byte) ([]Account, error) {
 			if a.ConfigDir != "" {
 				return nil, fmt.Errorf("%s: config_dir is for lark", where)
 			}
+			if len(a.Folders) > 0 {
+				return nil, fmt.Errorf("%s: folders is for larkmail", where)
+			}
 			if a.Platform == "gmail" && len(a.Files) > 0 {
 				return nil, fmt.Errorf("%s: files is for gdrive", where)
+			}
+		case "larkmail":
+			if !strings.HasPrefix(a.ID, "larkmail:") || !strings.Contains(a.Address(), "@") {
+				return nil, fmt.Errorf("%s: id must be larkmail:<address>", where)
+			}
+			a.ID = "larkmail:" + strings.ToLower(a.Address())
+			if a.ConfigDir == "" || !filepath.IsAbs(a.ConfigDir) {
+				return nil, fmt.Errorf("%s: larkmail needs the absolute config_dir of the Lark app whose user token reads it", where)
+			}
+			a.ConfigDir = filepath.Clean(a.ConfigDir)
+			if a.CredentialsFile != "" || a.Keyring || len(a.Files) > 0 || a.AllowFile != "" || a.RatePerMinute != nil || a.RatePerDay != nil {
+				return nil, fmt.Errorf("%s: larkmail takes config_dir, state_file and folders (it is read-only)", where)
 			}
 		case "lark":
 			if a.ConfigDir == "" || !filepath.IsAbs(a.ConfigDir) {
 				return nil, fmt.Errorf("%s: lark needs an absolute config_dir", where)
 			}
 			a.ConfigDir = filepath.Clean(a.ConfigDir)
-			if a.CredentialsFile != "" || a.Keyring || a.StateFile != "" || len(a.Files) > 0 {
+			if a.CredentialsFile != "" || a.Keyring || a.StateFile != "" || len(a.Files) > 0 || len(a.Folders) > 0 {
 				return nil, fmt.Errorf("%s: lark takes only config_dir", where)
 			}
 			if a.Kind == KindUser {
@@ -180,7 +199,7 @@ func Parse(b []byte) ([]Account, error) {
 			if a.StateFile != "" && !filepath.IsAbs(a.StateFile) {
 				return nil, fmt.Errorf("%s: state_file must be absolute", where)
 			}
-			if a.CredentialsFile != "" || a.Keyring || a.ConfigDir != "" || len(a.Files) > 0 {
+			if a.CredentialsFile != "" || a.Keyring || a.ConfigDir != "" || len(a.Files) > 0 || len(a.Folders) > 0 {
 				return nil, fmt.Errorf("%s: %s takes only state_file (its session)", where, a.Platform)
 			}
 		default:
