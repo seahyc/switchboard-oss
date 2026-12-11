@@ -9,9 +9,11 @@
 // and React are unsupported).
 //
 // Connect polls each configured folder (the API has no push): list page 1,
-// fetch ids not yet seen in an in-memory bounded set, emit them as live. The
-// caller supplies a token func (the daemon passes the Lark connector's
-// UserAccessToken) so no second refresh token is held here.
+// fetch ids not yet seen, emit them as live. The ids already read are the
+// cursor: with a StatePath they survive a restart, so catch-up pages back only
+// to the first id it already knows and refetches nothing. The caller supplies
+// a token func (the daemon passes the Lark connector's UserAccessToken) so no
+// second refresh token is held here; the connector only reads (list and get).
 //
 // Privacy: logs carry ids and counts only, never subjects/bodies/addresses.
 package larkmail
@@ -40,14 +42,21 @@ const (
 
 	defaultPollInterval = 60 * time.Second
 	pageSize            = 20
-	maxLivePages        = 5
+	maxLivePages        = 5  // without a cursor: how far the first poll reaches back
+	maxCatchupPages     = 50 // with a cursor: how far a poll may page to reach it
+	cursorPerFolder     = 1000
 	maxBackfillPages    = 50
 	seenCap             = 20000
 	maxAttempts         = 4
 )
 
-// retryBase is the first backoff delay for 429/5xx (a var so tests can shrink it).
+// retryBase is the first backoff delay for 429/5xx and Lark's rate-limit codes
+// (a var so tests can shrink it).
 var retryBase = 1 * time.Second
+
+// rateLimitCodes are Lark API codes that mean "too many requests, try later":
+// retried with backoff like an HTTP 429.
+var rateLimitCodes = map[int]bool{99991400: true} // "request trigger frequency limit"
 
 // Config configures the Lark Mail connector.
 type Config struct {
@@ -57,7 +66,13 @@ type Config struct {
 	PollInterval time.Duration                         // default 60s
 	HTTPClient   *http.Client
 	BaseURL      string // default DefaultBaseURL; overridable for tests
-	Logger       *slog.Logger
+	// StatePath is the cursor file: the message ids already read per folder.
+	// "" keeps the cursor in memory only (a restart rereads the newest pages).
+	StatePath string
+	// MinInterval spaces API requests so catch-up stays under Lark's rate
+	// limit. Default 100ms; negative disables.
+	MinInterval time.Duration
+	Logger      *slog.Logger
 }
 
 // Connector is the Lark Mail implementation of connectors.Connector.
@@ -67,6 +82,10 @@ type Connector struct {
 	http *http.Client
 	now  func() time.Time
 	seen *seenSet
+	cur  *cursor
+
+	paceMu   sync.Mutex
+	lastCall time.Time
 
 	mu        sync.Mutex
 	connected bool
@@ -97,13 +116,50 @@ func New(cfg Config) (*Connector, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Connector{
+	if cfg.MinInterval == 0 {
+		cfg.MinInterval = 100 * time.Millisecond
+	}
+	cur, err := loadCursor(cfg.StatePath)
+	if err != nil {
+		return nil, err
+	}
+	c := &Connector{
 		cfg:  cfg,
 		log:  cfg.Logger,
 		http: cfg.HTTPClient,
 		now:  time.Now,
 		seen: newSeenSet(seenCap),
-	}, nil
+		cur:  cur,
+	}
+	for _, ids := range cur.Folders {
+		for i := len(ids) - 1; i >= 0; i-- {
+			c.seen.add(ids[i])
+		}
+	}
+	return c, nil
+}
+
+// pace waits until MinInterval has passed since the last request.
+func (c *Connector) pace(ctx context.Context) error {
+	if c.cfg.MinInterval <= 0 {
+		return nil
+	}
+	c.paceMu.Lock()
+	wait := time.Until(c.lastCall.Add(c.cfg.MinInterval))
+	if wait < 0 {
+		wait = 0
+	}
+	c.lastCall = time.Now().Add(wait)
+	c.paceMu.Unlock()
+	if wait == 0 {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(wait):
+		return nil
+	}
 }
 
 // Name implements connectors.Connector.
@@ -143,6 +199,9 @@ func (c *Connector) get(ctx context.Context, path string, q url.Values) (json.Ra
 			}
 			delay *= 2
 		}
+		if err := c.pace(ctx); err != nil {
+			return nil, err
+		}
 		tok, err := c.cfg.Token(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("larkmail: token: %w", err)
@@ -180,6 +239,10 @@ func (c *Connector) get(ctx context.Context, path string, q url.Values) (json.Ra
 		}
 		if err := json.Unmarshal(body, &env); err != nil {
 			return nil, &apiError{HTTP: resp.StatusCode, Msg: "undecodable response"}
+		}
+		if rateLimitCodes[env.Code] {
+			lastErr = &apiError{HTTP: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+			continue
 		}
 		if env.Code != 0 {
 			return nil, &apiError{HTTP: resp.StatusCode, Code: env.Code, Msg: env.Msg}
@@ -277,10 +340,26 @@ func (c *Connector) Connect(ctx context.Context, out chan<- event.Message) error
 }
 
 // pollFolder lists page 1 and emits unseen messages (oldest first within a
-// page). While every id on a page was unseen it follows page_token (max 5).
+// page). While every id on a page was unseen it follows page_token: up to
+// maxCatchupPages when the folder has a cursor (to reach the last id read),
+// maxLivePages on a first run (Backfill reaches further back). The ids read
+// become the folder's cursor.
 func (c *Connector) pollFolder(ctx context.Context, folder string, out chan<- event.Message) error {
+	limit := maxLivePages
+	if c.cur.has(folder) {
+		limit = maxCatchupPages
+	}
+	var read []string // ids of this poll, newest first
+	defer func() {
+		if len(read) == 0 && c.cur.has(folder) {
+			return
+		}
+		if err := c.cur.record(folder, read); err != nil {
+			c.log.Warn("larkmail: cursor save failed", "folder", folder, "err", err)
+		}
+	}()
 	token := ""
-	for page := 0; page < maxLivePages; page++ {
+	for page := 0; page < limit; page++ {
 		lp, err := c.listPage(ctx, folder, pageSize, token)
 		if err != nil {
 			return err
@@ -292,6 +371,7 @@ func (c *Connector) pollFolder(ctx context.Context, folder string, out chan<- ev
 			}
 		}
 		emitted := 0
+		var done []string
 		for i := len(unseen) - 1; i >= 0; i-- { // list is newest-first
 			id := unseen[i]
 			m, ok, err := c.fetch(ctx, id, event.SourceLive)
@@ -302,15 +382,16 @@ func (c *Connector) pollFolder(ctx context.Context, folder string, out chan<- ev
 				c.log.Warn("larkmail: fetch failed; will retry", "folder", folder, "id", id, "err", err)
 				continue // not marked seen: retried next poll
 			}
-			c.seen.add(id)
-			if !ok {
-				continue
-			}
-			if !c.emit(ctx, out, m) {
+			if ok && !c.emit(ctx, out, m) {
 				return ctx.Err()
 			}
-			emitted++
+			c.seen.add(id)
+			done = append([]string{id}, done...)
+			if ok {
+				emitted++
+			}
 		}
+		read = append(read, done...)
 		if len(unseen) > 0 {
 			c.log.Debug("larkmail: polled", "folder", folder, "page", page, "listed", len(lp.IDs), "emitted", emitted)
 		}

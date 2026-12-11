@@ -19,21 +19,23 @@ private `-accounts-file` (0600):
   {"id": "lark:other-tenant", "platform": "lark", "kind": "user", "config_dir": "/private/lark-other"},
   {"id": "lark:bot",          "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"},
   {"id": "telegram:work",     "platform": "telegram", "state_file": "/private/telegram-work.session"},
-  {"id": "whatsapp:work",     "platform": "whatsapp", "state_file": "/private/whatsapp-work.db"}
+  {"id": "whatsapp:work",     "platform": "whatsapp", "state_file": "/private/whatsapp-work.db"},
+  {"id": "larkmail:me@work.example", "platform": "larkmail", "config_dir": "/private/lark-app"}
 ]}
 ```
 
 | field | meaning |
 |---|---|
-| `id` | the instance name; for Gmail and Drive the account id, `<platform>:<address>` |
-| `platform` | `gmail`, `gdrive`, `lark`, `telegram` or `whatsapp` |
+| `id` | the instance name; for Gmail, Drive and Lark Mail the account id, `<platform>:<address>` |
+| `platform` | `gmail`, `gdrive`, `lark`, `larkmail`, `telegram` or `whatsapp` |
 | `kind` | `user` (default) or `bot` (a Lark app's bot) |
 | `owner` | `false` for an account that is not yours (a bot's mailbox). It never counts as you: its address is not one of your ids, mentions of it are not your mentions, and `is_self` on its messages still means *you* sent it |
 | `credentials_file` | Gmail and Drive: an `authorized_user` file or a list of account records |
 | `keyring` | Gmail: use the keyrings.alt store instead (`keyring_path` to override its location) |
-| `state_file` | Gmail and Drive: the cursor file (default `~/.switchboard/<platform>-<address>.json`). Telegram: the session file (default `~/.switchboard/telegram-<name>.session`). WhatsApp: the session database (default `~/.switchboard/whatsapp-<name>.db`) |
+| `state_file` | Gmail, Drive and Lark Mail: the cursor file (default `~/.switchboard/<platform>-<address>.json`). Telegram: the session file (default `~/.switchboard/telegram-<name>.session`). WhatsApp: the session database (default `~/.switchboard/whatsapp-<name>.db`) |
 | `files` | Drive: file ids this account always watches |
-| `config_dir` | Lark: the app's config directory |
+| `config_dir` | Lark: the app's config directory. Lark Mail: the config directory of the Lark app whose user token reads the mailbox |
+| `folders` | Lark Mail: the folders read (default `INBOX` and `SENT`) |
 | `allow_file` | An account a bot sends as (kind `bot`, or `owner: false`): for a bot, the people it serves (`<platform>:<user id>` per line, as `-bot-allow-file`, which applies when this is absent); for any other account, the chat ids it may write in (required to send at all) |
 | `rate_per_min`, `rate_per_day` | That account's send caps (default 30 and 1000; 0 = no cap) |
 
@@ -78,6 +80,22 @@ instance. A bot writes in a direct chat where someone it serves wrote to it in
 the last two weeks, or a group where one of them addressed it within
 `-bot-group-window`, judged from its own account's feed. What a bot sends is
 filed under its account. `/bot/*` stays as the alias for the first app's bot.
+
+## Lark Mail
+
+A `larkmail:<address>` entry reads that mailbox with the user token of the Lark
+app in `config_dir` (the same token the app's `lark` instance holds; if no
+instance runs that app, one is started for the token alone). It only lists and
+reads messages, so the token needs mail read permission and nothing more. Lark
+Mail's list has no change token, so the cursor is the message ids already read,
+per folder, in `state_file`: a restart refetches nothing, and after a gap a
+poll pages back (up to 50 pages of 20) until it meets an id it knows. A first
+run reads the newest 5 pages per folder; `POST /backfill` reaches further.
+Requests are spaced and Lark's rate-limit answers are retried with backoff.
+Event ids are `larkmail:<Message-ID>`, the same as the `-larkmail` flag's, so
+moving a mailbox from the flag to the accounts file keeps its history and
+duplicates nothing; while the flag reads the same address, the entry is
+skipped.
 
 ## Telegram and WhatsApp
 
