@@ -47,6 +47,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
     text,
     tokenize = 'unicode61'
 );
+-- Text read so far from a long recording, so a restart resumes where it was.
+CREATE TABLE IF NOT EXISTS media_text_progress (
+    id         TEXT PRIMARY KEY,
+    chat_id    TEXT NOT NULL,
+    offset_s   INTEGER NOT NULL,
+    text       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 `
 
 // Extraction outcomes.
@@ -136,9 +144,14 @@ func (s *Store) SaveMediaText(ctx context.Context, t MediaText) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM media_trgm WHERE rowid=?`, rid); err != nil {
 			return fmt.Errorf("media trigram delete: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE media_text SET source=?, event_id=?, chat_id=?, platform=?, name=?, ref=?, msg_ts=?, hash=?, status=?, extractor=?, text=?, chars=?, err=?, attempts=?, updated_at=? WHERE rid=?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE media_text SET source=?, event_id=?, chat_id=?, platform=?, name=?, ref=?, msg_ts=?, hash=?, status=?, extractor=?, text=?, chars=?, err=?, attempts=?, updated_at=?, requeue=0 WHERE rid=?`,
 			t.Source, t.EventID, t.ChatID, t.Platform, t.Name, t.Ref, ts, t.Hash, t.Status, t.Extractor, t.Text, chars, t.Err, attempts, now, rid); err != nil {
 			return fmt.Errorf("media text update: %w", err)
+		}
+	}
+	if t.Status != TextFailed {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM media_text_progress WHERE id=?`, t.ID); err != nil {
+			return fmt.Errorf("media text progress: %w", err)
 		}
 	}
 	if t.Status == TextDone {
@@ -159,7 +172,7 @@ func (s *Store) MediaTextByHash(ctx context.Context, hash string) (status, extra
 		return "", "", "", false, nil
 	}
 	err = s.roDB.QueryRowContext(ctx,
-		`SELECT status, extractor, text FROM media_text WHERE hash=? AND status IN ('done','empty') ORDER BY rid LIMIT 1`, hash).
+		`SELECT status, extractor, text FROM media_text WHERE hash=? AND status IN ('done','empty') AND requeue=0 ORDER BY rid LIMIT 1`, hash).
 		Scan(&status, &extractor, &text)
 	if err == sql.ErrNoRows {
 		return "", "", "", false, nil
@@ -202,31 +215,54 @@ func (s *Store) MediaTextByID(ctx context.Context, id string) (MediaTextRow, boo
 	return r, true, nil
 }
 
+// CandidateQuery selects which attachments MediaTextCandidates lists.
+type CandidateQuery struct {
+	// Evicted lists attachments whose bytes were evicted before they were read,
+	// limited to chats ranked important; reading them means fetching them
+	// again, so the caller paces that separately. Otherwise stored ones.
+	Evicted bool
+	// Types limits to these attachment types (any when empty).
+	Types []string
+	// AV limits to recordings (voice, audio, video) when > 0 and leaves them
+	// out when < 0: they take long, so they have a queue of their own.
+	AV int
+	// RetryAfter is how long a failure waits before it is tried again.
+	RetryAfter time.Duration
+	Limit      int
+}
+
+// avClause matches attachments that are recordings.
+const avClause = `(m.type IN ('voice','audio','video') OR m.mime LIKE 'audio/%' OR m.mime LIKE 'video/%')`
+
 // MediaTextCandidates lists attachments to extract, newest message first:
-// stored attachments with no result yet, and failures due a retry. With
-// evicted, it lists instead attachments whose bytes were evicted before they
-// were read, limited to chats ranked important and to the given types; reading
-// them means fetching them again, so the caller paces that separately.
-func (s *Store) MediaTextCandidates(ctx context.Context, evicted bool, types []string, retryAfter time.Duration, limit int) ([]MediaRow, error) {
+// attachments with no result yet, results marked to be read again, and
+// failures due a retry.
+func (s *Store) MediaTextCandidates(ctx context.Context, cq CandidateQuery) ([]MediaRow, error) {
+	limit := cq.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-	retryBefore := time.Now().Add(-retryAfter).UTC().Format(time.RFC3339Nano)
+	retryBefore := time.Now().Add(-cq.RetryAfter).UTC().Format(time.RFC3339Nano)
 	q := `SELECT m.id, m.event_id, m.chat_id, m.platform, m.idx, m.type, m.mime, m.name, m.fetch_ref, m.msg_ts, m.hash, m.size, m.stored, m.status
 		FROM media m LEFT JOIN media_text t ON t.id = m.id
 		WHERE m.status = ?
-		  AND (t.id IS NULL OR (t.status = 'failed' AND t.attempts < ? AND t.updated_at < ?))`
-	status := MediaStored
-	args := []any{status, MaxExtractAttempts, retryBefore}
-	if evicted {
+		  AND (t.id IS NULL OR t.requeue = 1 OR (t.status = 'failed' AND t.attempts < ? AND t.updated_at < ?))`
+	args := []any{MediaStored, MaxExtractAttempts, retryBefore}
+	if cq.Evicted {
 		args[0] = MediaEvicted
 		q += ` AND m.chat_id IN (SELECT chat_id FROM chats WHERE importance = 'important' OR importance_override = 'important')`
 	}
-	if len(types) > 0 {
-		q += ` AND m.type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(types)), ",") + `)`
-		for _, t := range types {
+	if len(cq.Types) > 0 {
+		q += ` AND m.type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(cq.Types)), ",") + `)`
+		for _, t := range cq.Types {
 			args = append(args, t)
 		}
+	}
+	switch {
+	case cq.AV > 0:
+		q += ` AND ` + avClause
+	case cq.AV < 0:
+		q += ` AND NOT ` + avClause
 	}
 	q += ` ORDER BY m.msg_ts DESC LIMIT ?`
 	args = append(args, limit)
@@ -236,6 +272,42 @@ func (s *Store) MediaTextCandidates(ctx context.Context, evicted bool, types []s
 	}
 	defer rows.Close()
 	return scanMediaRows(rows)
+}
+
+// RequeueMediaText marks attachment results to be read again, once per key:
+// recordings transcribed when only their start was read, and recordings left
+// unsupported or too large before they could be read. Their text stays
+// searchable until the new result replaces it. It returns how many it marked.
+func (s *Store) RequeueMediaText(ctx context.Context, key string) (int64, error) {
+	meta := "media_text_requeue:" + key
+	if v, _ := s.GetMeta(ctx, meta); v != "" {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE media_text SET requeue=1 WHERE source='attachment' AND (
+		extractor LIKE 'whisper%'
+		OR (status='unsupported' AND err IN ('video','too large')))`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, s.SetMeta(ctx, meta, time.Now().UTC().Format(time.RFC3339))
+}
+
+// MediaTextProgress returns how far a long recording was read and the text so far.
+func (s *Store) MediaTextProgress(ctx context.Context, id string) (offset int, text string, ok bool, err error) {
+	err = s.roDB.QueryRowContext(ctx, `SELECT offset_s, text FROM media_text_progress WHERE id=?`, id).Scan(&offset, &text)
+	if err == sql.ErrNoRows {
+		return 0, "", false, nil
+	}
+	return offset, text, err == nil, err
+}
+
+// SaveMediaTextProgress records how far a long recording was read.
+func (s *Store) SaveMediaTextProgress(ctx context.Context, id, chatID string, offset int, text string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO media_text_progress(id, chat_id, offset_s, text, updated_at) VALUES (?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET offset_s=excluded.offset_s, text=excluded.text, updated_at=excluded.updated_at`,
+		id, chatID, offset, text, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 // LinkCandidate is a message that links a document whose text is not yet
@@ -486,6 +558,9 @@ func purgeMediaText(ctx context.Context, tx *sql.Tx, chatID string) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_trgm WHERE rowid IN (SELECT rid FROM media_text WHERE chat_id=?)`, chatID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_text_progress WHERE chat_id=?`, chatID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM media_text WHERE chat_id=?`, chatID)

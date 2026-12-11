@@ -51,6 +51,8 @@ type WorkerConfig struct {
 	LinksPerHour int
 	// MaxBytes skips larger files.
 	MaxBytes int64
+	// MaxRecordingBytes skips larger recordings (voice, audio, video).
+	MaxRecordingBytes int64
 	// MinMemAvailMB pauses while the machine has less memory available.
 	MinMemAvailMB int64
 	// MaxLoadPerCPU pauses while the 1-minute load average per CPU is higher.
@@ -70,8 +72,8 @@ type Worker struct {
 
 	mu     sync.Mutex
 	status Status
-	// one serialises extractions: the background loop and ExtractNow.
-	one sync.Mutex
+	// now serialises ExtractNow calls.
+	now sync.Mutex
 }
 
 // Status is what the worker is doing, for /extract/status.
@@ -85,6 +87,9 @@ type Status struct {
 	LinkCursor  time.Time `json:"link_cursor,omitempty"`
 	SandboxOK   bool      `json:"sandbox_ok"`
 	Transcribes bool      `json:"transcribes"`
+	// Recording is the recording being transcribed now, and how far it is.
+	Recording       string `json:"recording,omitempty"`
+	RecordingOffset int    `json:"recording_offset_s,omitempty"`
 }
 
 // NewWorker makes a worker. docs may be nil.
@@ -94,6 +99,9 @@ func NewWorker(st *store.Store, src MediaSource, docs DocFetcher, cfg WorkerConf
 	}
 	if cfg.MaxBytes <= 0 {
 		cfg.MaxBytes = 64 << 20
+	}
+	if cfg.MaxRecordingBytes <= 0 {
+		cfg.MaxRecordingBytes = 512 << 20
 	}
 	if cfg.RetryAfter <= 0 {
 		cfg.RetryAfter = time.Hour
@@ -134,6 +142,39 @@ func (w *Worker) Run(ctx context.Context) {
 	w.mu.Unlock()
 	w.log.Info("extract worker started", "rate_per_min", w.cfg.RatePerMin, "evicted_per_hour", w.cfg.EvictedPerHour,
 		"links_per_hour", w.cfg.LinksPerHour, "ocr", w.cfg.Extract.OCRLangs, "transcribe", w.status.Transcribes)
+	if w.status.Transcribes {
+		// Recordings used to be read only in part, and videos not at all.
+		if n, err := w.st.RequeueMediaText(ctx, "recordings-v1"); err != nil {
+			w.log.Warn("extract: requeue recordings", "err", err)
+		} else if n > 0 {
+			w.log.Info("extract: recordings queued to be read in full", "n", n)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); w.documents(ctx) }()
+	go func() { defer wg.Done(); w.recordings(ctx) }()
+	wg.Wait()
+}
+
+// waitForRoom sleeps while the machine is busy. It returns false when ctx ends.
+func (w *Worker) waitForRoom(ctx context.Context) bool {
+	for {
+		why := w.backpressure()
+		w.setPaused(why)
+		if why == "" {
+			return true
+		}
+		if !sleepCtx(ctx, time.Minute) {
+			return false
+		}
+	}
+}
+
+// documents is the queue for everything but recordings: stored attachments,
+// evicted attachments fetched again, and linked documents. The last two run
+// on their own clocks, so a long backlog of stored files does not starve them.
+func (w *Worker) documents(ctx context.Context) {
 	gap := time.Minute / time.Duration(w.cfg.RatePerMin)
 	evictedGap, linkGap := time.Duration(0), time.Duration(0)
 	if w.cfg.EvictedPerHour > 0 {
@@ -145,44 +186,28 @@ func (w *Worker) Run(ctx context.Context) {
 	var nextEvicted, nextLink time.Time
 	linkCursor := time.Time{} // walk messages with links newest first; restarts from the top when done
 	for {
-		if !sleepCtx(ctx, 0) {
+		if !sleepCtx(ctx, 0) || !w.waitForRoom(ctx) {
 			return
 		}
-		if why := w.backpressure(); why != "" {
-			w.setPaused(why)
-			if !sleepCtx(ctx, time.Minute) {
-				return
-			}
-			continue
-		}
-		w.setPaused("")
 		did := false
-		// 1. Stored attachments: new ones as they arrive, then the stored backlog.
-		rows, err := w.st.MediaTextCandidates(ctx, false, nil, w.cfg.RetryAfter, 1)
-		if err != nil {
-			w.log.Warn("extract: candidates", "err", err)
-		} else if len(rows) > 0 {
-			w.one.Lock()
-			w.attachment(ctx, rows[0])
-			w.one.Unlock()
-			did = true
-		}
-		// 2. Evicted attachments of important chats, fetched again, slowly.
-		if !did && evictedGap > 0 && time.Now().After(nextEvicted) {
-			rows, err := w.st.MediaTextCandidates(ctx, true, w.cfg.EvictedTypes, w.cfg.RetryAfter, 1)
-			if err != nil {
+		// Evicted attachments of important chats, fetched again, slowly.
+		if evictedGap > 0 && time.Now().After(nextEvicted) {
+			rows, err := w.st.MediaTextCandidates(ctx, store.CandidateQuery{Evicted: true, Types: w.cfg.EvictedTypes, RetryAfter: w.cfg.RetryAfter, Limit: 1})
+			switch {
+			case err != nil:
 				w.log.Warn("extract: evicted candidates", "err", err)
-			} else if len(rows) > 0 {
-				w.one.Lock()
+				nextEvicted = time.Now().Add(evictedGap)
+			case len(rows) > 0:
 				w.attachment(ctx, rows[0])
-				w.one.Unlock()
 				did = true
 				nextEvicted = time.Now().Add(evictedGap)
+			default:
+				nextEvicted = time.Now().Add(10 * time.Minute)
 			}
 		}
-		// 3. Documents linked from messages.
+		// Documents linked from messages: new links first, then one page
+		// further back in history.
 		if !did && linkGap > 0 && time.Now().After(nextLink) {
-			// New links first, then one page further back in history.
 			n, _ := w.links(ctx, time.Time{})
 			if n == 0 {
 				n, linkCursor = w.links(ctx, linkCursor)
@@ -190,11 +215,22 @@ func (w *Worker) Run(ctx context.Context) {
 			w.mu.Lock()
 			w.status.LinkCursor = linkCursor
 			w.mu.Unlock()
-			if n > 0 {
+			switch {
+			case n > 0:
 				did = true
 				nextLink = time.Now().Add(linkGap * time.Duration(n))
-			} else if linkCursor.IsZero() {
+			case linkCursor.IsZero():
 				nextLink = time.Now().Add(30 * time.Minute) // all done; look for new links later
+			}
+		}
+		// Stored attachments: new ones as they arrive, then the backlog.
+		if !did {
+			rows, err := w.st.MediaTextCandidates(ctx, store.CandidateQuery{AV: -1, RetryAfter: w.cfg.RetryAfter, Limit: 1})
+			if err != nil {
+				w.log.Warn("extract: candidates", "err", err)
+			} else if len(rows) > 0 {
+				w.attachment(ctx, rows[0])
+				did = true
 			}
 		}
 		wait := gap
@@ -207,17 +243,28 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
+// recordings is the queue for voice notes, audio and video, newest first. A
+// long recording takes a while, so it has its own queue and does not hold up
+// documents and photos.
+func (w *Worker) recordings(ctx context.Context) {
+	for {
+		if !sleepCtx(ctx, 0) || !w.waitForRoom(ctx) {
+			return
+		}
+		rows, err := w.st.MediaTextCandidates(ctx, store.CandidateQuery{AV: 1, RetryAfter: w.cfg.RetryAfter, Limit: 1})
+		wait := 5 * time.Second
+		switch {
+		case err != nil:
+			w.log.Warn("extract: recording candidates", "err", err)
+			wait = time.Minute
+		case len(rows) == 0:
+			wait = time.Minute
+		default:
+			w.attachment(ctx, rows[0])
+		}
+		if !sleepCtx(ctx, wait) {
+			return
+		}
 	}
 }
 
@@ -293,9 +340,9 @@ func (w *Worker) ExtractNow(ctx context.Context, id string) (store.MediaTextRow,
 	if !ok {
 		return store.MediaTextRow{}, fmt.Errorf("media %q not found", id)
 	}
-	w.one.Lock()
+	w.now.Lock()
 	w.attachment(ctx, row)
-	w.one.Unlock()
+	w.now.Unlock()
 	t, _, err := w.st.MediaTextByID(ctx, id)
 	return t, err
 }
@@ -323,11 +370,15 @@ func (w *Worker) attachment(ctx context.Context, row store.MediaRow) {
 		w.log.Info("extract: attachment", "id", row.ID, "status", status, "extractor", extractor, "chars", len([]rune(text)), "err", errText)
 	}
 	switch strings.ToLower(row.Type) {
-	case "sticker", "video", "carousel":
+	case "sticker", "carousel":
 		save(store.TextUnsupported, "", "", row.Type)
 		return
 	}
-	if row.Size > w.cfg.MaxBytes {
+	maxBytes := w.cfg.MaxBytes
+	if isRecording(row) {
+		maxBytes = max(maxBytes, w.cfg.MaxRecordingBytes)
+	}
+	if row.Size > maxBytes {
 		save(store.TextUnsupported, "", "", "too large")
 		return
 	}
@@ -339,7 +390,7 @@ func (w *Worker) attachment(ctx context.Context, row store.MediaRow) {
 	if st, err := os.Stat(path); err != nil {
 		save(store.TextFailed, "", "", "stat: "+short(err.Error()))
 		return
-	} else if st.Size() > w.cfg.MaxBytes {
+	} else if st.Size() > maxBytes {
 		save(store.TextUnsupported, "", "", "too large")
 		return
 	}
@@ -365,7 +416,12 @@ func (w *Worker) attachment(ctx context.Context, row store.MediaRow) {
 		save(store.TextUnsupported, "", "", "transcription not configured")
 		return
 	}
-	res, err := Extract(ctx, w.cfg.Extract, kind, path)
+	var res Result
+	if kind == KindAudio || kind == KindVideo {
+		res, err = w.transcribe(ctx, row, kind, path)
+	} else {
+		res, err = Extract(ctx, w.cfg.Extract, kind, path)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return // shutting down: leave it for next time
@@ -378,6 +434,38 @@ func (w *Worker) attachment(ctx context.Context, row store.MediaRow) {
 		extractor += " (" + res.Note + ")"
 	}
 	save(store.TextDone, extractor, res.Text, "")
+}
+
+// transcribe reads a recording, resuming from saved progress and saving
+// progress after each chunk.
+func (w *Worker) transcribe(ctx context.Context, row store.MediaRow, kind Kind, path string) (Result, error) {
+	from := Progress{}
+	if off, text, ok, err := w.st.MediaTextProgress(ctx, row.ID); err == nil && ok {
+		from = Progress{Offset: off, Text: text}
+		w.log.Info("extract: resuming recording", "id", row.ID, "offset_s", off)
+	}
+	w.setRecording(row.ID, from.Offset)
+	defer w.setRecording("", 0)
+	return Transcribe(ctx, w.cfg.Extract, kind, path, from, func(p Progress) error {
+		w.setRecording(row.ID, p.Offset)
+		return w.st.SaveMediaTextProgress(ctx, row.ID, row.ChatID, p.Offset, p.Text)
+	})
+}
+
+func (w *Worker) setRecording(id string, off int) {
+	w.mu.Lock()
+	w.status.Recording, w.status.RecordingOffset = id, off
+	w.mu.Unlock()
+}
+
+// isRecording reports whether an attachment is a voice note, audio or video.
+func isRecording(row store.MediaRow) bool {
+	switch strings.ToLower(row.Type) {
+	case "voice", "audio", "video":
+		return true
+	}
+	m := strings.ToLower(row.MIME)
+	return strings.HasPrefix(m, "audio/") || strings.HasPrefix(m, "video/")
 }
 
 func readHead(path string, n int) ([]byte, error) {
@@ -449,4 +537,18 @@ func (w *Worker) links(ctx context.Context, cursor time.Time) (int, time.Time) {
 		return fetched, time.Time{}
 	}
 	return fetched, cursor
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
