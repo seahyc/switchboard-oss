@@ -75,6 +75,9 @@ type Connector struct {
 	discovered map[string]chatRef
 	// botChatNames caches group names looked up for the bot inbox (bot.go).
 	botChatNames map[string]string
+	// botThreads caches whether a message belongs to a conversation with the
+	// bot (bot.go botInThread).
+	botThreads map[string]bool
 	// enricher is the memoized contact enricher (shared cache across the projector
 	// adapter and ChatMetadata so repeated open_ids are fetched once).
 	enricher *Enricher

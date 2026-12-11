@@ -156,3 +156,41 @@ func TestBotInboxAllowedSendersInGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestBotInboxThreadRepliesAreNeverRequests(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	type item struct {
+		ChatID   string `json:"chat_id"`
+		ChatType string `json:"chat_type"`
+		SenderID string `json:"sender_id"`
+		Via      string `json:"via,omitempty"`
+	}
+	for id, it := range map[string]item{
+		"lark:om_1": {"lark:oc_g", "group", "ou_me", "thread"},    // the owner continues a thread: served
+		"lark:om_2": {"lark:oc_g", "group", "ou_other", "thread"}, // someone else chats in that thread: not a request
+		"lark:om_3": {"lark:oc_g", "group", "ou_other", ""},       // someone else @mentions the bot: a request
+	} {
+		if _, err := s.AppendBotInbox(ctx, "lark", id, it, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, _, err := s.BotInbox(ctx, "lark", 0, 10, BotFrom{Senders: []string{"ou_me"}, Groups: true, Requests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range items {
+		var it struct {
+			SenderID string `json:"sender_id"`
+			Via      string `json:"via"`
+		}
+		_ = json.Unmarshal(e.Item, &it)
+		got[it.SenderID+"/"+it.Via] = e.Class
+	}
+	want := map[string]string{"ou_me/thread": "", "ou_other/": ClassNeedsApproval}
+	if len(got) != len(want) || got["ou_me/thread"] != "" || got["ou_other/"] != ClassNeedsApproval {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
