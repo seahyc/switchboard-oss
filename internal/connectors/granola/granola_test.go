@@ -273,22 +273,66 @@ func TestARefusedKeyNeedsAuth(t *testing.T) {
 	<-done
 }
 
+// backfillWith backfills one chat while a stand-in pipeline stores each message
+// (calls Stored with storeErr), as the daemon's does.
+func backfillWith(c *Connector, chatID string, storeErr error) ([]event.Message, error) {
+	out := make(chan event.Message, 100)
+	var msgs []event.Message
+	done := make(chan struct{})
+	go func() {
+		for m := range out {
+			msgs = append(msgs, m)
+			if m.Stored != nil {
+				m.Stored(storeErr)
+			}
+		}
+		close(done)
+	}()
+	err := c.Backfill(context.Background(), chatID, time.Time{}, out)
+	close(out)
+	<-done
+	return msgs, err
+}
+
 func TestBackfillOfOneMeeting(t *testing.T) {
 	_, c := setup(t, note("not_aaaaaaaaaaaaaa", "2026-12-01T10:00:00Z"))
-	out := make(chan event.Message, 10)
-	if err := c.Backfill(context.Background(), "granola:not_aaaaaaaaaaaaaa", time.Time{}, out); err != nil {
+	msgs, err := backfillWith(c, "granola:not_aaaaaaaaaaaaaa", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	close(out)
-	n := 0
-	for m := range out {
-		n++
+	for _, m := range msgs {
 		if m.Source != event.SourceBackfill {
 			t.Fatalf("source %q", m.Source)
 		}
 	}
-	if n != 3 {
-		t.Fatalf("%d messages", n)
+	if len(msgs) != 3 {
+		t.Fatalf("%d messages", len(msgs))
+	}
+}
+
+// A one-meeting backfill records the transcript as sent only once its turns are
+// stored, and that record survives a restart.
+func TestBackfillRecordsTheTranscriptOnlyOnceStored(t *testing.T) {
+	_, c := setup(t, note("not_aaaaaaaaaaaaaa", "2026-12-01T10:00:00Z"))
+	if _, err := backfillWith(c, "granola:not_aaaaaaaaaaaaaa", errors.New("disk full")); err == nil {
+		t.Fatal("a storing error must fail the backfill")
+	}
+	if sig := c.sentSig("not_aaaaaaaaaaaaaa"); sig != "" {
+		t.Fatalf("transcript recorded as sent before it was stored: %q", sig)
+	}
+	if _, err := backfillWith(c, "granola:not_aaaaaaaaaaaaaa", nil); err != nil {
+		t.Fatal(err)
+	}
+	sig := c.sentSig("not_aaaaaaaaaaaaaa")
+	if sig == "" {
+		t.Fatal("stored transcript not recorded")
+	}
+	again, err := New(c.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := again.sentSig("not_aaaaaaaaaaaaaa"); got != sig {
+		t.Fatalf("after restart the transcript record is %q, want %q", got, sig)
 	}
 }
 

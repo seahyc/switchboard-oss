@@ -391,6 +391,13 @@ func (c *Connector) markSeen(s NoteSummary, title, sig string) error {
 			c.state.Cursor = t.UTC().Format(time.RFC3339)
 		}
 	}
+	c.mu.Unlock()
+	return c.saveState()
+}
+
+// saveState writes the state file.
+func (c *Connector) saveState() error {
+	c.mu.Lock()
 	b, err := json.Marshal(c.state)
 	c.mu.Unlock()
 	if err != nil {
@@ -411,20 +418,22 @@ func (c *Connector) Backfill(ctx context.Context, chatID string, since time.Time
 			return err
 		}
 		msgs, sig := toMessages(n, event.SourceBackfill, c.cfg.Owner, c.sentSig(n.ID))
-		for _, m := range msgs {
-			select {
-			case out <- m:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		// The transcript counts as sent only once its turns are stored: otherwise
+		// a turn that failed to store would never be sent again, since later
+		// ticks emit only turns that differ from the recorded signature.
+		if err := connectors.EmitStored(ctx, out, msgs); err != nil {
+			return err
+		}
+		if sig == "" {
+			return nil
 		}
 		c.mu.Lock()
-		if c.state.Transcripts == nil {
+		if c.state.Transcripts == nil || len(c.state.Transcripts) > maxSeen {
 			c.state.Transcripts = map[string]string{}
 		}
 		c.state.Transcripts[n.ID] = sig
 		c.mu.Unlock()
-		return nil
+		return c.saveState()
 	}
 	if since.IsZero() {
 		since = time.Now().Add(-c.cfg.Lookback)
