@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
@@ -107,7 +108,7 @@ func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
 	platform := r.URL.Query().Get("platform")
 	since := parseTime(r.URL.Query().Get("since"))
 	limit := parseInt(r.URL.Query().Get("limit"), 100)
-	chats, err := s.be.Store().ListChats(r.Context(), platform, since, limit)
+	chats, err := s.be.Store().ListChatsScoped(r.Context(), platform, since, limit, principalOf(r).Scope)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -132,8 +133,14 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
 	if before.IsZero() {
 		before = parseTime(q.Get("until")) // alias
 	}
-	msgs, err := s.be.Store().ReadWindow(r.Context(), chatID,
-		store.ReadOpts{Since: since, Before: before, Limit: limit, Desc: desc})
+	opts := store.ReadOpts{Since: since, Before: before, Limit: limit, Desc: desc}
+	var msgs []event.Message
+	var err error
+	if scope := principalOf(r).Scope; scope != nil {
+		msgs, err = s.be.Store().ReadScoped(r.Context(), chatID, opts, scope)
+	} else {
+		msgs, err = s.be.Store().ReadWindow(r.Context(), chatID, opts)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -156,7 +163,19 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if ok && principalOf(r).Scope != nil {
+		shown, err := s.be.Store().ScopeMessages(r.Context(), []event.Message{m}, principalOf(r).Scope)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		ok = len(shown) == 1
+		if ok {
+			m = shown[0]
+		}
+	}
 	if !ok {
+		// Out of scope reads as absent: a subscriber learns nothing of other accounts.
 		writeErr(w, http.StatusNotFound, fmt.Errorf("message %q not found", id))
 		return
 	}
@@ -173,10 +192,26 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("q or person required"))
 		return
 	}
-	msgs, err := s.be.Search(r.Context(), query, q.Get("platform"), person, parseTime(q.Get("since")), parseInt(q.Get("limit"), 50))
+	limit := parseInt(q.Get("limit"), 50)
+	scope := principalOf(r).Scope
+	fetch := limit
+	if scope != nil {
+		// Matches are filtered after the search, so ask for more to fill the page.
+		fetch = min(max(limit, 1)*4, 1000)
+	}
+	msgs, err := s.be.Search(r.Context(), query, q.Get("platform"), person, parseTime(q.Get("since")), fetch)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if scope != nil {
+		if msgs, err = s.be.Store().ScopeMessages(r.Context(), msgs, scope); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if limit > 0 && len(msgs) > limit {
+			msgs = msgs[:limit]
+		}
 	}
 	s.writeMessages(w, r, msgs)
 }
@@ -1035,6 +1070,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch, cancel := s.hub.Subscribe()
 	defer cancel()
+	scope := principalOf(r).Scope
 
 	enc := json.NewEncoder(w)
 	flusher.Flush()
@@ -1045,6 +1081,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case m, ok := <-ch:
 			if !ok {
 				return
+			}
+			if !scope.Allows(m.Platform, m.ChatID, m.AccountID) {
+				// The live stream carries first sightings only; a subscriber
+				// that must not miss sightings through its accounts reads /feed.
+				continue
 			}
 			fmt.Fprint(w, "data: ")
 			_ = enc.Encode(m) // writes the JSON + newline

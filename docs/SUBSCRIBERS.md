@@ -1,0 +1,99 @@
+# Subscribers: scoped credentials and the durable feed
+
+Switchboard archives every connected account in one place. A *subscriber* is an
+agent or tool that should see only part of it: a work assistant sees its own
+mailbox and its own Lark bot, a family assistant sees Telegram, and neither sees
+the rest. Each subscriber has its own credential, and its scope is enforced in the daemon.
+A subscriber does not have to follow any instruction for the scope to hold.
+
+## Layers
+
+1. **Connected accounts.** Only what the daemon is connected to is archived.
+2. **Scope (this document).** A subscriber credential reads only events seen
+   through its accounts, on its platforms, in its chats.
+3. **Filters and decisions.** A subscriber's own logic runs on what its scope
+   returns. It can narrow the scope but never widen it.
+
+## The subscribers file
+
+`-subscribers-file` (or `SWITCHBOARD_SUBSCRIBERS_FILE`) names a private JSON
+file (mode 0600):
+
+```json
+{
+  "subscribers": [
+    {
+      "name": "work-assistant",
+      "token_sha256": "<sha256 hex of the credential>",
+      "scope": {
+        "accounts": ["gmail:assistant@example.com", "lark:<bot account id>"],
+        "platforms": [],
+        "chats": [],
+        "exclude_chats": []
+      }
+    }
+  ]
+}
+```
+
+- `accounts` is required. It matches the account an event was seen through
+  (`GET /accounts` lists them). Use `"*"` for every account,
+  `"<platform>:*"` for one platform's accounts, or the exact id for one account.
+- `platforms` and `chats` narrow the scope further; an empty list means any.
+  `exclude_chats` always removes chats.
+- The file holds only a hash of each credential. The credential itself goes to
+  the subscriber alone:
+
+  ```sh
+  umask 077
+  openssl rand -hex 32 | tr -d '\n' > work-assistant.token
+  sha256sum work-assistant.token | cut -d' ' -f1
+  ```
+
+A subscriber credential must differ from the administrator, read and bot
+credentials. The daemon refuses to start otherwise.
+
+## What a subscriber can reach
+
+| endpoint | scoped behaviour |
+|---|---|
+| `GET /capabilities` | `{"role":"scoped","subscriber":…,"scope":…}` |
+| `GET /feed`, `POST /feed/ack`, `GET /feed/cursors` | only its sightings and its own cursors |
+| `GET /events` | the live stream, only events in scope (first sightings only; use `/feed` to miss nothing) |
+| `GET /chats` | only chats an account in scope has seen |
+| `GET /read` | only a chat in scope; only messages seen through an account in scope |
+| `GET /message` | 404 when out of scope |
+| `GET /search` | only matches in scope |
+| `GET /accounts` | only its accounts |
+
+Every other endpoint answers 403 for a subscriber, including people, mentions,
+grep, SQL, media, administration, sends and the bot endpoints. It stays 403
+until that endpoint applies a scope.
+
+## One message, several accounts
+
+A message is stored once. When a second connected account sees it, for example
+an email delivered to two mailboxes, the daemon records a *sighting*: that
+account and the chat the message is in there. A subscriber scoped to the second
+account receives the message as its own account saw it, with that account's
+id and chat. It sees nothing of the first account.
+
+## The durable feed
+
+`GET /feed` is the replayable log. Every sighting has a monotonic `seq`.
+
+```
+GET  /feed?cursor=main                 # resume from the stored cursor (new cursor: from now)
+GET  /feed?cursor=main&start=earliest  # a new cursor that replays from the beginning
+GET  /feed?after=<seq>&limit=100&wait=25
+POST /feed/ack {"cursor":"main","seq":<next>}
+```
+
+- Process a page, then acknowledge its `next`. After a crash the subscriber
+  resumes from the last acknowledged seq and may see some entries again.
+  Delivery is at least once; use the event `id` to deduplicate.
+- When nothing is new, `wait` long-polls for up to 30 seconds.
+- To replay, acknowledge an earlier seq.
+- `GET /feed/cursors` shows each cursor's lag behind the head.
+- The feed starts when this version is first deployed. Earlier history is
+  available through `/read` and `/search`.

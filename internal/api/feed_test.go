@@ -25,6 +25,7 @@ func feedMsg(id, account, chat string) event.Message {
 type feedServer struct {
 	t   *testing.T
 	st  *store.Store
+	hub *Hub
 	url string
 }
 
@@ -35,13 +36,14 @@ func newFeedServer(t *testing.T, policy Policy) *feedServer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	h := NewServer(&fakeBackend{st: st}, NewHub()).Handler()
+	hub := NewHub()
+	h := NewServer(&fakeBackend{st: st}, hub).Handler()
 	if policy.AdminToken != "" {
 		h = SecureHandler(h, policy)
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return &feedServer{t: t, st: st, url: srv.URL}
+	return &feedServer{t: t, st: st, hub: hub, url: srv.URL}
 }
 
 func (f *feedServer) do(method, path, token, body string) (int, string) {
