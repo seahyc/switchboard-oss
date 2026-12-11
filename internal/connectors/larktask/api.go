@@ -103,13 +103,34 @@ type Comment struct {
 
 // FieldDef is a custom field's definition.
 type FieldDef struct {
-	GUID    string `json:"guid"`
-	Name    string `json:"name"`
-	Type    string `json:"type"`
-	Options []struct {
-		GUID string `json:"guid"`
-		Name string `json:"name"`
-	} `json:"options"`
+	GUID string `json:"guid"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+	// Lark keeps a select field's options in its type's setting.
+	SingleSelect *SelectSetting `json:"single_select_setting,omitempty"`
+	MultiSelect  *SelectSetting `json:"multi_select_setting,omitempty"`
+}
+
+// SelectSetting holds a select field's options.
+type SelectSetting struct {
+	Options []FieldOption `json:"options"`
+}
+
+// FieldOption is one option of a select field.
+type FieldOption struct {
+	GUID string `json:"guid"`
+	Name string `json:"name"`
+}
+
+// Options lists the field's options, whichever kind of select it is.
+func (d FieldDef) Options() []FieldOption {
+	var out []FieldOption
+	for _, s := range []*SelectSetting{d.SingleSelect, d.MultiSelect} {
+		if s != nil {
+			out = append(out, s.Options...)
+		}
+	}
+	return out
 }
 
 // liveAPI calls Lark with the user's access token.

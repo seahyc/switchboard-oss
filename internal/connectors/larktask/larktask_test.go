@@ -31,11 +31,35 @@ type fakeAPI struct {
 }
 
 func newFake() *fakeAPI {
+	// Shaped as Lark answers GET /task/v2/custom_fields/:guid (options inside the type's setting).
+	var def struct {
+		CustomField FieldDef `json:"custom_field"`
+	}
+	if err := json.Unmarshal([]byte(`{"custom_field":{"guid":"`+field+`","name":"Status","type":"single_select",
+		"single_select_setting":{"options":[{"guid":"opt_open","name":"Open","color_index":1},{"guid":"opt_stop","name":"Stop"}]}}}`), &def); err != nil {
+		panic(err)
+	}
 	return &fakeAPI{tasks: map[string]*Task{}, inList: map[string]bool{}, mine: map[string]bool{}, comments: map[string][]Comment{},
-		fieldDef: FieldDef{GUID: field, Name: "Status", Type: "single_select", Options: []struct {
-			GUID string `json:"guid"`
-			Name string `json:"name"`
-		}{{"opt_open", "Open"}, {"opt_stop", "Stop"}}}}
+		fieldDef: def.CustomField}
+}
+
+func TestResolveOptionsTurnsRecordedGuidsIntoNames(t *testing.T) {
+	names := func(field, option string) string {
+		return map[string]string{"opt_open": "Open", "opt_stop": "Stop"}[option] + map[bool]string{true: option}[option != "opt_open" && option != "opt_stop"]
+	}
+	tk := Task{CustomFields: []FieldValue{{GUID: field, Name: "Status", Type: "single_select", SingleSelectValue: "opt_stop"},
+		{GUID: "f2", Name: "Tags", Type: "multi_select"}, {GUID: "f3", Name: "Note", Type: "text", TextValue: "opt_open"}}}
+	prev := map[string]string{"custom:Status": "opt_open", "custom:Tags": "opt_stop,Open", "custom:Note": "opt_open", "summary": "s"}
+	got := resolveOptions(prev, tk, names)
+	if got["custom:Status"] != "Open" || got["custom:Tags"] != "Open,Stop" || got["custom:Note"] != "opt_open" || got["summary"] != "s" {
+		t.Fatalf("resolved = %v", got)
+	}
+	if prev["custom:Status"] != "opt_open" {
+		t.Fatal("prev must not be modified")
+	}
+	if resolveOptions(nil, tk, names) != nil {
+		t.Fatal("nil stays nil")
+	}
 }
 
 func (f *fakeAPI) put(t Task, inList, mine bool) {

@@ -404,9 +404,13 @@ func (c *Connector) readTask(ctx context.Context, out chan<- event.Message, self
 	if err != nil {
 		return Task{}, false, err
 	}
-	f := fields(t, c.optionNamer(ctx))
+	names := c.optionNamer(ctx)
+	f := fields(t, names)
 	c.mu.Lock()
 	prev := st.Fields
+	c.mu.Unlock()
+	prev = resolveOptions(prev, t, names) // only this read writes st.Fields
+	c.mu.Lock()
 	quiet := st.Quiet && prev == nil
 	var changes []Change
 	if prev != nil {
@@ -491,7 +495,7 @@ func (c *Connector) optionNamer(ctx context.Context) optionNames {
 		def, err := c.api.CustomField(ctx, field)
 		fc = fieldCache{at: c.now(), names: map[string]string{}}
 		if err == nil {
-			for _, o := range def.Options {
+			for _, o := range def.Options() {
 				fc.names[o.GUID] = o.Name
 			}
 		} else {
