@@ -9,12 +9,13 @@
 //     title, description); each comment is a text message from its author.
 //   - Sources: the tasklists named in Config.Tasklists, and the user's own open
 //     tasks (Config.MyTasks: tasks assigned to them, including by colleagues).
-//   - Lark has no feed of task changes the user's token can read, and a tasklist
-//     listing carries neither custom fields nor an update time. So each tick lists
-//     the sources (one or two calls), reads a task in full when its listing
-//     changed, when it left the listings, when it is hot (a change or comment within
-//     HotWindow, polled every tick) or every WarmInterval otherwise; comments do not
-//     change a task's update time, so they are listed on the same schedule.
+//   - Changes: each tick asks Lark for the tasks related to the user that changed
+//     since a cursor (list_related_task, ordered by update time; one call), and reads
+//     those of the sources in full (custom fields are only in the full task).
+//   - Comments do not change a task's update time, so each open task's comments are
+//     listed every CommentInterval (default: every tick).
+//   - The sources are listed every ListInterval, to see tasks deleted or moved out
+//     of a tasklist; each open task is also read in full every WarmInterval.
 //   - The first listing of a source remembers what is there without emitting it
 //     (Backfill is the history path); a task first seen later is emitted as created,
 //     with its comments. State is in a private file, so a restart replays nothing.
@@ -32,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
@@ -42,9 +44,11 @@ import (
 const (
 	DefaultPollInterval = 20 * time.Second
 	MinPollInterval     = 5 * time.Second
-	DefaultWarmInterval = 2 * time.Minute
+	DefaultWarmInterval = 30 * time.Minute
+	DefaultListInterval = 2 * time.Minute
 	DefaultHotWindow    = 30 * time.Minute
-	DefaultMaxReads     = 25
+	DefaultMaxReads     = 80
+	callLogEvery        = 10 * time.Minute
 	keepClosed          = 30 * 24 * time.Hour
 	maxBackoff          = 10 * time.Minute
 	fieldTTL            = time.Hour
@@ -57,10 +61,12 @@ type Config struct {
 	MyTasks   bool                                  // also watch the user's own open tasks
 	StatePath string                                // default ~/.switchboard/larktask-state.json
 
-	PollInterval time.Duration // listings and hot tasks (default 20s, at least 5s)
-	WarmInterval time.Duration // other open tasks (default 2m)
-	HotWindow    time.Duration // default 30m
-	MaxReads     int           // task reads and comment listings per tick (default 25)
+	PollInterval    time.Duration // changes (one call) every tick (default 20s, at least 5s)
+	CommentInterval time.Duration // each open task's comments (default PollInterval)
+	ListInterval    time.Duration // source listings: deletions, tasks moved away (default 2m)
+	WarmInterval    time.Duration // full read of each open task, a safety net (default 30m)
+	HotWindow       time.Duration // a task changed within it is read first (default 30m)
+	MaxReads        int           // task reads and comment listings per tick (default 80)
 
 	BaseURL    string // default DefaultBaseURL
 	HTTPClient *http.Client
@@ -82,6 +88,10 @@ type Connector struct {
 	connected bool
 	lastErr   error
 	fields    map[string]fieldCache
+	lastList  time.Time
+	calls     *atomic.Int64 // Lark requests (live API only)
+	callsAt   time.Time
+	callsWere int64
 }
 
 type fieldCache struct {
@@ -116,6 +126,12 @@ func New(cfg Config) (*Connector, error) {
 	if cfg.WarmInterval <= 0 {
 		cfg.WarmInterval = DefaultWarmInterval
 	}
+	if cfg.ListInterval <= 0 {
+		cfg.ListInterval = DefaultListInterval
+	}
+	if cfg.CommentInterval <= 0 {
+		cfg.CommentInterval = cfg.PollInterval
+	}
 	if cfg.HotWindow <= 0 {
 		cfg.HotWindow = DefaultHotWindow
 	}
@@ -125,6 +141,7 @@ func New(cfg Config) (*Connector, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	var calls *atomic.Int64
 	if cfg.API == nil {
 		base := strings.TrimRight(cfg.BaseURL, "/")
 		if base == "" {
@@ -134,13 +151,14 @@ func New(cfg Config) (*Connector, error) {
 		if client == nil {
 			client = &http.Client{Timeout: 30 * time.Second}
 		}
-		cfg.API = liveAPI{base: base, http: client, token: cfg.Token}
+		calls = &atomic.Int64{}
+		cfg.API = liveAPI{base: base, http: client, token: cfg.Token, calls: calls}
 	}
 	st, err := newStateStore(cfg.StatePath)
 	if err != nil {
 		return nil, err
 	}
-	c := &Connector{cfg: cfg, api: cfg.API, log: cfg.Logger, now: cfg.Now, state: st, fields: map[string]fieldCache{}}
+	c := &Connector{cfg: cfg, api: cfg.API, log: cfg.Logger, now: cfg.Now, state: st, fields: map[string]fieldCache{}, calls: calls}
 	if c.now == nil {
 		c.now = time.Now
 	}
@@ -212,6 +230,8 @@ func fingerprint(t Task) string {
 type seen struct {
 	listed    *Task // from a tasklist listing (summary)
 	full      *Task // from my_tasks (full)
+	updated   *Task // changed since the cursor (full, no custom fields)
+	listing   bool  // the sources were listed this tick
 	bootstrap bool  // first seen in a source's first listing
 }
 
@@ -234,7 +254,17 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 		boot[k] = v
 	}
 	c.mu.Unlock()
+	c.mu.Lock()
+	listNow := c.lastList.IsZero() || now.Sub(c.lastList) >= c.cfg.ListInterval
 	for _, l := range c.cfg.Tasklists {
+		listNow = listNow || !boot["tasklist:"+l]
+	}
+	listNow = listNow || (c.cfg.MyTasks && !boot["my_tasks"])
+	c.mu.Unlock()
+	for _, l := range c.cfg.Tasklists {
+		if !listNow {
+			break
+		}
 		ts, err := c.api.TasklistTasks(ctx, l)
 		if err != nil {
 			return fmt.Errorf("list tasklist: %w", err)
@@ -249,7 +279,7 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 			bootstrapped = append(bootstrapped, src)
 		}
 	}
-	if c.cfg.MyTasks {
+	if c.cfg.MyTasks && listNow {
 		ts, err := c.api.MyTasks(ctx)
 		if err != nil {
 			return fmt.Errorf("list my tasks: %w", err)
@@ -264,8 +294,29 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 		}
 	}
 
+	// What changed since the cursor (a first run starts from now: Backfill is the history path).
 	c.mu.Lock()
+	since := c.state.sf.Cursor
 	self := c.self
+	c.mu.Unlock()
+	if since == "" {
+		since = strconv.FormatInt(now.Add(-c.cfg.PollInterval).UnixMicro(), 10)
+	}
+	changedNow, cursor, err := c.api.Updated(ctx, since)
+	if err != nil {
+		return fmt.Errorf("list changed tasks: %w", err)
+	}
+	for i := range changedNow {
+		t := &changedNow[i]
+		c.mu.Lock()
+		_, known := c.state.sf.Tasks[t.GUID]
+		c.mu.Unlock()
+		if known || c.inSources(*t, self) {
+			get(t.GUID).updated = t
+		}
+	}
+
+	c.mu.Lock()
 	guids := map[string]bool{}
 	for g := range seenNow {
 		guids[g] = true
@@ -285,23 +336,25 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 	}
 	var jobs []job
 	for g := range guids {
-		s := seenNow[g]
-		if s == nil {
-			s = &seen{}
-		}
+		s := get(g)
+		s.listing = listNow
 		c.mu.Lock()
 		st := c.state.task(g)
 		if st.Fields == nil && s.bootstrap {
 			st.Quiet = true
 		}
 		hot := now.Sub(st.Activity) < c.cfg.HotWindow
-		warm := now.Sub(st.LastRead) >= c.cfg.WarmInterval
+		// Ticks are not exact: a quarter of a tick early counts as due.
+		due := func(last time.Time, every time.Duration) bool {
+			return now.Add(c.cfg.PollInterval/4).Sub(last) >= every
+		}
 		changed := st.Fields == nil ||
 			(s.listed != nil && fingerprint(*s.listed) != st.Listed) ||
 			(s.full != nil && s.full.UpdatedAt != st.UpdatedAt) ||
-			(s.listed == nil && s.full == nil && st.Open)
-		read := changed || hot || (warm && s.listed != nil)
-		comments := st.Fields == nil || changed || hot || now.Sub(st.LastComments) >= c.cfg.WarmInterval
+			(s.updated != nil && s.updated.UpdatedAt != st.UpdatedAt) ||
+			(listNow && s.listed == nil && s.full == nil && st.Open)
+		read := changed || (st.Open && due(st.LastRead, c.cfg.WarmInterval))
+		comments := st.Fields == nil || changed || due(st.LastComments, c.cfg.CommentInterval)
 		c.mu.Unlock()
 		rank := 2
 		switch {
@@ -374,9 +427,14 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 		for _, src := range bootstrapped {
 			c.state.sf.Bootstrapped[src] = true
 		}
+		c.state.sf.Cursor = cursor
+		if listNow {
+			c.lastList = now
+		}
 	}
+	c.logCalls(now)
 	c.state.prune(now, keepClosed)
-	err := c.state.save()
+	err = c.state.save()
 	c.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("larktask: save state: %w", err)
@@ -420,7 +478,8 @@ func (c *Connector) readTask(ctx context.Context, out chan<- event.Message, self
 	if s.listed != nil {
 		st.Listed = fingerprint(*s.listed)
 	}
-	open := millis(t.CompletedAt).IsZero() && (s.listed != nil || s.full != nil)
+	// Open: not completed, and in a source (by this tick's listings, or by the task itself between listings).
+	open := millis(t.CompletedAt).IsZero() && (s.listed != nil || s.full != nil || (!s.listing && c.inSources(t, self)))
 	st.Open = open
 	emitIt := !quiet && (prev == nil || len(changes) > 0)
 	if emitIt {
@@ -597,4 +656,49 @@ func (c *Connector) Status(context.Context) (connectors.LoginStatus, error) {
 		return connectors.LoginStatus{NeedsAuth: !retryable(c.lastErr), Detail: "larktask: " + c.lastErr.Error()}, nil
 	}
 	return connectors.LoginStatus{Detail: "larktask: starting"}, nil
+}
+
+// inSources: the task is in a watched tasklist, or (MyTasks) assigned to the user.
+func (c *Connector) inSources(t Task, self string) bool {
+	for _, l := range t.Tasklists {
+		for _, w := range c.cfg.Tasklists {
+			if l.TasklistGUID == w {
+				return true
+			}
+		}
+	}
+	if c.cfg.MyTasks {
+		for _, m := range t.Members {
+			if m.Role == "assignee" && m.ID == self {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// logCalls logs the Lark request rate every callLogEvery. Call with c.mu held.
+func (c *Connector) logCalls(now time.Time) {
+	if c.calls == nil {
+		return
+	}
+	if c.callsAt.IsZero() {
+		c.callsAt, c.callsWere = now, c.calls.Load()
+		return
+	}
+	if d := now.Sub(c.callsAt); d >= callLogEvery {
+		n := c.calls.Load()
+		c.log.Info("larktask: lark calls", "per_minute", float64(n-c.callsWere)/d.Minutes(), "open_tasks", c.openTasks())
+		c.callsAt, c.callsWere = now, n
+	}
+}
+
+func (c *Connector) openTasks() int {
+	n := 0
+	for _, t := range c.state.sf.Tasks {
+		if t.Open && !t.Gone {
+			n++
+		}
+	}
+	return n
 }

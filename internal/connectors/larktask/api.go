@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,11 @@ type API interface {
 	TasklistTasks(ctx context.Context, tasklist string) ([]Task, error)
 	// MyTasks lists the open tasks assigned to the user, in full.
 	MyTasks(ctx context.Context) ([]Task, error)
+	// Updated lists the tasks related to the user (created, assigned, followed) whose
+	// update time is after the cursor `since` (microseconds), oldest change first, in
+	// full but without custom fields, and the cursor to ask from next time. A comment
+	// does not change a task's update time.
+	Updated(ctx context.Context, since string) ([]Task, string, error)
 	// Task gets one task in full. ErrGone when it was deleted or the user lost access.
 	Task(ctx context.Context, guid string) (Task, error)
 	// Comments lists a task's comments, oldest first.
@@ -138,6 +144,7 @@ type liveAPI struct {
 	base  string
 	http  *http.Client
 	token func(context.Context) (string, error)
+	calls *atomic.Int64 // requests made, for the call rate in the log
 }
 
 // apiError is a non-zero Lark code or a failed HTTP status.
@@ -190,6 +197,9 @@ func (a liveAPI) get(ctx context.Context, path string, q url.Values, out any) er
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
+	if a.calls != nil {
+		a.calls.Add(1)
+	}
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("larktask: request: %w", err)
@@ -285,6 +295,28 @@ func (a liveAPI) MyTasks(ctx context.Context) ([]Task, error) {
 		return nil, err
 	}
 	return decodeTasks(items)
+}
+
+func (a liveAPI) Updated(ctx context.Context, since string) ([]Task, string, error) {
+	q := url.Values{"user_id_type": {"open_id"}, "page_size": {"100"}, "page_token": {since}}
+	var all []json.RawMessage
+	next := since
+	for i := 0; i < maxPages; i++ {
+		var p page
+		if err := a.get(ctx, "/task/v2/task_v2/list_related_task", q, &p); err != nil {
+			return nil, "", err
+		}
+		all = append(all, p.Items...)
+		if p.PageToken != "" {
+			next = p.PageToken
+		}
+		if !p.HasMore || p.PageToken == "" {
+			break
+		}
+		q.Set("page_token", p.PageToken)
+	}
+	ts, err := decodeTasks(all)
+	return ts, next, err
 }
 
 func (a liveAPI) Task(ctx context.Context, guid string) (Task, error) {

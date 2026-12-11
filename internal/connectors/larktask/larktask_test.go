@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,7 +28,10 @@ type fakeAPI struct {
 	comments map[string][]Comment
 	reads    int
 	lists    int
+	changes  int
 	fieldDef FieldDef
+	seq      map[string]int // guid -> change number (the fake's update-time cursor)
+	nseq     int
 }
 
 func newFake() *fakeAPI {
@@ -40,7 +44,7 @@ func newFake() *fakeAPI {
 		panic(err)
 	}
 	return &fakeAPI{tasks: map[string]*Task{}, inList: map[string]bool{}, mine: map[string]bool{}, comments: map[string][]Comment{},
-		fieldDef: def.CustomField}
+		fieldDef: def.CustomField, seq: map[string]int{}}
 }
 
 func TestResolveOptionsTurnsRecordedGuidsIntoNames(t *testing.T) {
@@ -69,6 +73,35 @@ func (f *fakeAPI) put(t Task, inList, mine bool) {
 	f.tasks[t.GUID] = &t
 	f.inList[t.GUID] = inList
 	f.mine[t.GUID] = mine
+	f.nseq++
+	f.seq[t.GUID] = f.nseq
+}
+
+// Updated serves changes after a cursor; a cursor that is a real update time
+// (a first run) means "from now".
+func (f *fakeAPI) Updated(_ context.Context, since string) ([]Task, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.changes++
+	from, _ := strconv.Atoi(since)
+	if from > 1_000_000_000 {
+		from = f.nseq
+	}
+	var out []Task
+	for g, n := range f.seq {
+		if n > from {
+			c := *f.tasks[g]
+			c.CustomFields = nil
+			if f.inList[g] {
+				c.Tasklists = []TasklistRef{{TasklistGUID: list}}
+			}
+			if f.mine[g] {
+				c.Members = append(c.Members, Member{ID: me, Role: "assignee"})
+			}
+			out = append(out, c)
+		}
+	}
+	return out, strconv.Itoa(f.nseq), nil
 }
 
 func (f *fakeAPI) Self(context.Context) (string, error) { return me, nil }
@@ -198,13 +231,10 @@ func TestCustomFieldChangeCompletionAndDeletion(t *testing.T) {
 	f.put(task("t1", "Work", "1", "opt_open"), true, false)
 	c, ck := setup(t, f, false)
 	tick(t, c)
-	// The status field changes: a tasklist listing cannot show it, so it is found on the warm read.
+	// The status field changes: a tasklist listing cannot show it, but the change
+	// cursor does, so it is read on the next tick.
 	f.put(task("t1", "Work", "2", "opt_stop"), true, false)
 	ck.t = ck.t.Add(20 * time.Second)
-	if ms := tick(t, c); len(ms) != 0 {
-		t.Fatalf("cold task read before its warm interval: %+v", ms)
-	}
-	ck.t = ck.t.Add(DefaultWarmInterval)
 	ms := tick(t, c)
 	if len(ms) != 1 || ms[0].Text != "Task updated: Work (Status: Open → Stop)" {
 		t.Fatalf("status change = %+v", ms)
@@ -234,7 +264,8 @@ func TestCustomFieldChangeCompletionAndDeletion(t *testing.T) {
 	ck.t = ck.t.Add(20 * time.Second)
 	tick(t, c)
 	delete(f.tasks, "t9")
-	ck.t = ck.t.Add(20 * time.Second)
+	// Lark keeps no change for a deleted task: it is seen missing from the next listing.
+	ck.t = ck.t.Add(DefaultListInterval)
 	ms = tick(t, c)
 	if len(ms) != 1 || ms[0].ID != "larktask:task:t9:deleted" {
 		t.Fatalf("deletion = %+v", ms)
@@ -269,6 +300,36 @@ func TestCommentEditsAndHotPolling(t *testing.T) {
 	}
 }
 
+func TestQuietTasksAreCheapEveryTick(t *testing.T) {
+	f := newFake()
+	for _, g := range []string{"a", "b", "c"} {
+		f.put(task(g, "Quiet "+g, "1", "opt_open"), true, false)
+	}
+	c, ck := setup(t, f, false)
+	tick(t, c)
+	reads, lists, changes := f.reads, f.lists, f.changes
+	ck.t = ck.t.Add(20 * time.Second)
+	if ms := tick(t, c); len(ms) != 0 {
+		t.Fatalf("quiet tick emitted %+v", ms)
+	}
+	// One change query and each open task's comments; no listing, no full reads.
+	if f.changes-changes != 1 || f.lists != lists || f.reads-reads != 3 {
+		t.Fatalf("changes %d lists %d reads %d", f.changes-changes, f.lists-lists, f.reads-reads)
+	}
+	// A comment on a quiet task is seen on the next tick.
+	f.comments["b"] = []Comment{{ID: "q1", Content: "steer", Creator: Member{ID: me}, CreatedAt: "1796970001000", UpdatedAt: "5"}}
+	ck.t = ck.t.Add(20 * time.Second)
+	if ms := tick(t, c); len(ms) != 1 || ms[0].Text != "steer" {
+		t.Fatalf("comment = %+v", ms)
+	}
+	// The listing comes back every ListInterval (deletions).
+	ck.t = ck.t.Add(DefaultListInterval)
+	tick(t, c)
+	if f.lists == lists {
+		t.Fatal("sources not listed after ListInterval")
+	}
+}
+
 func TestMyTasksUseUpdatedAt(t *testing.T) {
 	f := newFake()
 	mine := task("m1", "From a colleague", "1", "")
@@ -278,9 +339,9 @@ func TestMyTasksUseUpdatedAt(t *testing.T) {
 	c, ck := setup(t, f, true)
 	tick(t, c)
 	reads := f.reads
-	ck.t = ck.t.Add(DefaultWarmInterval + time.Second)
+	ck.t = ck.t.Add(DefaultListInterval + time.Second)
 	tick(t, c)
-	if f.reads-reads != 1 { // comments only: an unchanged updated_at needs no read
+	if f.reads-reads != 1 { // comments only: an unchanged task needs no read
 		t.Fatalf("reads = %d, want 1", f.reads-reads)
 	}
 	mine.Due = &TimePoint{Timestamp: "1797000000000"}
