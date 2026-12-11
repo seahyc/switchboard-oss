@@ -24,6 +24,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
+	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
@@ -88,6 +89,14 @@ func main() {
 		gmailKeyring     = flag.String("gmail-keyring", "", "keyrings.alt PlaintextKeyring path (default: ~/.local/share/python_keyring/keyring_pass.cfg)")
 		gmailState       = flag.String("gmail-state", "", "Gmail historyId cursor file (default: ~/.switchboard/gmail-state.json)")
 		gmailAccts       = flag.String("gmail-accounts", "", "comma-separated allow-list of Gmail addresses (default: all gmail-scoped accounts)")
+
+		// Google Drive comments: one or more Google accounts (read-only).
+		gdriveOn    = flag.Bool("gdrive", false, "enable the Google Drive comments connector (needs -gdrive-credentials-file and -gdrive-accounts)")
+		gdriveCreds = flag.String("gdrive-credentials-file", "", "private Google OAuth credentials JSON (a list of account records, or one authorized_user file) with a drive or drive.readonly scope")
+		gdriveAccts = flag.String("gdrive-accounts", "", "comma-separated allow-list of Google accounts whose Drive comments are archived")
+		gdriveState = flag.String("gdrive-state", "", "Drive cursor and watch-set file (default: ~/.switchboard/gdrive-state.json)")
+		gdriveFiles = flag.String("gdrive-files", "", "comma-separated Drive file ids every account always watches (optional)")
+		gdrivePoll  = flag.Duration("gdrive-poll-interval", gdrive.DefaultPollInterval, "how often recently active files' comments and the changes feed are polled (at least 5s)")
 
 		// Meta (Instagram + Messenger) via the self-hosted mautrix-meta bridge +
 		// Conduit homeserver on the VM. Opt-in like the others; both the
@@ -370,6 +379,22 @@ func main() {
 		} else {
 			d.Register(gm)
 			logger.Info("registered connector", "platform", "gmail")
+		}
+	}
+	if *gdriveOn {
+		gd, err := gdrive.New(ctx, gdrive.Config{
+			CredentialsFile: *gdriveCreds,
+			Accounts:        splitNonEmpty(*gdriveAccts),
+			StatePath:       *gdriveState,
+			Files:           splitNonEmpty(*gdriveFiles),
+			PollInterval:    *gdrivePoll,
+			Logger:          logger,
+		})
+		if err != nil {
+			logger.Error("gdrive connector init failed — skipping", "err", err)
+		} else {
+			d.Register(gd)
+			logger.Info("registered connector", "platform", "gdrive", "accounts", len(gd.Accounts()))
 		}
 	}
 	if *tgAppID != 0 && *tgAppHash != "" {
