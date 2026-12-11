@@ -53,6 +53,9 @@ type Capabilities struct {
 	// OwnerOnlyHidden: the owner-only accounts and DMs are out of this
 	// credential's reach (the subscribers file's owner_only).
 	OwnerOnlyHidden bool `json:"owner_only_hidden,omitempty"`
+	// Audiences: the parts of the owner-only marking this credential may
+	// read anyway (owner_only.audiences), by name only.
+	Audiences []string `json:"audiences,omitempty"`
 }
 
 const (

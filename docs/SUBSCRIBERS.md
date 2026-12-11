@@ -83,6 +83,31 @@ that is not marked `"owner": true` loses them, whatever its `accounts` say:
 - Default deny: a credential is the owner's only when the file says so.
   `/capabilities` tells a non-owner credential `owner_only_hidden`, never which
   accounts.
+- `audiences` open named parts of the marking to credentials that carry
+  them, for someone the owner shares a domain of his life with (a spouse
+  reading his personal mailbox, say). Each grant lists patterns written
+  exactly as in `accounts` or `dm_accounts`, so it can only re-open what is
+  owner-only, never widen a scope; the credential's own `accounts` still
+  bound what it reads. A subscriber names its audiences; an unknown one, or
+  one on the owner's credential, is refused at start. `/capabilities` names
+  the credential's audiences, never what they open.
+
+  ```json
+  {
+    "owner_only": {
+      "accounts": ["openenvelope:*", "gmail:me@example.com", "whatsapp:*"],
+      "dm_accounts": ["*"],
+      "audiences": {
+        "spouse": {"accounts": ["gmail:me@example.com"]},
+        "spouse-emergency": {"accounts": ["gmail:me@example.com", "whatsapp:*"], "dm_accounts": ["*"]}
+      }
+    },
+    "subscribers": [
+      {"name": "spouse-lane", "watch": false, "audiences": ["spouse"], "token_sha256": "…",
+       "scope": {"accounts": ["gmail:me@example.com"]}}
+    ]
+  }
+  ```
 - Give each lane that acts for someone other than the owner its own
   non-owner credential, never the owner's or the read credential (which
   reads everything). `"watch": false` keeps such a credential off the watcher
