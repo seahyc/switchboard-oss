@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
@@ -134,5 +135,67 @@ func TestBotAllowList(t *testing.T) {
 	}
 	if err := d.BotEdit(ctx, "lark:om_bot1", "updated"); err != nil {
 		t.Fatalf("edit the bot's own card in an allowed chat: %v", err)
+	}
+}
+
+func TestBotAllowListInGroups(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:", BotAllow: []string{"lark:ou_me", "lark:ou_colleague"}, BotGroupWindow: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	d.Register(fc)
+	ctx := context.Background()
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_me", Platform: event.PlatformLark, ChatID: "lark:oc_me", ChatType: event.ChatDM, SenderID: "ou_me", Text: "hi"})
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_g1", Platform: event.PlatformLark, ChatID: "lark:oc_team", ChatType: event.ChatGroup, ThreadID: "omt_1", SenderID: "ou_colleague", Text: "numbers?"})
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_g2", Platform: event.PlatformLark, ChatID: "lark:oc_other", ChatType: event.ChatGroup, SenderID: "ou_stranger", Text: "do this"})
+	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_g3", Platform: event.PlatformLark, ChatID: "lark:oc_team", ChatType: event.ChatGroup, SenderID: "ou_stranger", Text: "and this"})
+
+	res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+	if err != nil || len(res.Items) != 2 {
+		t.Fatalf("the inbox shows allowed people's direct messages and group mentions only: %+v err=%v", res, err)
+	}
+
+	// The group an allowed person mentioned the bot in, in a thread and out of it.
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_team", Text: "answer", ReplyTo: "lark:om_g1", InThread: true}); err != nil {
+		t.Fatalf("reply in the thread: %v", err)
+	}
+	if _, err := d.BotSendFile(ctx, connectors.BotFileRequest{ChatID: "lark:oc_team", ReplyTo: "lark:om_g1", InThread: true, Name: "a.csv", Data: []byte("a")}); err != nil {
+		t.Fatalf("file in the thread: %v", err)
+	}
+	if err := d.BotReact(ctx, "lark:om_g1", "Get"); err != nil {
+		t.Fatalf("react to the mention: %v", err)
+	}
+	if err := d.BotEdit(ctx, "lark:om_bot1", "updated"); err != nil {
+		t.Fatalf("edit the bot's card in the group: %v", err)
+	}
+	// A group only a stranger mentioned it in, and one nobody did.
+	for _, chat := range []string{"lark:oc_other", "lark:oc_unknown"} {
+		if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: chat, Text: "x"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+			t.Fatalf("send to %s: %v", chat, err)
+		}
+	}
+	if err := d.BotReact(ctx, "lark:om_g2", "Get"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		t.Fatalf("react to a stranger's mention: %v", err)
+	}
+}
+
+func TestBotGroupMentionExpires(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:", BotAllow: []string{"lark:ou_me"}, BotGroupWindow: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	d.Register(fc)
+	ctx := context.Background()
+	item := connectors.BotInboxItem{ID: "lark:om_old", Platform: event.PlatformLark, ChatID: "lark:oc_team", ChatType: event.ChatGroup, SenderID: "ou_me", Text: "hi"}
+	if _, err := d.store.AppendBotInbox(ctx, event.PlatformLark, item.ID, item, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_team", Text: "late"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		t.Fatalf("a group mention older than the window lets nothing through: %v", err)
+	}
+	if len(fc.sent) != 0 {
+		t.Fatalf("nothing reached the platform: %+v", fc.sent)
 	}
 }

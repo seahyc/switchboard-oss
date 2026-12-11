@@ -42,6 +42,7 @@ func TestBotInboxItemTakesDirectMessagesAndGroupMentionsOnly(t *testing.T) {
 			mention("@_user_1", testBot, "Assistant"), mention("@_user_2", "ou_ann", "Ann")), testBot, true, "please check @Ann"},
 		{"topic group mention", received("topic_group", "user", text("@_user_1 go"), mention("@_user_1", testBot, "Assistant")), testBot, true, "go"},
 		{"group without mention", received("group", "user", text("@_user_1 hi"), mention("@_user_1", "ou_ann", "Ann")), testBot, false, ""},
+		{"group @all", received("group", "user", text("@_all standup now"), &larkim.MentionEvent{Key: strp("@_all"), Id: &larkim.UserId{OpenId: strp(""), UserId: strp("all")}, Name: strp("All")}), testBot, false, ""},
 		{"group when the bot is unknown", received("group", "user", text("@_user_1 hi"), mention("@_user_1", testBot, "Assistant")), "", false, ""},
 		{"another app", received("p2p", "app", text("hi")), testBot, false, ""},
 	}

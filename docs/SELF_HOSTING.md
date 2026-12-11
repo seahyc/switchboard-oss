@@ -130,6 +130,16 @@ To let the bot serve only some people, list them in a private file (mode `600`),
 - `/bot/send` and `/bot/file` are refused (`403`) unless `chat_id` is a direct chat in which one of them wrote to the
   bot in the last 14 days, and `/bot/edit` and `/bot/react` unless the message is in such a chat.
 
+To serve them in group chats too, add `-bot-group-window` (`24h`, say). Then:
+
+- `GET /bot/inbox` also returns their group messages that @mention the bot. Group messages from anyone else, and a
+  mention of everyone (@all), stay out of it.
+- The bot may send, send files, edit and react in a group for that long after one of them mentioned it there (in a
+  thread, by replying to the mention with `in_thread`). A group nobody on the list mentioned it in recently is
+  refused like any other chat.
+
+Without the window (the default) only direct chats are served.
+
 Without the file the bot can post in any chat it is in, and the inbox shows everyone; deciding whom the agent obeys is
 then the agent's job alone. Set it whenever the agent's sandbox could leak the bot credential.
 

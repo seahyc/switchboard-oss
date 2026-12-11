@@ -64,16 +64,18 @@ func (s *Store) AppendBotInbox(ctx context.Context, platform, eventID string, it
 // negative after returns no entries: a new reader starts from the returned
 // last seq instead of replaying what came before it.
 //
-// A non-nil dmFrom returns only direct messages to the bot from those senders
-// (platform user ids, as the item's sender_id); an empty non-nil list returns none.
-func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limit int, dmFrom []string) ([]BotInboxEntry, int64, error) {
+// A non-nil from.Senders returns only messages to the bot from those senders
+// (platform user ids, as the item's sender_id): their direct messages, and
+// with from.Groups also their group messages (which the inbox holds only when
+// they mention the bot). An empty non-nil list returns none.
+func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limit int, from BotFrom) ([]BotInboxEntry, int64, error) {
 	var last int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(seq), 0) FROM bot_inbox WHERE platform = ?`, platform).Scan(&last); err != nil {
 		return nil, 0, fmt.Errorf("bot inbox: last seq: %w", err)
 	}
 	entries := []BotInboxEntry{}
-	if after < 0 || (dmFrom != nil && len(dmFrom) == 0) {
+	if after < 0 || (from.Senders != nil && len(from.Senders) == 0) {
 		return entries, last, nil
 	}
 	if limit <= 0 || limit > 200 {
@@ -81,9 +83,13 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 	}
 	query := `SELECT seq, item FROM bot_inbox WHERE platform = ? AND seq > ?`
 	args := []any{platform, after}
-	if dmFrom != nil {
-		cond, condArgs := dmFromCond(dmFrom)
-		query += ` AND ` + cond
+	if from.Senders != nil {
+		types := `json_extract(item, '$.chat_type') = 'dm'`
+		if from.Groups {
+			types = `json_extract(item, '$.chat_type') IN ('dm', 'group')`
+		}
+		cond, condArgs := sendersCond(from.Senders)
+		query += ` AND ` + types + ` AND ` + cond
 		args = append(args, condArgs...)
 	}
 	query += ` ORDER BY seq LIMIT ?`
@@ -105,29 +111,45 @@ func (s *Store) BotInbox(ctx context.Context, platform string, after int64, limi
 	return entries, last, rows.Err()
 }
 
-// dmFromCond is the SQL condition for "a direct message to the bot from one of
-// senders" over bot_inbox.item.
-func dmFromCond(senders []string) (string, []any) {
+// BotFrom filters the bot inbox by sender. A nil Senders lets everything through.
+type BotFrom struct {
+	// Senders are the platform user ids whose messages to the bot are shown.
+	Senders []string
+	// Groups also shows their group messages that mention the bot, not only
+	// their direct messages.
+	Groups bool
+}
+
+// sendersCond is the SQL condition "sent by one of senders" over bot_inbox.item.
+func sendersCond(senders []string) (string, []any) {
 	args := []any{}
 	marks := make([]string, 0, len(senders))
 	for _, s := range senders {
 		marks = append(marks, "?")
 		args = append(args, s)
 	}
-	return `json_extract(item, '$.chat_type') = 'dm' AND json_extract(item, '$.sender_id') IN (` + strings.Join(marks, ",") + `)`, args
+	return `json_extract(item, '$.sender_id') IN (` + strings.Join(marks, ",") + `)`, args
 }
 
-// BotDMChat reports whether chatID (canonical, "lark:oc_…") is a direct chat
-// with the bot in which one of senders wrote to the bot since since.
-func (s *Store) BotDMChat(ctx context.Context, platform, chatID string, senders []string, since time.Time) (bool, error) {
+// BotChatAllowed reports whether one of senders wrote to the bot in chatID
+// (canonical, "lark:oc_…") recently enough: a direct message since dmSince, or,
+// when groupSince is not zero, a group message (one that mentioned the bot)
+// since groupSince.
+func (s *Store) BotChatAllowed(ctx context.Context, platform, chatID string, senders []string, dmSince, groupSince time.Time) (bool, error) {
 	if len(senders) == 0 || chatID == "" {
 		return false, nil
 	}
-	cond, args := dmFromCond(senders)
-	args = append([]any{platform, chatID, since.UTC().Format(time.RFC3339Nano)}, args...)
+	cond, condArgs := sendersCond(senders)
+	when := `(json_extract(item, '$.chat_type') = 'dm' AND received_at >= ?)`
+	args := []any{platform, chatID, dmSince.UTC().Format(time.RFC3339Nano)}
+	if !groupSince.IsZero() {
+		when = `(` + when + ` OR (json_extract(item, '$.chat_type') = 'group' AND received_at >= ?))`
+		args = append(args, groupSince.UTC().Format(time.RFC3339Nano))
+	}
+	args = append(args, condArgs...)
 	var n int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM bot_inbox WHERE platform = ? AND json_extract(item, '$.chat_id') = ? AND received_at >= ? AND `+cond, args...).Scan(&n)
+		`SELECT COUNT(*) FROM bot_inbox WHERE platform = ? AND json_extract(item, '$.chat_id') = ? AND `+when+` AND `+cond, args...).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("bot inbox: chat check: %w", err)
 	}

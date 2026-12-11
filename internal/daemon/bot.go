@@ -10,6 +10,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
 // fileBotInbox stores a message addressed to a connector's bot.
@@ -41,7 +42,7 @@ func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, lim
 	if _, err := d.botOf(platform); err != nil {
 		return api.BotInboxResult{}, err
 	}
-	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, d.botSenders(platform))
+	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0})
 	if err != nil {
 		return api.BotInboxResult{}, err
 	}
@@ -167,7 +168,8 @@ func (d *Daemon) BotSendFile(ctx context.Context, req connectors.BotFileRequest)
 }
 
 // botDMWindow is how recently an allowed person must have written to the bot
-// for it to write in that chat. It matches how long the bot inbox keeps messages.
+// in a direct chat for it to write there. It matches how long the bot inbox
+// keeps messages. A group chat has its own, shorter window (Config.BotGroupWindow).
 const botDMWindow = 14 * 24 * time.Hour
 
 // botAllowMap groups "<platform>:<user id>" entries by platform. Nil in, nil
@@ -198,17 +200,27 @@ func (d *Daemon) botSenders(platform string) []string {
 	return []string{}
 }
 
-// botMayWriteChat checks the bot allow list for a chat.
+// botMayWriteChat checks the bot allow list for a chat: a direct chat where an
+// allowed person wrote to the bot in the last two weeks, or (with a group
+// window) a group chat where one of them mentioned the bot within the window.
 func (d *Daemon) botMayWriteChat(ctx context.Context, chatID string) error {
 	if d.botAllow == nil {
 		return nil
 	}
 	platform := platformOf(chatID)
-	ok, err := d.store.BotDMChat(ctx, platform, chatID, d.botSenders(platform), time.Now().Add(-botDMWindow))
+	now := time.Now()
+	var groupSince time.Time
+	if d.botGroupWindow > 0 {
+		groupSince = now.Add(-d.botGroupWindow)
+	}
+	ok, err := d.store.BotChatAllowed(ctx, platform, chatID, d.botSenders(platform), now.Add(-botDMWindow), groupSince)
 	if err != nil {
 		return err
 	}
 	if !ok {
+		if d.botGroupWindow > 0 {
+			return fmt.Errorf("%w: chat %s is neither a direct chat in which an allowed person wrote to the bot recently nor a group in which one of them mentioned it in the last %s", connectors.ErrBotNotAllowed, chatID, d.botGroupWindow)
+		}
 		return fmt.Errorf("%w: chat %s is not a direct chat in which an allowed person wrote to the bot recently", connectors.ErrBotNotAllowed, chatID)
 	}
 	return nil
