@@ -185,7 +185,7 @@ func (c *Connector) BotTask(ctx context.Context, req connectors.BotTaskRequest, 
 			withExec(map[string]any{"task": task, "update_fields": fields}), nil)
 	case "steps":
 		var steps []map[string]any
-		now := c.now().UnixMilli()
+		now := c.now().Unix() // seconds: Lark refuses milliseconds here (code 9499)
 		for _, s := range req.Steps {
 			if s = strings.TrimSpace(s); s != "" {
 				steps = append(steps, map[string]any{"content": clipRunes(s, 500), "timestamp": now})

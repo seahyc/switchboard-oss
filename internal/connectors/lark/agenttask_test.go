@@ -91,7 +91,7 @@ func TestBotWorksOnATaskGivenToIt(t *testing.T) {
 		t.Fatalf("status body = %v", b[1])
 	}
 	steps := b[2]["task_steps"].([]any)
-	if len(steps) != 1 || steps[0].(map[string]any)["content"] != "Read the sheet" {
+	if len(steps) != 1 || steps[0].(map[string]any)["content"] != "Read the sheet" || steps[0].(map[string]any)["timestamp"] != float64(1796970000) {
 		t.Fatalf("steps body = %v", b[2])
 	}
 	if b[3]["state"] != float64(4) || b[3]["execution_id"] != "x1" {
