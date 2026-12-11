@@ -299,3 +299,60 @@ func TestEmailStoredOnceAcrossMailboxes(t *testing.T) {
 		t.Fatalf("stored emails = %d, want 2", n)
 	}
 }
+
+// A bot streams its answer by editing the message several times a second, and
+// Telegram's edit time has one-second resolution. Every edit of the same second
+// is a newer state than the one before it, so the last to arrive must win.
+func TestSameSecondEditsLastArrivalWins(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	base := time.Date(2026, 6, 9, 9, 0, 0, 0, time.UTC)
+	original := mkMsg(event.PlatformTelegram, "user:1:20", "telegram:user:1", "Thinking", base)
+	if _, err := s.Append(ctx, original, nil); err != nil {
+		t.Fatal(err)
+	}
+	second := base.Add(3 * time.Second)
+	chunks := []string{"The answer", "The answer is", "The answer is forty-two."}
+	for _, text := range chunks {
+		edit := original
+		edit.Text = text
+		at := second
+		edit.EditedTS = &at
+		res, err := s.Append(ctx, edit, nil)
+		if err != nil || !res.Inserted {
+			t.Fatalf("edit %q: %+v %v", text, res, err)
+		}
+		msg, _, err := s.MessageByID(ctx, original.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Text != text {
+			t.Fatalf("after edit %q the row reads %q", text, msg.Text)
+		}
+	}
+	hits, err := s.Search(ctx, "forty", "", "", time.Time{}, 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("final chunk not searchable: %v %v", hits, err)
+	}
+
+	// An edit from an earlier second is still stale, and a repeat of an earlier
+	// chunk of the same second is a duplicate event, not a new state.
+	stale := original
+	stale.Text = "The"
+	earlier := second.Add(-time.Second)
+	stale.EditedTS = &earlier
+	if _, err := s.Append(ctx, stale, nil); err != nil {
+		t.Fatal(err)
+	}
+	repeat := original
+	repeat.Text = chunks[0]
+	at := second
+	repeat.EditedTS = &at
+	if res, err := s.Append(ctx, repeat, nil); err != nil || res.Inserted {
+		t.Fatalf("repeated chunk: %+v %v", res, err)
+	}
+	msg, _, err := s.MessageByID(ctx, original.ID)
+	if err != nil || msg.Text != chunks[len(chunks)-1] {
+		t.Fatalf("final row: %q %v", msg.Text, err)
+	}
+}
