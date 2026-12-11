@@ -281,3 +281,34 @@ func TestScopeValidate(t *testing.T) {
 		t.Error("nil scope must allow everything")
 	}
 }
+
+func TestSharedChatSummaryShowsOnlyWhatTheScopeAdmits(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	ts := time.Date(2026, 6, 9, 8, 0, 0, 0, time.UTC)
+	work := mkMsg(event.PlatformTelegram, "1", "telegram:chat:-100", "seen by work", ts)
+	work.AccountID = "telegram:work"
+	personal := mkMsg(event.PlatformTelegram, "2", "telegram:chat:-100", "seen by personal only", ts.Add(time.Minute))
+	personal.AccountID = "telegram:personal"
+	for _, m := range []event.Message{work, personal} {
+		if _, err := s.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := &Scope{Accounts: []string{"telegram:work"}}
+	chats, err := s.ListChatsScoped(ctx, "", time.Time{}, 10, w)
+	if err != nil || len(chats) != 1 {
+		t.Fatalf("chats = %+v %v", chats, err)
+	}
+	if c := chats[0]; c.LastText != "seen by work" || !c.LastTS.Equal(ts) || c.MsgCount != 0 {
+		t.Fatalf("work saw the personal account's summary: %+v", c)
+	}
+	if whole, _ := s.ChatWhollyInScope(ctx, "telegram:chat:-100", w); whole {
+		t.Fatal("shared chat reported wholly in scope")
+	}
+	both := &Scope{Accounts: []string{"telegram:*"}}
+	all, _ := s.ListChatsScoped(ctx, "", time.Time{}, 10, both)
+	if len(all) != 1 || all[0].LastText != "seen by personal only" || all[0].MsgCount != 2 {
+		t.Fatalf("full scope summary = %+v", all)
+	}
+}

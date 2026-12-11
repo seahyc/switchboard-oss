@@ -13,7 +13,8 @@ import (
 // Agents that hold the read token read untrusted message text all day, so a
 // prompt injection can ask one to repeat what it reads. Some of what the
 // archive holds is useful to an attacker on its own: a login or payment code
-// someone just triggered, a card number, an NRIC/FIN. Responses to the read
+// someone just triggered, a card number, an NRIC/FIN, a credential someone was
+// sent (a bot token from BotFather, an API key, a private key). Responses to the read
 // credential have those replaced inside every JSON string; the administrator
 // credential sees the archive unchanged.
 //
@@ -22,9 +23,10 @@ import (
 // reader can infer a redacted value from which queries match.
 
 const (
-	redactedCode = "[redacted code]"
-	redactedID   = "[redacted id]"
-	redactedCard = "[redacted card]"
+	redactedCode   = "[redacted code]"
+	redactedID     = "[redacted id]"
+	redactedCard   = "[redacted card]"
+	redactedSecret = "[redacted secret]"
 )
 
 var (
@@ -35,6 +37,20 @@ var (
 	otpContext = regexp.MustCompile(`(?i)\b(?:otp|one[- ]?time|verification (?:code|pin|number)|to verify|passcode|pass code|security code|log[- ]?in code|sign[- ]?in code|auth(?:entication|ori[sz]ation)? code|confirmation code|access code|code is|your code|tac|2fa|mfa)\b|验证码|驗證碼|認証コード|인증번호|\bkode\b|\bcódigo\b`)
 	// otpDigits are the codes themselves: 4 to 8 digits, or two groups of 3.
 	otpDigits = regexp.MustCompile(`\b(?:\d{4,8}|\d{3}[- ]\d{3})\b`)
+	// otpNear is a word that makes digits near it a code ("G-482913 is your
+	// Google code", "Your WhatsApp code: 123-456", "PIN 4821"): within
+	// otpReach characters of the digits, not anywhere in a long text.
+	otpNear  = regexp.MustCompile(`(?i)\b(?:codes?|pin|otp|verif\w*|passcode|2fa|mfa|tac|kode|kod|código|code:)\b|验证码|驗證碼|認証コード|인증번호`)
+	otpReach = 40
+
+	// secrets are credentials in a message: a Telegram bot token, GitHub,
+	// GitLab, Slack, AWS, Google, OpenAI/Anthropic keys, JWTs and PEM
+	// private keys.
+	secrets = regexp.MustCompile(`\b\d{6,12}:[A-Za-z0-9_-]{35}\b|` +
+		`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|` +
+		`AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,})\b|` +
+		`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|` +
+		`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`)
 
 	// nric is a Singapore NRIC or FIN.
 	nric = regexp.MustCompile(`\b[STFGMstfgm]\d{7}[A-Za-z]\b`)
@@ -45,11 +61,43 @@ var (
 
 // RedactText applies the read-credential redaction to one text.
 func RedactText(s string) string {
+	s = secrets.ReplaceAllString(s, redactedSecret)
 	if otpContext.MatchString(s) {
 		s = otpDigits.ReplaceAllString(s, redactedCode)
+	} else {
+		s = replaceNearCodes(s)
 	}
 	s = nric.ReplaceAllString(s, redactedID)
 	return replaceCards(s)
+}
+
+// replaceNearCodes redacts digits with a code word within otpReach
+// characters of them.
+func replaceNearCodes(s string) string {
+	words := otpNear.FindAllStringIndex(s, -1)
+	if words == nil {
+		return s
+	}
+	locs := otpDigits.FindAllStringIndex(s, -1)
+	var b strings.Builder
+	last := 0
+	for _, l := range locs {
+		near := false
+		for _, w := range words {
+			if w[0] < l[1]+otpReach && w[1] > l[0]-otpReach {
+				near = true
+				break
+			}
+		}
+		if !near {
+			continue
+		}
+		b.WriteString(s[last:l[0]])
+		b.WriteString(redactedCode)
+		last = l[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func replaceCards(s string) string {

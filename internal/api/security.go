@@ -175,7 +175,8 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 			return
 		}
 		if bot, acts := botPath(r); bot || botCred {
-			serveBot(w, r, next, policy, bot, acts, admin || botCred)
+			// The read credential may read the bot inbox; like every other read it is redacted.
+			serveBot(w, r, next, policy, bot, acts, admin || botCred, !admin && !botCred && !policy.ShowSensitiveToReaders)
 			return
 		}
 		outbound := outboundPath(r)
@@ -225,7 +226,7 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 // serveBot applies the bot credential's rules: it reaches the bot endpoints and
 // nothing else; acting as the bot needs the bot or administrator credential and
 // is rate-capped on its own.
-func serveBot(w http.ResponseWriter, r *http.Request, next http.Handler, policy Policy, bot, acts, mayAct bool) {
+func serveBot(w http.ResponseWriter, r *http.Request, next http.Handler, policy Policy, bot, acts, mayAct, redact bool) {
 	if !bot {
 		http.Error(w, "the bot credential reaches only the bot endpoints", http.StatusForbidden)
 		return
@@ -247,6 +248,10 @@ func serveBot(w http.ResponseWriter, r *http.Request, next http.Handler, policy 
 				return
 			}
 		}
+	}
+	if redact {
+		serveRedacted(w, r, next)
+		return
 	}
 	next.ServeHTTP(w, r)
 }
