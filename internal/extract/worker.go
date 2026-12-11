@@ -70,6 +70,8 @@ type Worker struct {
 
 	mu     sync.Mutex
 	status Status
+	// one serialises extractions: the background loop and ExtractNow.
+	one sync.Mutex
 }
 
 // Status is what the worker is doing, for /extract/status.
@@ -160,7 +162,9 @@ func (w *Worker) Run(ctx context.Context) {
 		if err != nil {
 			w.log.Warn("extract: candidates", "err", err)
 		} else if len(rows) > 0 {
+			w.one.Lock()
 			w.attachment(ctx, rows[0])
+			w.one.Unlock()
 			did = true
 		}
 		// 2. Evicted attachments of important chats, fetched again, slowly.
@@ -169,7 +173,9 @@ func (w *Worker) Run(ctx context.Context) {
 			if err != nil {
 				w.log.Warn("extract: evicted candidates", "err", err)
 			} else if len(rows) > 0 {
+				w.one.Lock()
 				w.attachment(ctx, rows[0])
+				w.one.Unlock()
 				did = true
 				nextEvicted = time.Now().Add(evictedGap)
 			}
@@ -272,6 +278,26 @@ func loadAvg1() (float64, bool) {
 	}
 	x, err := strconv.ParseFloat(f[0], 64)
 	return x, err == nil
+}
+
+// ExtractNow reads one attachment at once, ahead of the queue (again, if it
+// was read before), and returns what was recorded.
+func (w *Worker) ExtractNow(ctx context.Context, id string) (store.MediaTextRow, error) {
+	if w.cfg.Extract.Sandbox.Bwrap == "" {
+		return store.MediaTextRow{}, ErrNoSandbox
+	}
+	row, ok, err := w.st.MediaByID(ctx, id)
+	if err != nil {
+		return store.MediaTextRow{}, err
+	}
+	if !ok {
+		return store.MediaTextRow{}, fmt.Errorf("media %q not found", id)
+	}
+	w.one.Lock()
+	w.attachment(ctx, row)
+	w.one.Unlock()
+	t, _, err := w.st.MediaTextByID(ctx, id)
+	return t, err
 }
 
 // attachment extracts one attachment and records the outcome.
