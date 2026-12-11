@@ -177,7 +177,7 @@ func scopedPath(r *http.Request) bool {
 		return false
 	}
 	switch r.URL.Path {
-	case "/feed", "/feed/cursors", "/accounts", "/events", "/chats", "/read", "/message", "/search",
+	case "/feed", "/feed/cursors", "/accounts", "/events", "/chats", "/read", "/message", "/mail/thread", "/search",
 		"/grep", "/mentions", "/people/resolve":
 		return true
 	}

@@ -47,6 +47,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /chats", s.handleChats)
 	s.mux.HandleFunc("GET /read", s.handleRead)
 	s.mux.HandleFunc("GET /message", s.handleMessage)
+	s.mux.HandleFunc("GET /mail/thread", s.handleMailThread)
 	s.mux.HandleFunc("GET /search", s.handleSearch)
 	s.mux.HandleFunc("GET /grep", s.handleGrep)
 	s.mux.HandleFunc("GET /coverage", s.handleCoverage)
@@ -187,6 +188,34 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeMessage(w, r, m)
+}
+
+// handleMailThread lists the emails of an email's thread across mailboxes
+// (GET /mail/thread?event=<id>), oldest first; a scoped caller sees only
+// those its accounts saw.
+func (s *Server) handleMailThread(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("event")
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("event required"))
+		return
+	}
+	msgs, ok, err := s.be.Store().MailThread(r.Context(), id, parseInt(r.URL.Query().Get("limit"), 200))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if ok && principalOf(r).Scope != nil {
+		if msgs, err = s.be.Store().ScopeMessages(r.Context(), msgs, principalOf(r).Scope); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		ok = len(msgs) > 0
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("email %q not found", id))
+		return
+	}
+	s.writeMessages(w, r, msgs)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {

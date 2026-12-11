@@ -77,8 +77,8 @@ that is not marked `"owner": true` loses them, whatever its `accounts` say:
   accounts are. Patterns are as in a scope.
 - A non-owner credential has them excluded from every scoped read: `/feed`,
   `/events`, `/search`, `/grep`, `/mentions`, `/chats`, `/read`, `/message`,
-  `/accounts`, `/people/resolve`, `/media`, and its watchers. A message also
-  seen through an account that is not owner-only (a group the owner and the
+  `/mail/thread`, `/accounts`, `/people/resolve`, `/media`, and its watchers.
+  A message also seen through an account that is not owner-only (a group the owner and the
   bot are both in) stays visible as that account saw it.
 - Default deny: a credential is the owner's only when the file says so.
   `/capabilities` tells a non-owner credential `owner_only_hidden`, never which
@@ -123,6 +123,7 @@ that is not marked `"owner": true` loses them, whatever its `accounts` say:
 | `GET /chats` | only chats an account in scope has seen |
 | `GET /read` | only a chat in scope; only messages seen through an account in scope |
 | `GET /message` | 404 when out of scope |
+| `GET /mail/thread?event=<id>` | the emails of that email's thread across mailboxes, oldest first; only those seen through an account in scope, 404 when none |
 | `GET /search`, `GET /grep` | only matches in scope |
 | `GET /mentions` | only mentions in scope |
 | `GET /people/resolve` | a person only when an in-scope message is from them or mentions them; the card keeps only those identities, the contact details that came from them, and recent chats in scope. Directory results (the Lark organisation directory) need an account of that platform in scope and no chat filter |

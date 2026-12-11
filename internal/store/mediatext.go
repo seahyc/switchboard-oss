@@ -243,35 +243,69 @@ func (s *Store) MediaTextCandidates(ctx context.Context, cq CandidateQuery) ([]M
 		limit = 20
 	}
 	retryBefore := time.Now().Add(-cq.RetryAfter).UTC().Format(time.RFC3339Nano)
-	q := `SELECT m.id, m.event_id, m.chat_id, m.platform, m.idx, m.type, m.mime, m.name, m.fetch_ref, m.msg_ts, m.hash, m.size, m.stored, m.status
+	base := `SELECT m.id, m.event_id, m.chat_id, m.platform, m.idx, m.type, m.mime, m.name, m.fetch_ref, m.msg_ts, m.hash, m.size, m.stored, m.status
 		FROM media m LEFT JOIN media_text t ON t.id = m.id
 		WHERE m.status = ?
 		  AND (t.id IS NULL OR t.requeue = 1 OR (t.status = 'failed' AND t.attempts < ? AND t.updated_at < ?))`
 	args := []any{MediaStored, MaxExtractAttempts, retryBefore}
 	if cq.Evicted {
 		args[0] = MediaEvicted
-		q += ` AND m.chat_id IN (SELECT chat_id FROM chats WHERE importance = 'important' OR importance_override = 'important')`
+		base += ` AND m.chat_id IN (SELECT chat_id FROM chats WHERE importance = 'important' OR importance_override = 'important')`
 	}
 	if len(cq.Types) > 0 {
-		q += ` AND m.type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(cq.Types)), ",") + `)`
+		base += ` AND m.type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(cq.Types)), ",") + `)`
 		for _, t := range cq.Types {
 			args = append(args, t)
 		}
 	}
 	switch {
 	case cq.AV > 0:
-		q += ` AND ` + avClause
+		base += ` AND ` + avClause
 	case cq.AV < 0:
-		q += ` AND NOT ` + avClause
+		base += ` AND NOT ` + avClause
 	}
-	q += ` ORDER BY m.msg_ts DESC LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.roDB.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
+	return s.mediaByLane(ctx, base, args, "m.", limit)
+}
+
+// mailPlatforms are the mail connectors: their attachments queue behind chat.
+const mailPlatforms = `('gmail','larkmail')`
+
+// RecentChatMedia is how far back chat attachments go ahead of mail.
+const RecentChatMedia = 7 * 24 * time.Hour
+
+// mediaByLane runs a media query lane by lane and returns up to limit rows:
+// chat attachments of the last week first, then mail attachments, then older
+// chat attachments, each newest first. Mail queues behind recent chat but not
+// behind the whole historical backlog. p is the media table's alias prefix.
+func (s *Store) mediaByLane(ctx context.Context, base string, args []any, p string, limit int) ([]MediaRow, error) {
+	recent := time.Now().Add(-RecentChatMedia).UTC().Format(time.RFC3339Nano)
+	lanes := []struct {
+		where string
+		args  []any
+	}{
+		{` AND ` + p + `platform NOT IN ` + mailPlatforms + ` AND ` + p + `msg_ts >= ?`, []any{recent}},
+		{` AND ` + p + `platform IN ` + mailPlatforms, nil},
+		{` AND ` + p + `platform NOT IN ` + mailPlatforms + ` AND ` + p + `msg_ts < ?`, []any{recent}},
 	}
-	defer rows.Close()
-	return scanMediaRows(rows)
+	var out []MediaRow
+	for _, l := range lanes {
+		if len(out) >= limit {
+			break
+		}
+		q := base + l.where + ` ORDER BY ` + p + `msg_ts DESC LIMIT ?`
+		a := append(append(append([]any{}, args...), l.args...), limit-len(out))
+		rows, err := s.roDB.QueryContext(ctx, q, a...)
+		if err != nil {
+			return nil, err
+		}
+		got, err := scanMediaRows(rows)
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+	return out, nil
 }
 
 // RequeueMediaText marks attachment results to be read again, once per key:

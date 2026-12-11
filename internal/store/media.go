@@ -213,19 +213,15 @@ func chatImportanceTx(ctx context.Context, tx *sql.Tx, chatID string) (string, e
 }
 
 // NextPendingMedia returns up to limit attachments awaiting download, newest
-// message first (so recent media is fetched before older backlog).
+// message first (so recent media is fetched before older backlog), with mail
+// behind the last week of chat (mediaByLane).
 func (s *Store) NextPendingMedia(ctx context.Context, limit int) ([]MediaRow, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.roDB.QueryContext(ctx,
+	return s.mediaByLane(ctx,
 		`SELECT id, event_id, chat_id, platform, idx, type, mime, name, fetch_ref, msg_ts, hash, size, stored, status
-		   FROM media WHERE status = ? ORDER BY msg_ts DESC LIMIT ?`, MediaPending, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMediaRows(rows)
+		   FROM media WHERE status = ?`, []any{MediaPending}, "", limit)
 }
 
 func scanMediaRows(rows *sql.Rows) ([]MediaRow, error) {

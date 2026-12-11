@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,7 +44,14 @@ type Config struct {
 	Service         string   // keyring service name (default: hardened-google-workspace-mcp)
 	StatePath       string   // historyId cursor file (default: ~/.switchboard/gmail-state.json)
 	Accounts        []string // optional allow-list; required with CredentialsFile
-	Logger          *slog.Logger
+	// History reads a mailbox's past mail in the background (history.go):
+	// HistoryRecent first (default 30 days, newest first), then older mail a
+	// window at a time, HistoryPace between messages (default 2s), back to
+	// HistoryMax (default 2 years; negative = no history at all).
+	HistoryRecent time.Duration
+	HistoryMax    time.Duration
+	HistoryPace   time.Duration
+	Logger        *slog.Logger
 }
 
 // account holds one mailbox's authenticated Gmail service + identity.
@@ -59,6 +67,8 @@ type Connector struct {
 	log   *slog.Logger
 	state *stateStore
 	now   func() time.Time
+
+	calls connectors.CallMeter // every Gmail API request, token refreshes included
 
 	mu        sync.Mutex
 	accounts  map[string]*account // addr -> account
@@ -134,7 +144,7 @@ func New(ctx context.Context, cfg Config) (*Connector, error) {
 			c.log.Warn("gmail: account lacks a gmail.* scope — skipping (re-consent needed for Gmail)", "account", addr)
 			continue
 		}
-		svc, err := newService(ctx, cr)
+		svc, err := newService(ctx, cr, &c.calls)
 		if err != nil {
 			c.log.Warn("gmail: building service failed — skipping account", "account", addr, "err", err)
 			continue
@@ -149,7 +159,7 @@ func New(ctx context.Context, cfg Config) (*Connector, error) {
 }
 
 // newService mints an auto-refreshing Gmail API client from a stored credential.
-func newService(ctx context.Context, cr credential) (*gmailapi.Service, error) {
+func newService(ctx context.Context, cr credential, calls *connectors.CallMeter) (*gmailapi.Service, error) {
 	conf := &oauth2.Config{
 		ClientID:     cr.ClientID,
 		ClientSecret: cr.ClientSecret,
@@ -161,12 +171,17 @@ func newService(ctx context.Context, cr credential) (*gmailapi.Service, error) {
 	// A token with only a refresh_token: the oauth2 TokenSource refreshes it on
 	// first use and caches/rotates the access token in memory thereafter.
 	tok := &oauth2.Token{RefreshToken: cr.RefreshToken}
+	base := &http.Client{Transport: calls.Transport(nil), Timeout: 60 * time.Second}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, base)
 	ts := conf.TokenSource(ctx, tok)
-	return gmailapi.NewService(ctx, option.WithTokenSource(ts))
+	return gmailapi.NewService(ctx, option.WithHTTPClient(oauth2.NewClient(ctx, ts)))
 }
 
 // Name implements connectors.Connector.
 func (c *Connector) Name() string { return event.PlatformGmail }
+
+// APICalls implements connectors.CallReporter.
+func (c *Connector) APICalls() connectors.CallStats { return c.calls.Stats() }
 
 // emit sends a canonical event to out, respecting ctx cancellation.
 func (c *Connector) emit(ctx context.Context, out chan<- event.Message, m event.Message) {
@@ -198,6 +213,13 @@ func (c *Connector) Connect(ctx context.Context, out chan<- event.Message) error
 			defer wg.Done()
 			c.pollAccount(ctx, acc, out)
 		}()
+		if c.cfg.HistoryMax >= 0 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c.walkHistory(ctx, acc, out)
+			}()
+		}
 	}
 	wg.Wait()
 	return ctx.Err()

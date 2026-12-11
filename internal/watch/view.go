@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/mailclass"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
@@ -169,6 +170,15 @@ func ViewOf(e store.FeedEntry, now time.Time) map[string]any {
 		"target_id": m.TargetID,
 		"raw":       raw,
 		"event":     canon,
+	}
+	if mailclass.IsMail(m.Platform) {
+		mc := mailclass.Of(m.Platform, m.Raw, m.Sender.Email, m.Sender.IsSelf)
+		own := m.ID
+		if i := strings.IndexByte(own, ':'); i >= 0 {
+			own = own[i+1:]
+		}
+		mc.Thread = mailclass.ThreadRoot(m.Platform, m.Raw, own)
+		v["mail"] = mc
 	}
 	// gojq wants plain JSON values: round-trip once.
 	b, _ := json.Marshal(v)

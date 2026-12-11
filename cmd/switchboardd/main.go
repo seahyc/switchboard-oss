@@ -120,6 +120,8 @@ func main() {
 		gmailKeyring     = flag.String("gmail-keyring", "", "keyrings.alt PlaintextKeyring path (default: ~/.local/share/python_keyring/keyring_pass.cfg)")
 		gmailState       = flag.String("gmail-state", "", "Gmail historyId cursor file (default: ~/.switchboard/gmail-state.json)")
 		gmailAccts       = flag.String("gmail-accounts", "", "comma-separated allow-list of Gmail addresses (default: all gmail-scoped accounts)")
+		mailHistoryDays  = flag.Int("mail-history-days", 365, "how far back each Gmail mailbox's past mail is read in the background, after its last 30 days (0 = only the last 30 days)")
+		mailHistoryPace  = flag.Duration("mail-history-pace", 2*time.Second, "time between past mails read, per mailbox")
 
 		// Google Drive comments: one or more Google accounts (read-only).
 		gdriveOn    = flag.Bool("gdrive", false, "enable the Google Drive comments connector (needs -gdrive-credentials-file and -gdrive-accounts)")
@@ -465,6 +467,8 @@ func main() {
 	}
 	if *gmailOn {
 		gm, err := gmail.New(ctx, gmail.Config{
+			HistoryMax:      historyMax(*mailHistoryDays),
+			HistoryPace:     *mailHistoryPace,
 			CredentialsFile: *gmailCredentials,
 			KeyringPath:     *gmailKeyring,
 			StatePath:       *gmailState,
@@ -554,7 +558,7 @@ func main() {
 			logger.Error("accounts file", "err", err)
 			os.Exit(1)
 		}
-		legacy := legacyInstances{larkDir: *larkDir, lark: legacyLark, gdrivePoll: *gdrivePoll,
+		legacy := legacyInstances{historyMax: historyMax(*mailHistoryDays), historyPace: *mailHistoryPace, larkDir: *larkDir, lark: legacyLark, gdrivePoll: *gdrivePoll,
 			tgAppID: *tgAppID, tgAppHash: *tgAppHash, tgSession: *tgSession, waDB: *waDB}
 		if *larkMailOn && legacyLark != nil {
 			legacy.larkmail = *larkMailAcct
@@ -613,6 +617,12 @@ func main() {
 		logger.Error("daemon exited", "err", err)
 		os.Exit(1)
 	}
+}
+
+// historyMax is the Gmail history limit for -mail-history-days: at least the
+// 30 days read first.
+func historyMax(days int) time.Duration {
+	return max(time.Duration(days)*24*time.Hour, 30*24*time.Hour)
 }
 
 // secretFlags carry credentials; passing them as arguments exposes them to

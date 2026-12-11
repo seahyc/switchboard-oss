@@ -21,6 +21,16 @@ func DefaultStatePath() string {
 // it must survive restarts to avoid gaps or a full re-scan.
 type stateFile struct {
 	History map[string]uint64 `json:"history"`
+	// Past is how far back each account's past mail has been read (history.go).
+	Past map[string]pastState `json:"past,omitempty"`
+}
+
+// pastState is an account's history walk: mail at or after Before (unix
+// seconds) has been read; Done when the walk reached the end of the mailbox or
+// the configured limit.
+type pastState struct {
+	Before int64 `json:"before"`
+	Done   bool  `json:"done,omitempty"`
 }
 
 // stateStore persists per-account history cursors atomically.
@@ -66,6 +76,24 @@ func (s *stateStore) setHistoryID(account string, id uint64) error {
 		return nil // never move the cursor backwards
 	}
 	s.sf.History[account] = id
+	return s.saveLocked()
+}
+
+// past returns the account's history walk state.
+func (s *stateStore) past(account string) pastState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sf.Past[account]
+}
+
+// setPast records the account's history walk state.
+func (s *stateStore) setPast(account string, p pastState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sf.Past == nil {
+		s.sf.Past = map[string]pastState{}
+	}
+	s.sf.Past[account] = p
 	return s.saveLocked()
 }
 
