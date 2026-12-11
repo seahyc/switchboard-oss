@@ -31,8 +31,14 @@ type Scope struct {
 	ExcludeChats      []string `json:"exclude_chats,omitempty"`
 	ExcludeAccounts   []string `json:"exclude_accounts,omitempty"`
 	ExcludeDMAccounts []string `json:"exclude_dm_accounts,omitempty"`
+	// Reopen lists the data classes (OwnerOnly.Classes) the credential's
+	// audiences may read: an event of one of them, seen through an account
+	// the class re-opens, is shown though the exclusions above hide it.
+	// Derived from the subscribers file, never written in a scope.
+	Reopen []Reopen `json:"-"`
 
-	isDM func(chatID string) bool
+	isDM    func(chatID string) bool
+	classOf func(eventID string) string
 }
 
 // OwnerOnly marks what only the owner's credentials may read: every event
@@ -48,6 +54,10 @@ type OwnerOnly struct {
 	Accounts   []string                  `json:"accounts,omitempty"`
 	DMAccounts []string                  `json:"dm_accounts,omitempty"`
 	Audiences  map[string]OwnerOnlyGrant `json:"audiences,omitempty"`
+	// Classes open the marking per kind of data rather than per account
+	// (DataClass): a spouse's lane reading the owner's travel bookings from
+	// his mailbox without reading his mail.
+	Classes []DataClass `json:"classes,omitempty"`
 }
 
 // OwnerOnlyGrant is the part of the owner-only marking an audience may read.
@@ -63,6 +73,9 @@ func (o OwnerOnly) Validate() error {
 		if err := validPattern(a); err != nil {
 			return fmt.Errorf("owner_only: %w", err)
 		}
+	}
+	if err := o.validateClasses(); err != nil {
+		return err
 	}
 	for name, g := range o.Audiences {
 		if !validAudience(name) {
@@ -91,10 +104,10 @@ func (o OwnerOnly) Validate() error {
 func (o OwnerOnly) For(audiences []string) (OwnerOnly, error) {
 	open := OwnerOnlyGrant{}
 	for _, a := range audiences {
-		g, ok := o.Audiences[a]
-		if !ok {
-			return OwnerOnly{}, fmt.Errorf("audience %q is not in owner_only.audiences", a)
+		if !o.knownAudience(a) {
+			return OwnerOnly{}, fmt.Errorf("audience %q is not in owner_only.audiences or any owner_only.classes", a)
 		}
+		g := o.Audiences[a]
 		open.Accounts = append(open.Accounts, g.Accounts...)
 		open.DMAccounts = append(open.DMAccounts, g.DMAccounts...)
 	}
@@ -193,12 +206,47 @@ func (sc *Scope) ChatAllowed(platform, chatID string) bool {
 }
 
 // Allows reports whether an event of platform in chatID, seen through account,
-// is in scope.
+// is in scope. It knows no event, so no data class re-opens anything: what it
+// admits a credential reads whole (a chat).
 func (sc *Scope) Allows(platform, chatID, account string) bool {
 	if !sc.AccountAllowed(account) || !sc.ChatAllowed(platform, chatID) {
 		return false
 	}
 	return !sc.dmExcluded(chatID, account)
+}
+
+// AllowsEvent reports whether the event id, of platform in chatID, seen
+// through account, is in scope: as Allows, and an owner-only sighting is
+// shown when the event's class is one the scope re-opens for that account.
+func (sc *Scope) AllowsEvent(id, platform, chatID, account string) bool {
+	if sc == nil {
+		return true
+	}
+	if !matchAccount(sc.Accounts, account) || !sc.ChatAllowed(platform, chatID) {
+		return false
+	}
+	hiddenAcct := matchAccount(sc.ExcludeAccounts, account)
+	hiddenDM := sc.dmExcluded(chatID, account)
+	if !hiddenAcct && !hiddenDM {
+		return true
+	}
+	if len(sc.Reopen) == 0 || sc.classOf == nil || id == "" {
+		return false
+	}
+	class := sc.classOf(id)
+	if class == "" {
+		return false
+	}
+	for _, r := range sc.Reopen {
+		if r.Class != class {
+			continue
+		}
+		// Each exclusion that hides the sighting must be re-opened.
+		if (!hiddenAcct || matchAccount(r.Accounts, account)) && (!hiddenDM || matchAccount(r.DMAccounts, account)) {
+			return true
+		}
+	}
+	return false
 }
 
 // dmExcluded reports a DM seen through an ExcludeDMAccounts account. Unbound
@@ -219,6 +267,73 @@ func (sc *Scope) Bind(isDM func(chatID string) bool) *Scope {
 	c := *sc
 	c.isDM = isDM
 	return &c
+}
+
+// BindClasses returns a copy of the scope that asks classOf an event's data
+// class (nil scope stays nil).
+func (sc *Scope) BindClasses(classOf func(eventID string) string) *Scope {
+	if sc == nil {
+		return nil
+	}
+	c := *sc
+	c.classOf = classOf
+	return &c
+}
+
+// eventSQL is the scope's condition on one sighting row (account, chat and
+// event columns): accounts, DM exclusion and chat filters, with the data
+// classes the scope re-opens letting owner-only sightings back in.
+func (sc *Scope) eventSQL(platformCol, accountCol, chatCol, eventCol string) (string, []any) {
+	inc, args := patternSQL(sc.Accounts, accountCol)
+	chat, cargs := sc.chatSQL(platformCol, chatCol)
+	args = append(args, cargs...)
+	var excs []string
+	if len(sc.ExcludeAccounts) > 0 {
+		exc, eargs := patternSQL(sc.ExcludeAccounts, accountCol)
+		excs, args = append(excs, exc), append(args, eargs...)
+	}
+	dmExc, dmArgs := sc.dmSQL(accountCol, chatCol)
+	if dmExc != "" {
+		excs, args = append(excs, dmExc), append(args, dmArgs...)
+	}
+	cond := "(" + inc + " AND " + chat
+	if len(excs) == 0 {
+		return cond + ")", args
+	}
+	hidden := "(" + strings.Join(excs, " OR ") + ")"
+	var reopens []string
+	for _, r := range sc.Reopen {
+		// Re-opened only when every exclusion that hides the row is.
+		var parts []string
+		if len(sc.ExcludeAccounts) > 0 {
+			exc, eargs := patternSQL(sc.ExcludeAccounts, accountCol)
+			ok, oargs := patternSQL(r.Accounts, accountCol)
+			parts, args = append(parts, "(NOT "+exc+" OR "+ok+")"), append(append(args, eargs...), oargs...)
+		}
+		if dmExc != "" {
+			again, aargs := sc.dmSQL(accountCol, chatCol)
+			ok, oargs := patternSQL(r.DMAccounts, accountCol)
+			parts, args = append(parts, "(NOT "+again+" OR "+ok+")"), append(append(args, aargs...), oargs...)
+		}
+		parts = append(parts, eventCol+" IN (SELECT event_id FROM event_classes WHERE class = ?)")
+		args = append(args, r.Class)
+		reopens = append(reopens, "("+strings.Join(parts, " AND ")+")")
+	}
+	if len(reopens) == 0 {
+		return cond + " AND NOT " + hidden + ")", args
+	}
+	return cond + " AND (NOT " + hidden + " OR " + strings.Join(reopens, " OR ") + "))", args
+}
+
+// dmSQL is true for a DM seen through ExcludeDMAccounts ("" when none are
+// excluded). Fail closed: a chat counts as a DM unless the index gives it
+// another type.
+func (sc *Scope) dmSQL(accountCol, chatCol string) (string, []any) {
+	if len(sc.ExcludeDMAccounts) == 0 {
+		return "", nil
+	}
+	acc, args := patternSQL(sc.ExcludeDMAccounts, accountCol)
+	return "(" + acc + " AND " + chatCol + " NOT IN (SELECT chat_id FROM chats WHERE chat_type NOT IN ('dm', '')))", args
 }
 
 // accountSQL is the SQL condition on column for the scope's accounts, and its

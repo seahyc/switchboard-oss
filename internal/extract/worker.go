@@ -311,7 +311,11 @@ func memAvailableMB() (int64, bool) {
 	return 0, false
 }
 
-func memPressure() (float64, bool) {
+// memPressure is the host's memory pressure (a var so tests need not depend
+// on the machine they run on).
+var memPressure = readMemPressure
+
+func readMemPressure() (float64, bool) {
 	b, err := os.ReadFile("/proc/pressure/memory")
 	if err != nil {
 		return 0, false

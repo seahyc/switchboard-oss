@@ -1244,7 +1244,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if !scope.Allows(m.Platform, m.ChatID, m.AccountID) {
+			if !scope.AllowsEvent(m.ID, m.Platform, m.ChatID, m.AccountID) {
 				// The live stream carries first sightings only; a subscriber
 				// that must not miss sightings through its accounts reads /feed.
 				continue

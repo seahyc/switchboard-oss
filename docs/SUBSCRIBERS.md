@@ -108,6 +108,47 @@ that is not marked `"owner": true` loses them, whatever its `accounts` say:
     ]
   }
   ```
+- `classes` open the marking per kind of data instead of per account: the
+  owner's whereabouts, calendar or travel to a spouse's lane, never his
+  money, his other mail or his DMs, though they arrive through the same
+  accounts. Each class names the platforms it covers, a `match` (jq over the
+  watcher view, as in WATCHERS.md: `.mail`, `.subject`, `.text`, `.chat_type`,
+  …), the owner-only `accounts` and `dm_accounts` it re-opens (written
+  exactly as in the marking) and its `audiences`. An event's class is the
+  first, in file order, whose platforms and match take it, worked out as it
+  is stored; so a class that stays the owner's (no audiences) goes before a
+  shared one that could also take its events. A rule that fails on an event
+  gives it no class it could be shared under. Which classes exist and who
+  reads them is the file's: Switchboard names none.
+
+  A sighting the marking hides is shown to a credential holding one of the
+  class's audiences when its account is one the class re-opens; every
+  exclusion that hides it must be (a chat of unknown type counts as a DM, so
+  a class for such sources re-opens `dm_accounts` too, bounded by its
+  platforms). The feed, `/events`, `/search`, `/grep`, `/mentions`,
+  `/message`, `/mail/thread` and `/media` apply classes; reads of a whole chat
+  (`/read`, `/chats`, `/accounts`) do not, so a class never opens a chat.
+  Events stored before the classes, or before they changed, are classified
+  in the background at start and re-open nothing until then.
+
+  ```json
+  {
+    "owner_only": {
+      "accounts": ["openenvelope:*", "gmail:me@example.com"],
+      "dm_accounts": ["*"],
+      "classes": [
+        {"name": "money", "platforms": ["gmail"], "match": ".text | test(\"(?i)debited|statement\")"},
+        {"name": "travel", "platforms": ["gmail"], "match": ".mail.kind == \"notification\" and (.subject | test(\"(?i)e-ticket|itinerary\"))",
+         "accounts": ["gmail:me@example.com"], "dm_accounts": ["*"], "audiences": ["spouse"]},
+        {"name": "whereabouts", "platforms": ["openenvelope"], "match": "true",
+         "accounts": ["openenvelope:*"], "dm_accounts": ["*"], "audiences": ["spouse"]}
+      ]
+    },
+    "subscribers": [
+      {"name": "spouse-lane", "watch": false, "audiences": ["spouse"], "token_sha256": "…", "scope": {"accounts": ["*"]}}
+    ]
+  }
+  ```
 - Give each lane that acts for someone other than the owner its own
   non-owner credential, never the owner's or the read credential (which
   reads everything). `"watch": false` keeps such a credential off the watcher

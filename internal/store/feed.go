@@ -227,11 +227,9 @@ func (s *Store) FeedWith(ctx context.Context, after int64, limit int, scope *Sco
 	      WHERE f.seq > ? AND f.seq <= ?`
 	var scopeArgs []any
 	if scope != nil {
-		acc, accArgs := scope.accountSQL("f.account_id")
-		dm, dmArgs := scope.exclusionSQL("f.account_id", "f.chat_id")
-		chat, chatArgs := scope.chatSQL("f.platform", "f.chat_id")
-		q += " AND " + acc + " AND " + dm + " AND " + chat
-		scopeArgs = append(append(accArgs, dmArgs...), chatArgs...)
+		cond, condArgs := scope.eventSQL("f.platform", "f.account_id", "f.chat_id", "f.event_id")
+		q += " AND " + cond
+		scopeArgs = condArgs
 	}
 	q += fmt.Sprintf(" ORDER BY f.seq LIMIT %d", scan)
 	from, scanned, full := after, after, false
@@ -547,7 +545,7 @@ func (s *Store) ScopeMessages(ctx context.Context, msgs []event.Message, scope *
 	scope = s.BindScope(ctx, scope)
 	var others []string
 	for _, m := range msgs {
-		if !scope.Allows(m.Platform, m.ChatID, m.AccountID) {
+		if !scope.AllowsEvent(m.ID, m.Platform, m.ChatID, m.AccountID) {
 			others = append(others, m.ID)
 		}
 	}
@@ -560,12 +558,12 @@ func (s *Store) ScopeMessages(ctx context.Context, msgs []event.Message, scope *
 	}
 	out := make([]event.Message, 0, len(msgs))
 	for _, m := range msgs {
-		if scope.Allows(m.Platform, m.ChatID, m.AccountID) {
+		if scope.AllowsEvent(m.ID, m.Platform, m.ChatID, m.AccountID) {
 			out = append(out, m)
 			continue
 		}
 		for _, sg := range seen[m.ID] {
-			if scope.Allows(sg.Platform, sg.ChatID, sg.AccountID) {
+			if scope.AllowsEvent(m.ID, sg.Platform, sg.ChatID, sg.AccountID) {
 				m.Platform, m.AccountID, m.ChatID = sg.Platform, sg.AccountID, sg.ChatID
 				out = append(out, m)
 				break
@@ -759,7 +757,13 @@ func (s *Store) FeedRow(ctx context.Context, seq int64) (FeedEntry, bool, error)
 // chats are direct messages (ExcludeDMAccounts). A chat the index lacks, or
 // whose type is empty, counts as a DM. Known types are cached.
 func (s *Store) BindScope(ctx context.Context, scope *Scope) *Scope {
-	if scope == nil || len(scope.ExcludeDMAccounts) == 0 {
+	if scope == nil {
+		return scope
+	}
+	if len(scope.Reopen) > 0 {
+		scope = scope.BindClasses(func(id string) string { return s.EventClass(ctx, id) })
+	}
+	if len(scope.ExcludeDMAccounts) == 0 {
 		return scope
 	}
 	return scope.Bind(func(chatID string) bool {

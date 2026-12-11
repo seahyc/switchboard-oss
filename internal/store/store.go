@@ -59,6 +59,8 @@ type Store struct {
 	outcomeCh chan struct{}
 	// chatTypes caches chats.chat_type for scopes that hide DMs (BindScope).
 	chatTypes sync.Map
+	// classes classifies appended events into data classes (classes.go).
+	classes classifier
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies the
@@ -511,6 +513,9 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 			if err := requeueFirst(ctx, tx, m); err != nil {
 				return AppendResult{}, err
 			}
+			if err := s.classifyIn(ctx, tx, m.ID, m, true); err != nil {
+				return AppendResult{}, fmt.Errorf("classify: %w", err)
+			}
 			if err := tx.Commit(); err != nil {
 				return AppendResult{}, err
 			}
@@ -531,6 +536,9 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 	if _, err := recordSighting(ctx, tx, m.ID, m, true); err != nil {
 		return AppendResult{}, err
 	}
+	if err := s.classifyIn(ctx, tx, m.ID, m, true); err != nil {
+		return AppendResult{}, fmt.Errorf("classify: %w", err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		return AppendResult{}, err
@@ -545,6 +553,10 @@ func (s *Store) commitSighting(ctx context.Context, tx *sql.Tx, id string, m eve
 	added, err := recordSighting(ctx, tx, id, m, false)
 	if err != nil {
 		return AppendResult{}, err
+	}
+	// An event stored before the classes were set is classified when seen.
+	if err := s.classifyIn(ctx, tx, id, m, false); err != nil {
+		return AppendResult{}, fmt.Errorf("classify: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return AppendResult{}, err
