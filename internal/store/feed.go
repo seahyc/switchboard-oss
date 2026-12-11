@@ -25,7 +25,8 @@ import (
 // seen seq N has seen every row below it: a subscriber that stores the last seq
 // it processed and asks for what is after it misses nothing and, after a crash
 // before it stored the seq, sees some rows again (at least once; the event id is
-// the idempotency key).
+// the idempotency key, except that an empty placeholder whose content arrives
+// later is put on the feed again under the same id: see requeueFirst).
 //
 // chat_accounts records which accounts have seen each chat, so a scoped
 // subscriber's chat list and reads are limited to chats its accounts are in.
@@ -142,6 +143,13 @@ func recordSighting(ctx context.Context, tx *sql.Tx, id string, m event.Message,
 func requeueFirst(ctx context.Context, tx *sql.Tx, m event.Message) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM event_feed WHERE event_id=? AND account_id=?`, m.ID, m.AccountID); err != nil {
 		return fmt.Errorf("feed: requeue: %w", err)
+	}
+	// The watchers decided the empty placeholder; the event is decided once per
+	// subscriber, so its live outcome would keep the real content from ever being
+	// decided. Keep the old outcome for the record under another source and let
+	// the requeued sighting be decided afresh.
+	if _, err := tx.ExecContext(ctx, `UPDATE watch_outcomes SET source='superseded' WHERE event_id=? AND source='live'`, m.ID); err != nil {
+		return fmt.Errorf("feed: requeue: supersede outcomes: %w", err)
 	}
 	_, err := recordSighting(ctx, tx, m.ID, m, true)
 	return err

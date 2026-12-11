@@ -329,7 +329,7 @@ func (s *Store) WatchAuditRows(ctx context.Context, sub string, after int64, lim
 type Outcome struct {
 	ID             int64           `json:"id"`
 	Subscriber     string          `json:"subscriber"`
-	Source         string          `json:"source"` // live, replay (from the DLQ), decide (asked through /decide)
+	Source         string          `json:"source"` // live, replay (from the DLQ), decide (asked through /decide), superseded (a live decision of a placeholder whose content came later)
 	Seq            int64           `json:"seq,omitempty"`
 	EventID        string          `json:"event_id"`
 	AccountID      string          `json:"account_id,omitempty"`
