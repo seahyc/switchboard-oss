@@ -23,6 +23,7 @@ import (
 
 	waLog "go.mau.fi/whatsmeow/util/log"
 
+	"github.com/seahyc/switchboard-oss/internal/accounts"
 	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
@@ -54,6 +55,7 @@ func main() {
 		outboundPerMin        = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
 		outboundPerDay        = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
 		botTokenFile          = flag.String("bot-token-file", "", "private bot API credential file, generated when missing; empty disables it. The bot credential reads only the bot inbox and sends only as a connector's own bot (the Lark app's bot), never as the user")
+		accountsFile          = flag.String("accounts-file", "", "private JSON file of further connected accounts, each its own connector instance (Gmail, Drive, Lark apps and their bots): {\"accounts\":[{\"id\",\"platform\",\"kind\",\"owner\",…}]}; see internal/accounts. The per-platform flags keep configuring the first (legacy) instance of each platform")
 		subscribersFile       = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
 		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
 		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /bot/send with ack_for), and after the owner's approval (POST /bot/request) reply to that request for this long (e.g. 2h; 0 = off)")
@@ -350,10 +352,12 @@ func main() {
 			logger.Info("registered connector", "platform", "whatsapp", "db", *waDB)
 		}
 	}
+	var legacyLark *lark.Connector
 	if *larkDir != "" {
 		if lk, err := lark.New(*larkDir); err != nil {
 			logger.Error("lark connector init failed — skipping", "err", err)
 		} else {
+			legacyLark = lk
 			d.Register(lk)
 			logger.Info("registered connector", "platform", "lark", "config", *larkDir)
 			if *larkMailOn {
@@ -455,6 +459,22 @@ func main() {
 			}
 			logger.Info("registered connector", "platform", "meta", "networks", *metaNetworks)
 		}
+	}
+	if *accountsFile != "" {
+		accs, err := accounts.Load(*accountsFile)
+		if err != nil {
+			logger.Error("accounts file", "err", err)
+			os.Exit(1)
+		}
+		legacy := legacyInstances{larkDir: *larkDir, lark: legacyLark, gdrivePoll: *gdrivePoll}
+		if *gmailOn {
+			legacy.gmail = splitNonEmpty(*gmailAccts)
+			legacy.gmailAll = len(legacy.gmail) == 0
+		}
+		if *gdriveOn {
+			legacy.gdrive = splitNonEmpty(*gdriveAccts)
+		}
+		registerAccounts(ctx, d, accs, legacy, logger)
 	}
 	if *igBrowser {
 		sessFile := *igSessionFile

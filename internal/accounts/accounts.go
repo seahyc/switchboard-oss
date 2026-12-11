@@ -1,0 +1,167 @@
+// Package accounts reads the -accounts-file: the connected accounts beyond the
+// ones the per-platform flags configure. Every account is an equal: each runs
+// as its own connector instance, with its own credentials, cursor (state file),
+// health (/connectors/<id>/health) and backfill, and a platform may have
+// several.
+//
+//	{"accounts": [
+//	  {"id": "gmail:bot@example.com",  "platform": "gmail",  "kind": "user", "owner": false,
+//	   "credentials_file": "/private/bot-google.json"},
+//	  {"id": "gmail:me@work.example",  "platform": "gmail",  "kind": "user", "keyring": true},
+//	  {"id": "gdrive:bot@example.com", "platform": "gdrive", "kind": "user", "owner": false,
+//	   "credentials_file": "/private/bot-google.json", "files": ["<file id>"]},
+//	  {"id": "lark:me",  "platform": "lark", "kind": "user", "config_dir": "/private/lark-app"},
+//	  {"id": "lark:bot", "platform": "lark", "kind": "bot",  "config_dir": "/private/lark-app"}
+//	]}
+//
+// For Gmail and Drive the id is the account id, "<platform>:<address>". A Lark
+// app is one instance that reads as its user and, when a "kind": "bot" entry
+// names the same config_dir, as its bot; their account ids (lark:<open_id>) are
+// learnt at connect and shown by GET /connectors. owner is false for an account
+// that is not the user's own (a bot's mailbox): it never counts as the user.
+//
+// Telegram and WhatsApp count some ids per account, so a second account there
+// needs ids qualified by account first; the file refuses them until then.
+package accounts
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/seahyc/switchboard-oss/internal/privatefs"
+)
+
+// Kinds of account.
+const (
+	KindUser = "user"
+	KindBot  = "bot"
+)
+
+// Account is one connected account.
+type Account struct {
+	ID       string `json:"id"`
+	Platform string `json:"platform"`
+	Kind     string `json:"kind"`
+	// Owner is false for an account that is not the user's own. Default true
+	// for kind user, always false for kind bot.
+	Owner *bool `json:"owner,omitempty"`
+
+	CredentialsFile string   `json:"credentials_file,omitempty"` // gmail, gdrive
+	Keyring         bool     `json:"keyring,omitempty"`          // gmail: the keyrings.alt store instead of a file
+	KeyringPath     string   `json:"keyring_path,omitempty"`     // gmail: default the connector's
+	StateFile       string   `json:"state_file,omitempty"`       // gmail, gdrive: cursor file (default <state dir>/<platform>-<address>.json)
+	Files           []string `json:"files,omitempty"`            // gdrive: file ids always watched
+	ConfigDir       string   `json:"config_dir,omitempty"`       // lark: the app's config dir
+}
+
+// IsOwner reports whether the account is the user's own.
+func (a Account) IsOwner() bool {
+	if a.Kind == KindBot {
+		return false
+	}
+	return a.Owner == nil || *a.Owner
+}
+
+// Address is the part of a Gmail or Drive id after the platform.
+func (a Account) Address() string {
+	_, addr, _ := strings.Cut(a.ID, ":")
+	return addr
+}
+
+// File is the -accounts-file format.
+type File struct {
+	Accounts []Account `json:"accounts"`
+}
+
+// Load reads and checks a private accounts file.
+func Load(path string) ([]Account, error) {
+	b, err := privatefs.ReadSecret(path)
+	if err != nil {
+		return nil, fmt.Errorf("accounts %s: %w", path, err)
+	}
+	return Parse(b)
+}
+
+// Parse parses and checks an accounts file's content.
+func Parse(b []byte) ([]Account, error) {
+	var f File
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("accounts: %w", err)
+	}
+	seen := map[string]bool{}
+	larkUsers := map[string]bool{}
+	for i := range f.Accounts {
+		a := &f.Accounts[i]
+		a.ID = strings.TrimSpace(a.ID)
+		if a.Kind == "" {
+			a.Kind = KindUser
+		}
+		where := fmt.Sprintf("accounts[%d] %s", i, a.ID)
+		if a.ID == "" || strings.ContainsAny(a.ID, " /\\?#") {
+			return nil, fmt.Errorf("accounts[%d]: id is required and has no spaces, slashes, ? or #", i)
+		}
+		if seen[a.ID] {
+			return nil, fmt.Errorf("%s: duplicate id", where)
+		}
+		seen[a.ID] = true
+		if a.Kind != KindUser && a.Kind != KindBot {
+			return nil, fmt.Errorf("%s: kind is user or bot", where)
+		}
+		switch a.Platform {
+		case "gmail", "gdrive":
+			if !strings.HasPrefix(a.ID, a.Platform+":") || !strings.Contains(a.Address(), "@") {
+				return nil, fmt.Errorf("%s: id must be %s:<address>", where, a.Platform)
+			}
+			a.ID = a.Platform + ":" + strings.ToLower(a.Address())
+			if (a.CredentialsFile == "") == !(a.Keyring && a.Platform == "gmail") {
+				return nil, fmt.Errorf("%s: give credentials_file (or, for gmail only, keyring), not both", where)
+			}
+			if a.ConfigDir != "" {
+				return nil, fmt.Errorf("%s: config_dir is for lark", where)
+			}
+			if a.Platform == "gmail" && len(a.Files) > 0 {
+				return nil, fmt.Errorf("%s: files is for gdrive", where)
+			}
+		case "lark":
+			if a.ConfigDir == "" || !filepath.IsAbs(a.ConfigDir) {
+				return nil, fmt.Errorf("%s: lark needs an absolute config_dir", where)
+			}
+			a.ConfigDir = filepath.Clean(a.ConfigDir)
+			if a.CredentialsFile != "" || a.Keyring || a.StateFile != "" || len(a.Files) > 0 {
+				return nil, fmt.Errorf("%s: lark takes only config_dir", where)
+			}
+			if a.Kind == KindUser {
+				if larkUsers[a.ConfigDir] {
+					return nil, fmt.Errorf("%s: a second user entry for the same Lark app", where)
+				}
+				larkUsers[a.ConfigDir] = true
+			}
+		case "telegram", "whatsapp":
+			return nil, fmt.Errorf("%s: a further %s account needs ids qualified by account, not supported yet", where, a.Platform)
+		default:
+			return nil, fmt.Errorf("%s: platform %q is not supported in the accounts file", where, a.Platform)
+		}
+		if a.Platform != "lark" && a.Kind == KindBot {
+			return nil, fmt.Errorf("%s: kind bot is a Lark app's bot; a bot's own mailbox is kind user with owner false", where)
+		}
+	}
+	return f.Accounts, nil
+}
+
+// StatePath is the account's cursor file: StateFile, or one per account in dir.
+func (a Account) StatePath(dir string) string {
+	if a.StateFile != "" {
+		return a.StateFile
+	}
+	safe := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' || r == '@' {
+			return r
+		}
+		return '_'
+	}, strings.ToLower(a.Address()))
+	return filepath.Join(dir, a.Platform+"-"+safe+".json")
+}

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS event_feed (
     UNIQUE(event_id, account_id)
 );
 CREATE INDEX IF NOT EXISTS idx_event_feed_chat ON event_feed(chat_id, first);
+CREATE INDEX IF NOT EXISTS idx_event_feed_account ON event_feed(account_id, seq);
 CREATE TABLE IF NOT EXISTS chat_accounts (
     chat_id    TEXT NOT NULL,
     account_id TEXT NOT NULL,
@@ -553,4 +554,23 @@ func (s *Store) FeedHead(ctx context.Context) (int64, error) {
 	var head int64
 	err := s.roDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM event_feed`).Scan(&head)
 	return head, err
+}
+
+// AccountsNewest is when the newest sighting through any of accounts was
+// recorded, and which account it was. Zero when none.
+func (s *Store) AccountsNewest(ctx context.Context, accounts []string) (newest time.Time, account string, err error) {
+	for _, a := range accounts {
+		var at string
+		err := s.roDB.QueryRowContext(ctx, `SELECT at FROM event_feed WHERE account_id = ? ORDER BY seq DESC LIMIT 1`, a).Scan(&at)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return time.Time{}, "", err
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, at); perr == nil && t.After(newest) {
+			newest, account = t.UTC(), a
+		}
+	}
+	return newest, account, nil
 }
