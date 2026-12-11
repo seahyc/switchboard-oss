@@ -1877,7 +1877,7 @@ var sqlGuardRe = regexp.MustCompile(`(?is)^\s*(select|with)\b`)
 // sqlForbiddenRe rejects dangerous tokens even inside an otherwise-SELECT statement
 // (belt-and-suspenders on top of the mode=ro conn): ATTACH (could reach another db),
 // PRAGMA (settings), and write DML keywords.
-var sqlForbiddenRe = regexp.MustCompile(`(?is)\b(attach|detach|pragma|insert|update|delete|drop|create|alter|replace|vacuum|reindex|truncate)\b`)
+var sqlForbiddenRe = regexp.MustCompile(`(?is)\b(attach|detach|pragma|insert|update|delete|drop|create|alter|replace|vacuum|reindex|truncate|load_extension)\b`)
 
 // guardReadOnlySQL validates a query_sql passthrough is a SINGLE read-only SELECT/CTE
 // (#36): exactly one statement (no embedded ';'), starting with SELECT/WITH, with no

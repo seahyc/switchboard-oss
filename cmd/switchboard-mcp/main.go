@@ -303,7 +303,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(map[string]string{"chat_id": res.ChatID, "resolved_name": res.ResolvedName}, err)
 	})
 
-	s.AddTool(mcp.NewTool("ig_profile",
+	addAdmin(mcp.NewTool("ig_profile",
 		mcp.WithDescription("Browse an Instagram profile as the user (READ-ONLY) — the structured card you'd "+
 			"see visiting their page: name, bio, verified, public/private, follower/following/post counts, "+
 			"MUTUAL-FOLLOW status (you_follow / follows_you / mutual), business + category, and recent posts "+
@@ -319,7 +319,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(card, err)
 	})
 
-	s.AddTool(mcp.NewTool("ig_stories",
+	addAdmin(mcp.NewTool("ig_stories",
 		mcp.WithDescription("List who in the user's Instagram network has a LIVE story right now (READ-ONLY): "+
 			"handle, name, when it was posted, media count, and whether the user has seen it. Stories expire in 24h. "+
 			"Home-IP proxied; read-only."),
@@ -328,7 +328,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(res, err)
 	})
 
-	s.AddTool(mcp.NewTool("ig_feed",
+	addAdmin(mcp.NewTool("ig_feed",
 		mcp.WithDescription("Read the user's Instagram HOME FEED — recent posts from people they follow (READ-ONLY): "+
 			"author handle, caption, media type, like/comment counts, permalink, and timestamp. "+
 			"limit (default 10) auto-paginates internally to return ~that many real posts (IG's first page is "+
@@ -343,7 +343,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(res, err)
 	})
 
-	s.AddTool(mcp.NewTool("ig_following_feed",
+	addAdmin(mcp.NewTool("ig_following_feed",
 		mcp.WithDescription("Recent posts from ONLY the accounts the user follows, newest-first, with ZERO "+
 			"recommended/suggested posts or ads (READ-ONLY). This is the 'what have the people I follow "+
 			"posted lately' feed — unlike ig_feed (the algorithmic home feed, which interleaves "+
@@ -356,7 +356,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(res, err)
 	})
 
-	s.AddTool(mcp.NewTool("ig_following",
+	addAdmin(mcp.NewTool("ig_following",
 		mcp.WithDescription("The COMPLETE list of Instagram accounts the user follows (READ-ONLY), each enriched "+
 			"with friend-vs-creator signals: handle, name, user_id, mutual-follow, follower/following counts, bio, "+
 			"is_business, category. Use this (not ig_following_feed, which only shows recent posters) when you need "+
@@ -366,7 +366,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(res, err)
 	})
 
-	s.AddTool(mcp.NewTool("x_following_feed",
+	addAdmin(mcp.NewTool("x_following_feed",
 		mcp.WithDescription("The user's X.com (Twitter) chronological 'Following' timeline — recent posts from "+
 			"ONLY the accounts they follow, newest-first, with promoted/ads dropped (READ-ONLY). Returns posts "+
 			"as social_activity cards: author handle, display name, content, media, engagement (likes/retweets/"+
@@ -377,7 +377,7 @@ func registerTools(s *server.MCPServer, c *api.Client, caps api.Capabilities) {
 		return jsonResult(res, err)
 	})
 
-	s.AddTool(mcp.NewTool("x_profile",
+	addAdmin(mcp.NewTool("x_profile",
 		mcp.WithDescription("A read-only X.com profile card for a handle — name, bio, follower/following/tweet "+
 			"counts, verified flag, and the account's recent tweets (as social_activity cards). Home-IP proxied; read-only."),
 		mcp.WithString("handle", mcp.Required(), mcp.Description("X handle, with or without @ (e.g. exampledev)")),

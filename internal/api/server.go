@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -832,12 +833,21 @@ func (s *Server) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
-	if meta.MIME != "" {
-		w.Header().Set("Content-Type", meta.MIME)
+	// The type and the name come from whoever sent the file. Serve them so no
+	// browser renders the bytes as a page: a declared type only if it parses,
+	// always as a download, and never sniffed.
+	ctype := "application/octet-stream"
+	if mt, params, perr := mime.ParseMediaType(meta.MIME); perr == nil {
+		ctype = mime.FormatMediaType(mt, params)
 	}
+	w.Header().Set("Content-Type", ctype)
+	disposition := "attachment"
 	if meta.Name != "" {
-		w.Header().Set("Content-Disposition", "inline; filename=\""+meta.Name+"\"")
+		if d := mime.FormatMediaType("attachment", map[string]string{"filename": meta.Name}); d != "" {
+			disposition = d
+		}
 	}
+	w.Header().Set("Content-Disposition", disposition)
 	_, _ = io.Copy(w, rc)
 }
 

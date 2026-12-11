@@ -208,6 +208,7 @@ func (m *Manager) OnIngest(msg event.Message) {
 			Name:     a.Name,
 			FetchRef: ref,
 			MsgTS:    msg.TS,
+			Size:     a.Size,
 		})
 	}
 	if len(items) == 0 {
@@ -347,6 +348,13 @@ func (m *Manager) fetchStore(ctx context.Context, row store.MediaRow, onDemand b
 	if !ok || row.FetchRef == "" {
 		_ = m.st.MarkMediaFailed(ctx, row.ID, "no downloader or empty ref")
 		return fmt.Errorf("no downloader/ref for %s", row.Platform)
+	}
+	// Connectors hold a download in memory before it is streamed to disk, so a
+	// sender-declared size over the ceiling is skipped before fetching: anyone
+	// who can message the user could otherwise exhaust the daemon's memory.
+	if row.Size > m.cfg.PerFileMax {
+		_ = m.st.MarkMediaSkipped(ctx, row.ID, fmt.Sprintf("too large (> %d bytes)", m.cfg.PerFileMax))
+		return fmt.Errorf("%w: declared %d bytes", errTooLarge, row.Size)
 	}
 	// Free-disk floor: never START a download that could push free space below the
 	// floor (evicts oldest media first if short). Deferred rows stay pending.

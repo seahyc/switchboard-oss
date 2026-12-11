@@ -79,6 +79,10 @@ switchboard list-proposals [--limit N] [--offset N]   # pending identity-merge p
 
 ## Social browse (Instagram / X — read-only)
 
+These browse live as the user's logged-in accounts, so they need the
+administrator token (`--admin`); with the read token they are refused. The
+stored social log below (`social-activity`) works with the read token.
+
 ```
 switchboard ig-following-feed [--limit N]   # recent posts from accounts the user follows
 switchboard ig-following                    # the complete follow list (enriched)
@@ -104,7 +108,7 @@ not rank or filter them. Prefer `social-activity` over `query-sql` for the socia
 ```
 switchboard observability        # per-platform ingest coverage + connector health + lag
 switchboard auth-status PLATFORM   # connector login/health; needs the administrator token (--admin)
-switchboard group-invite --chat <chat_id>   # a group's shareable invite link (WhatsApp)
+switchboard group-invite --chat <chat_id>   # a group's invite link (WhatsApp); needs the administrator token (--admin): anyone with the link can join
 ```
 
 ## Tips

@@ -85,6 +85,19 @@ func tokenEqual(got, want string) bool {
 	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
+// adminReadPath reports whether a GET needs the administrator credential even
+// though it changes nothing here:
+//   - /group-invite returns a live join link: whoever holds it can add
+//     strangers to the user's groups, which is more than reading the archive;
+//   - /auth/status describes connector sessions;
+//   - /instagram/* and /x/* browse live as the user's logged-in accounts, so a
+//     reader could drive lookups that platforms treat as abuse.
+func adminReadPath(r *http.Request) bool {
+	p := r.URL.Path
+	return p == "/group-invite" || p == "/auth/status" ||
+		strings.HasPrefix(p, "/instagram/") || strings.HasPrefix(p, "/x/")
+}
+
 // outboundPath reports whether a request writes to other people.
 func outboundPath(r *http.Request) bool {
 	switch r.URL.Path {
@@ -98,7 +111,14 @@ func outboundPath(r *http.Request) bool {
 
 func SecureHandler(next http.Handler, policy Policy) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" {
+		// Responses hold private messages: never cache, sniff, frame or run them.
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
+		h.Set("Referrer-Policy", "no-referrer")
+		// Browsers mark cross-site requests; no client of this API is a web page.
+		if site := r.Header.Get("Sec-Fetch-Site"); r.Header.Get("Origin") != "" || (site != "" && site != "none") {
 			http.Error(w, "browser origins are not allowed", http.StatusForbidden)
 			return
 		}
@@ -145,7 +165,7 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 			return
 		}
 		outbound := outboundPath(r)
-		readOnly := r.Method == http.MethodGet && r.URL.Path != "/auth/status"
+		readOnly := r.Method == http.MethodGet && !adminReadPath(r)
 		if r.Method == http.MethodPost && (r.URL.Path == "/query-sql" || r.URL.Path == "/feed/ack") {
 			// query-sql only reads; feed/ack writes only the caller's own cursor.
 			readOnly = true

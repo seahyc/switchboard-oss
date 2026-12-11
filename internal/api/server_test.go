@@ -186,6 +186,12 @@ func (f *fakeBackend) MediaInfo(_ context.Context, id string) (MediaMeta, error)
 	return MediaMeta{ID: id, Type: "image", MIME: "image/jpeg", Size: 3, Stored: true, LocalPath: "/blobs/" + id}, nil
 }
 func (f *fakeBackend) MediaStream(_ context.Context, id string) (io.ReadCloser, MediaMeta, error) {
+	if id == "hostile" { // what a sender controls: the declared type and the file name
+		return io.NopCloser(strings.NewReader("<script>")), MediaMeta{ID: id, MIME: "text/html", Name: "a\"; b.html"}, nil
+	}
+	if id == "badtype" {
+		return io.NopCloser(strings.NewReader("x")), MediaMeta{ID: id, MIME: "not a type", Name: ""}, nil
+	}
 	return io.NopCloser(strings.NewReader("img")), MediaMeta{ID: id, MIME: "image/jpeg", Name: "x.jpg"}, nil
 }
 func (f *fakeBackend) ReprojectMedia(_ context.Context, _ string) (int, error) { return 0, nil }
@@ -548,5 +554,40 @@ func TestAPIPushStream(t *testing.T) {
 	}
 	if !strings.Contains(got, "whatsapp:Z") {
 		t.Fatalf("push stream missing event, got %q", got)
+	}
+}
+
+// Media bytes come from other people: they are always served as a download, a
+// sender's file name cannot break out of the header, and an unparseable type
+// falls back to octet-stream.
+func TestMediaStreamIsAlwaysADownload(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(SecureHandler(NewServer(&fakeBackend{st: st}, NewHub()).Handler(), Policy{ReadToken: "reader-token"}))
+	defer srv.Close()
+	get := func(id string) *http.Response {
+		req, _ := http.NewRequest("GET", srv.URL+"/media/"+id, nil)
+		req.Header.Set("Authorization", "Bearer reader-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+	r := get("hostile")
+	if got := r.Header.Get("Content-Disposition"); got != `attachment; filename="a\"; b.html"` {
+		t.Fatalf("disposition = %q", got)
+	}
+	if r.Header.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(r.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("missing hardening headers: %v", r.Header)
+	}
+	if got := get("badtype").Header.Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("unparseable type served as %q", got)
+	}
+	if got := get("ok").Header.Get("Content-Disposition"); got != `attachment; filename=x.jpg` {
+		t.Fatalf("plain name disposition = %q", got)
 	}
 }
