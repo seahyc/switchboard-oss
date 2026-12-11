@@ -35,8 +35,8 @@ func TestResolverSlugCollisionKeepsMembers(t *testing.T) {
 		t.Fatalf("want both identities on canon-phone-6580002222, got %+v", cd)
 	}
 	// Absorb it into an email canonical, then observe the first identity again.
-	r.Observe(identity{Platform: "gmail", UserID: "dana@x.io", Names: NameSet{Display: "Dana"}, Email: "dana@x.io"})
-	r.ForceMerge("canon-phone-6580002222", "canon-email-dana-x-io")
+	r.Observe(identity{Platform: "gmail", UserID: "dana@example.com", Names: NameSet{Display: "Dana"}, Email: "dana@example.com"})
+	r.ForceMerge("canon-phone-6580002222", "canon-email-dana-example-com")
 	checkIndexes(t, r)
 	r.Observe(waID("wa1", "Dana", "+6580002222", "")) // panicked before the fix
 	checkIndexes(t, r)
@@ -48,7 +48,7 @@ func TestResolverIndexesStayLive(t *testing.T) {
 		rng := rand.New(rand.NewSource(seed))
 		r := NewResolver()
 		phones := []string{"+6580000001", "6580000001", "+6580000002", ""}
-		emails := []string{"a@x.io", "b@x.io", ""}
+		emails := []string{"a@example.com", "b@example.com", ""}
 		plats := []string{"whatsapp", "telegram", "instagram"}
 		for i := 0; i < 40; i++ {
 			if rng.Intn(5) == 0 {
