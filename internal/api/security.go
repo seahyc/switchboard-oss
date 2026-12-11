@@ -50,6 +50,9 @@ type Capabilities struct {
 	// Subscriber and Scope name a scoped credential and what it may read.
 	Subscriber string       `json:"subscriber,omitempty"`
 	Scope      *store.Scope `json:"scope,omitempty"`
+	// OwnerOnlyHidden: the owner-only accounts and DMs are out of this
+	// credential's reach (the subscribers file's owner_only).
+	OwnerOnlyHidden bool `json:"owner_only_hidden,omitempty"`
 }
 
 const (

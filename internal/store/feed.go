@@ -220,9 +220,10 @@ func (s *Store) FeedWith(ctx context.Context, after int64, limit int, scope *Sco
 	var scopeArgs []any
 	if scope != nil {
 		acc, accArgs := scope.accountSQL("f.account_id")
+		dm, dmArgs := scope.exclusionSQL("f.account_id", "f.chat_id")
 		chat, chatArgs := scope.chatSQL("f.platform", "f.chat_id")
-		q += " AND " + acc + " AND " + chat
-		scopeArgs = append(accArgs, chatArgs...)
+		q += " AND " + acc + " AND " + dm + " AND " + chat
+		scopeArgs = append(append(accArgs, dmArgs...), chatArgs...)
 	}
 	q += fmt.Sprintf(" ORDER BY f.seq LIMIT %d", scan)
 	from, scanned, full := after, after, false
@@ -523,6 +524,7 @@ func (s *Store) ScopeMessages(ctx context.Context, msgs []event.Message, scope *
 	if scope == nil {
 		return msgs, nil
 	}
+	scope = s.BindScope(ctx, scope)
 	var others []string
 	for _, m := range msgs {
 		if !scope.Allows(m.Platform, m.ChatID, m.AccountID) {
@@ -559,6 +561,7 @@ func (s *Store) ChatInScope(ctx context.Context, chatID string, scope *Scope) (b
 	if scope == nil {
 		return true, nil
 	}
+	scope = s.BindScope(ctx, scope)
 	rows, err := s.roDB.QueryContext(ctx, `SELECT account_id FROM chat_accounts WHERE chat_id = ?`, chatID)
 	if err != nil {
 		return false, err
@@ -730,4 +733,28 @@ func (s *Store) FeedRow(ctx context.Context, seq int64) (FeedEntry, bool, error)
 		return FeedEntry{}, false, nil
 	}
 	return page.Entries[0], true, nil
+}
+
+// BindScope returns scope bound to the chat index: Allows then knows which
+// chats are direct messages (ExcludeDMAccounts). A chat the index lacks, or
+// whose type is empty, counts as a DM. Known types are cached.
+func (s *Store) BindScope(ctx context.Context, scope *Scope) *Scope {
+	if scope == nil || len(scope.ExcludeDMAccounts) == 0 {
+		return scope
+	}
+	return scope.Bind(func(chatID string) bool {
+		// Only a known type other than a DM lets the chat through: an empty
+		// or missing type counts as a DM (fail closed). Known types are cached.
+		if v, ok := s.chatTypes.Load(chatID); ok {
+			return v.(string) == event.ChatDM || v.(string) == ""
+		}
+		var t string
+		if err := s.roDB.QueryRowContext(ctx, `SELECT chat_type FROM chats WHERE chat_id = ?`, chatID).Scan(&t); err != nil {
+			return true
+		}
+		if t != "" {
+			s.chatTypes.Store(chatID, t)
+		}
+		return t == event.ChatDM || t == ""
+	})
 }

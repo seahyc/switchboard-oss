@@ -56,6 +56,8 @@ type Store struct {
 	feedCh chan struct{}
 	// outcomeCh is closed at the next recorded watch outcome (OutcomesChanged).
 	outcomeCh chan struct{}
+	// chatTypes caches chats.chat_type for scopes that hide DMs (BindScope).
+	chatTypes sync.Map
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies the
@@ -1144,9 +1146,10 @@ func (s *Store) listChats(ctx context.Context, platform string, since time.Time,
 	var args []any
 	if scope != nil {
 		acc, accArgs := scope.accountSQL("ca.account_id")
+		dm, dmArgs := scope.exclusionSQL("ca.account_id", "ca.chat_id")
 		chat, chatArgs := scope.chatSQL("platform", "chat_id")
-		conds = append(conds, "chat_id IN (SELECT ca.chat_id FROM chat_accounts ca WHERE "+acc+")", chat)
-		args = append(append(args, accArgs...), chatArgs...)
+		conds = append(conds, "chat_id IN (SELECT ca.chat_id FROM chat_accounts ca WHERE "+acc+" AND "+dm+")", chat)
+		args = append(append(append(args, accArgs...), dmArgs...), chatArgs...)
 	}
 	if platform != "" {
 		conds = append(conds, "platform = ?")
