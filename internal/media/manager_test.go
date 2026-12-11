@@ -420,3 +420,33 @@ func countBlobs(t *testing.T, root string) int {
 	})
 	return n
 }
+
+// A sender-declared size over the ceiling is skipped before any download, so a
+// huge attachment never reaches a connector that holds it in memory.
+func TestManagerSkipsDeclaredOversizeWithoutDownloading(t *testing.T) {
+	m, st, fd := newMgr(t, Config{PerFileMax: 4})
+	ctx := context.Background()
+	seedChat(t, st, "whatsapp:imp", "important")
+	fd.data["r1"] = []byte("ok")
+	_, err := st.EnqueueMedia(ctx, []store.MediaItem{{
+		ID: "m1", EventID: "e-m1", ChatID: "whatsapp:imp", Platform: "whatsapp", Idx: 0,
+		Type: "file", MIME: "application/octet-stream", Name: "m1.bin", FetchRef: "r1",
+		Size: 1 << 40, MsgTS: time.Now(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.drain(ctx)
+	if _, _, err := m.Get(ctx, "m1"); err == nil {
+		t.Fatal("on-demand fetch of declared-oversize media must fail")
+	}
+
+	row, _, _ := st.MediaByID(ctx, "m1")
+	if row.Status != store.MediaSkipped {
+		t.Fatalf("declared oversize want skipped, got %q", row.Status)
+	}
+	if fd.calls != 0 {
+		t.Fatalf("declared oversize must not be downloaded, got %d calls", fd.calls)
+	}
+}

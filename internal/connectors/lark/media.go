@@ -81,9 +81,12 @@ func (c *Connector) DownloadMedia(ctx context.Context, ref string) (io.ReadClose
 	if resp.File == nil {
 		return nil, 0, fmt.Errorf("lark resource get: empty body")
 	}
-	data, err := io.ReadAll(resp.File)
+	data, err := io.ReadAll(io.LimitReader(resp.File, maxResourceBytes+1))
 	if err != nil {
 		return nil, 0, fmt.Errorf("lark resource read: %w", err)
+	}
+	if int64(len(data)) > maxResourceBytes {
+		return nil, 0, fmt.Errorf("lark resource read: larger than %d bytes", maxResourceBytes)
 	}
 	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 }
@@ -119,3 +122,7 @@ func clip(s string, n int) string {
 	}
 	return s
 }
+
+// maxResourceBytes bounds one attachment held in memory (the media manager's
+// default per-file ceiling).
+const maxResourceBytes = 512 << 20

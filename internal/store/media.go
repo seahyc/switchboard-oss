@@ -66,6 +66,10 @@ type MediaItem struct {
 	Name     string
 	FetchRef string
 	MsgTS    time.Time
+	// Size is the size the sender declared, 0 if unknown. It is recorded until
+	// the bytes are stored, so the media worker can refuse an oversized
+	// download before fetching it.
+	Size int64
 }
 
 // MediaRow is a media record as stored.
@@ -111,10 +115,10 @@ func (s *Store) EnqueueMedia(ctx context.Context, items []MediaItem) (int, error
 	n := 0
 	for _, it := range items {
 		res, err := tx.ExecContext(ctx,
-			`INSERT OR IGNORE INTO media(id, event_id, chat_id, platform, idx, type, mime, name, fetch_ref, msg_ts, status, created_at)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT OR IGNORE INTO media(id, event_id, chat_id, platform, idx, type, mime, name, fetch_ref, msg_ts, status, created_at, size)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			it.ID, it.EventID, it.ChatID, it.Platform, it.Idx, it.Type, it.MIME, it.Name, it.FetchRef,
-			it.MsgTS.UTC().Format(time.RFC3339Nano), MediaPending, now)
+			it.MsgTS.UTC().Format(time.RFC3339Nano), MediaPending, now, max(it.Size, 0))
 		if err != nil {
 			return 0, fmt.Errorf("enqueue media: %w", err)
 		}

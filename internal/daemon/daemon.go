@@ -1064,7 +1064,7 @@ func (d *Daemon) ReextractMediaRefs(ctx context.Context, platform, chatID string
 			items = append(items, store.MediaItem{
 				ID: m.ID + "#" + strconv.Itoa(i), EventID: m.ID, ChatID: m.ChatID,
 				Platform: m.Platform, Idx: i, Type: a.Type, MIME: a.MIME, Name: a.Name,
-				FetchRef: ref, MsgTS: m.TS,
+				FetchRef: ref, MsgTS: m.TS, Size: a.Size,
 			})
 		}
 	}
