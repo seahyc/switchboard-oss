@@ -46,6 +46,10 @@ type Subscriber struct {
 	// (POST /accounts/<account>/send|edit|react|file, sendas.go): exact
 	// account ids. The daemon allows only accounts a bot may send as.
 	SendAs []string `json:"send_as,omitempty"`
+	// Audiences name parts of the owner-only marking this (non-owner)
+	// credential may read (owner_only.audiences): a spouse's lane reading the
+	// owner's personal mailbox, say. Each must be defined in the file.
+	Audiences []string `json:"audiences,omitempty"`
 }
 
 // watchAllowed reports whether the subscriber may use watchers and models.
@@ -100,8 +104,15 @@ func ParseSubscribers(b []byte) ([]Subscriber, error) {
 		if err := s.Scope.Validate(); err != nil {
 			return nil, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
 		}
+		if s.Owner && len(s.Audiences) > 0 {
+			return nil, fmt.Errorf("subscribers[%d] %s: audiences is for credentials that are not the owner's", i, s.Name)
+		}
 		if !s.Owner {
-			f.Subscribers[i].Scope = s.Scope.Hidden(f.OwnerOnly)
+			hidden, err := f.OwnerOnly.For(s.Audiences)
+			if err != nil {
+				return nil, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
+			}
+			f.Subscribers[i].Scope = s.Scope.Hidden(hidden)
 		}
 		if b := s.Budget; b != nil && (b.CallsPerMinute < 0 || b.CallsPerDay < 0 || b.USDPerDay < 0) {
 			return nil, fmt.Errorf("subscribers[%d] %s: budget values are not negative", i, s.Name)
@@ -185,7 +196,8 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 		// accounts the owner keeps to himself.
 		scope := sub.Scope
 		scope.ExcludeAccounts, scope.ExcludeDMAccounts = nil, nil
-		writeJSON(w, Capabilities{Role: RoleScoped, Subscriber: sub.Name, Scope: &scope, OwnerOnlyHidden: !sub.Owner})
+		writeJSON(w, Capabilities{Role: RoleScoped, Subscriber: sub.Name, Scope: &scope, OwnerOnlyHidden: !sub.Owner,
+			Audiences: sub.Audiences})
 		return
 	}
 	if account, action, ok := sendAsPath(r); ok {

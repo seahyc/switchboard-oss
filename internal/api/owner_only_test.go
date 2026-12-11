@@ -16,12 +16,17 @@ import (
 // even with every account in its scope.
 func ownerOnlyFixture(t *testing.T) *feedServer {
 	t.Helper()
-	file := fmt.Sprintf(`{
+	return ownerOnlyFixtureWith(t, fmt.Sprintf(`{
 	  "owner_only": {"accounts": ["openenvelope:*", "gmail:owner@example.com"], "dm_accounts": ["*"]},
 	  "subscribers": [
 	    {"name": "owner-bot", "owner": true, "token_sha256": %q, "scope": {"accounts": ["*"]}},
 	    {"name": "guest-lane", "watch": false, "token_sha256": %q, "scope": {"accounts": ["*"]}}
-	  ]}`, hashOf("owner-token"), hashOf("guest-token"))
+	  ]}`, hashOf("owner-token"), hashOf("guest-token")))
+}
+
+// ownerOnlyFixtureWith: the same events, with this subscribers file.
+func ownerOnlyFixtureWith(t *testing.T, file string) *feedServer {
+	t.Helper()
 	subs, err := ParseSubscribers([]byte(file))
 	if err != nil {
 		t.Fatal(err)
@@ -120,5 +125,54 @@ func TestOwnerOnlyPatternsAreChecked(t *testing.T) {
 	bad := fmt.Sprintf(`{"owner_only": {"accounts": ["open*envelope"]}, "subscribers": [{"name": "x", "token_sha256": %q, "scope": {"accounts": ["*"]}}]}`, hashOf("t"))
 	if _, err := ParseSubscribers([]byte(bad)); err == nil {
 		t.Fatal("a bad owner_only pattern must be refused")
+	}
+}
+
+// An audience opens exactly its grant: the spouse lane reads the owner's
+// personal mailbox, never the location feed or a DM; the owner-only marking
+// still holds for every other non-owner credential.
+func TestOwnerOnlyAudienceReadsItsGrantOnly(t *testing.T) {
+	file := fmt.Sprintf(`{
+	  "owner_only": {"accounts": ["openenvelope:*", "gmail:owner@example.com"], "dm_accounts": ["*"],
+	                 "audiences": {"spouse": {"accounts": ["gmail:owner@example.com"]}}},
+	  "subscribers": [
+	    {"name": "spouse-lane", "watch": false, "audiences": ["spouse"], "token_sha256": %q, "scope": {"accounts": ["gmail:owner@example.com", "telegram:owner"]}},
+	    {"name": "guest-lane", "watch": false, "token_sha256": %q, "scope": {"accounts": ["*"]}}
+	  ]}`, hashOf("spouse-token"), hashOf("guest-token"))
+	f := ownerOnlyFixtureWith(t, file)
+	_, body := f.do(http.MethodGet, "/search?q=zebra", "spouse-token", "")
+	if !strings.Contains(body, "bank statement") {
+		t.Fatalf("spouse lost the granted mailbox: %s", body)
+	}
+	for _, s := range []string{"clinic", "see you at home", "dinner tonight", "bot mailbox"} {
+		if strings.Contains(body, s) {
+			t.Fatalf("spouse search leaks %q: %s", s, body)
+		}
+	}
+	if !strings.Contains(body, "team standup") {
+		t.Fatalf("spouse lost an in-scope group: %s", body)
+	}
+	_, body = f.do(http.MethodGet, "/capabilities", "spouse-token", "")
+	if !strings.Contains(body, `"audiences":["spouse"]`) || !strings.Contains(body, `"owner_only_hidden":true`) {
+		t.Fatalf("spouse capabilities = %s", body)
+	}
+	_, body = f.do(http.MethodGet, "/search?q=zebra", "guest-token", "")
+	if strings.Contains(body, "bank statement") {
+		t.Fatalf("a credential without the audience reads its grant: %s", body)
+	}
+}
+
+func TestAudiencesAreChecked(t *testing.T) {
+	for _, file := range []string{
+		// an audience the file does not define
+		fmt.Sprintf(`{"owner_only": {"accounts": ["gmail:a"]}, "subscribers": [{"name": "x", "audiences": ["spouse"], "token_sha256": %q, "scope": {"accounts": ["*"]}}]}`, hashOf("t")),
+		// on the owner's credential: meaningless, so refused
+		fmt.Sprintf(`{"owner_only": {"accounts": ["gmail:a"], "audiences": {"spouse": {"accounts": ["gmail:a"]}}}, "subscribers": [{"name": "x", "owner": true, "audiences": ["spouse"], "token_sha256": %q, "scope": {"accounts": ["*"]}}]}`, hashOf("t")),
+		// a grant wider than the marking
+		fmt.Sprintf(`{"owner_only": {"accounts": ["gmail:a"], "audiences": {"spouse": {"accounts": ["*"]}}}, "subscribers": [{"name": "x", "token_sha256": %q, "scope": {"accounts": ["*"]}}]}`, hashOf("t")),
+	} {
+		if _, err := ParseSubscribers([]byte(file)); err == nil {
+			t.Fatalf("must be refused: %s", file)
+		}
 	}
 }

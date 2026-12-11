@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -227,7 +228,7 @@ func TestCapabilitiesEndpoint(t *testing.T) {
 				return
 			}
 			var got Capabilities
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got != tc.want {
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %+v (%v), want %+v", got, err, tc.want)
 			}
 		})

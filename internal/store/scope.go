@@ -38,19 +38,90 @@ type Scope struct {
 // OwnerOnly marks what only the owner's credentials may read: every event
 // seen through Accounts, and direct messages seen through DMAccounts. Patterns
 // are as in Scope.Accounts.
+//
+// Audiences open named parts of it to credentials that carry that audience
+// (a spouse's lane, say): each grant lists patterns, every one of them written
+// exactly as in Accounts or DMAccounts, and a credential with the audience no
+// longer has those excluded. A grant cannot reach beyond the owner-only
+// marking, and the credential's own scope still bounds what it reads.
 type OwnerOnly struct {
+	Accounts   []string                  `json:"accounts,omitempty"`
+	DMAccounts []string                  `json:"dm_accounts,omitempty"`
+	Audiences  map[string]OwnerOnlyGrant `json:"audiences,omitempty"`
+}
+
+// OwnerOnlyGrant is the part of the owner-only marking an audience may read.
+type OwnerOnlyGrant struct {
 	Accounts   []string `json:"accounts,omitempty"`
 	DMAccounts []string `json:"dm_accounts,omitempty"`
 }
 
-// Validate checks the patterns.
+// Validate checks the patterns, and that every audience grant names only
+// owner-only patterns.
 func (o OwnerOnly) Validate() error {
 	for _, a := range append(append([]string{}, o.Accounts...), o.DMAccounts...) {
 		if err := validPattern(a); err != nil {
 			return fmt.Errorf("owner_only: %w", err)
 		}
 	}
+	for name, g := range o.Audiences {
+		if !validAudience(name) {
+			return fmt.Errorf("owner_only: audience %q: 1-64 letters, digits, '.', '_' or '-'", name)
+		}
+		if len(g.Accounts) == 0 && len(g.DMAccounts) == 0 {
+			return fmt.Errorf("owner_only: audience %q grants nothing", name)
+		}
+		for _, a := range g.Accounts {
+			if !inList(o.Accounts, a) {
+				return fmt.Errorf("owner_only: audience %q: %q is not one of owner_only.accounts", name, a)
+			}
+		}
+		for _, a := range g.DMAccounts {
+			if !inList(o.DMAccounts, a) {
+				return fmt.Errorf("owner_only: audience %q: %q is not one of owner_only.dm_accounts", name, a)
+			}
+		}
+	}
 	return nil
+}
+
+// For returns the owner-only marking as it applies to a credential with these
+// audiences: without the patterns their grants open. An unknown audience is an
+// error, so a typo never silently grants or hides.
+func (o OwnerOnly) For(audiences []string) (OwnerOnly, error) {
+	open := OwnerOnlyGrant{}
+	for _, a := range audiences {
+		g, ok := o.Audiences[a]
+		if !ok {
+			return OwnerOnly{}, fmt.Errorf("audience %q is not in owner_only.audiences", a)
+		}
+		open.Accounts = append(open.Accounts, g.Accounts...)
+		open.DMAccounts = append(open.DMAccounts, g.DMAccounts...)
+	}
+	out := OwnerOnly{}
+	for _, a := range o.Accounts {
+		if !inList(open.Accounts, a) {
+			out.Accounts = append(out.Accounts, a)
+		}
+	}
+	for _, a := range o.DMAccounts {
+		if !inList(open.DMAccounts, a) {
+			out.DMAccounts = append(out.DMAccounts, a)
+		}
+	}
+	return out, nil
+}
+
+func validAudience(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // Hidden returns sc with the owner-only events excluded.
