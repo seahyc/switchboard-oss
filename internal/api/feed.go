@@ -144,10 +144,15 @@ func (s *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 type FeedAck struct {
 	Cursor string `json:"cursor"`
 	Seq    int64  `json:"seq"`
+	// Replay moves the cursor back to Seq. Without it an acknowledgement older
+	// than the stored cursor is ignored (answered with "stale": true).
+	Replay bool `json:"replay,omitempty"`
 }
 
 // handleFeedAck stores the caller's named cursor: POST /feed/ack {"cursor","seq"}.
-// A cursor belongs to the credential that set it; setting an earlier seq replays.
+// A cursor belongs to the credential that set it. It only moves forward: a late
+// acknowledgement older than the stored one is ignored and the answer says so
+// ({"seq": <stored>, "stale": true}); {"replay": true} moves it back on purpose.
 func (s *Server) handleFeedAck(w http.ResponseWriter, r *http.Request) {
 	var body FeedAck
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -164,7 +169,8 @@ func (s *Server) handleFeedAck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("seq %d is past the feed head %d", body.Seq, head))
 		return
 	}
-	if err := st.SetFeedCursor(r.Context(), principalOf(r).Name, body.Cursor, body.Seq); err != nil {
+	stored, err := st.SetFeedCursor(r.Context(), principalOf(r).Name, body.Cursor, body.Seq, body.Replay)
+	if err != nil {
 		if errors.Is(err, store.ErrBadCursor) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -172,7 +178,11 @@ func (s *Server) handleFeedAck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, map[string]int64{"seq": body.Seq})
+	if stored != body.Seq {
+		writeJSON(w, map[string]any{"seq": stored, "stale": true})
+		return
+	}
+	writeJSON(w, map[string]int64{"seq": stored})
 }
 
 // handleFeedCursors lists cursors and their lag: the caller's own, or every

@@ -29,7 +29,9 @@ CONSTANTS
     MaxSeq,        \* bound on seq (keeps the model finite)
     MaxCrashes,
     Autoincrement, \* TRUE in the code: a deleted seq is never given out again
-    OneSnapshot    \* TRUE in the code: head and rows come from one read transaction
+    OneSnapshot,   \* TRUE in the code: head and rows come from one read transaction
+    ForwardOnly    \* TRUE in the code: SetFeedCursor ignores an acknowledgement older than the stored
+                   \* cursor (moving back needs an explicit replay, which no subscriber here sends)
 
 VARIABLES
     rows,      \* event_feed: set of [seq, ev, acc, ver]
@@ -134,10 +136,10 @@ SendAck ==
     /\ pc' = "idle" /\ page' = {} /\ next' = 0
     /\ UNCHANGED <<rows, hiwater, ver, cursor, processed, maxAck, crashes>>
 
-\* handleFeedAck: seq <= head, SetFeedCursor (an upsert).
+\* handleFeedAck: seq <= head, SetFeedCursor (an upsert that only moves forward with ForwardOnly).
 ApplyAck(s) ==
     /\ s \in inflight
-    /\ cursor' = s
+    /\ cursor' = IF ForwardOnly /\ s < cursor THEN cursor ELSE s
     /\ maxAck' = IF s > maxAck THEN s ELSE maxAck
     /\ inflight' = inflight \ {s}
     /\ UNCHANGED <<rows, hiwater, ver, pc, page, next, processed, crashes>>
