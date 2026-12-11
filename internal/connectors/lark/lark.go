@@ -90,6 +90,8 @@ type Connector struct {
 	botAccount  bool
 	bot         connectors.BotIdentity
 	botFailedAt time.Time
+	// agentTasks receives Lark's task agent events for tasks assigned to the app (agenttask.go).
+	agentTasks func(AgentTaskEvent)
 }
 
 // New builds a Lark connector from the given config dir (default if "").
@@ -234,6 +236,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 			// re-mapping it as KindReaction would falsely look like a new reaction.
 			return nil
 		}).
+		OnCustomizedEvent(AgentTaskEventType, c.onAgentTaskEvent).
 		OnP2CardActionTrigger(func(_ context.Context, ev *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
 			if m, ok := mapCardAction(ev, self, c.now().UTC()); ok {
 				c.sightAsBot(ctx, &m)

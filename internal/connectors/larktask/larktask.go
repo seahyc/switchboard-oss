@@ -25,10 +25,12 @@ package larktask
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,7 +61,10 @@ type Config struct {
 	Token     func(context.Context) (string, error) // Lark user access token; required unless API is set
 	Tasklists []string                              // tasklist guids to watch
 	MyTasks   bool                                  // also watch the user's own open tasks
-	StatePath string                                // default ~/.switchboard/larktask-state.json
+	// AgentApps: app ids (Lark task agents) whose tasks are watched too: a task
+	// assigned to one is work given to that app's bot (see AgentEvent).
+	AgentApps []string
+	StatePath string // default ~/.switchboard/larktask-state.json
 
 	PollInterval    time.Duration // changes (one call) every tick (default 20s, at least 5s)
 	CommentInterval time.Duration // each open task's comments (default PollInterval)
@@ -92,7 +97,21 @@ type Connector struct {
 	calls     *atomic.Int64 // Lark requests (live API only)
 	callsAt   time.Time
 	callsWere int64
+	// agentQ holds task agent events (AgentEvent) for the next tick; wake ends
+	// the wait between ticks early.
+	agentQ []agentEvent
+	wake   chan struct{}
 }
+
+// agentEvent is one task agent event as the app's connection received it.
+type agentEvent struct {
+	id, task string
+	raw      json.RawMessage
+	at       time.Time
+}
+
+// maxAgentQueue bounds the events held between ticks.
+const maxAgentQueue = 500
 
 type fieldCache struct {
 	at    time.Time
@@ -116,7 +135,7 @@ func New(cfg Config) (*Connector, error) {
 		}
 	}
 	cfg.Tasklists = lists
-	if len(cfg.Tasklists) == 0 && !cfg.MyTasks {
+	if len(cfg.Tasklists) == 0 && !cfg.MyTasks && len(cfg.AgentApps) == 0 {
 		return nil, errors.New("larktask: name at least one tasklist, or watch my tasks")
 	}
 	if cfg.PollInterval == 0 {
@@ -158,7 +177,7 @@ func New(cfg Config) (*Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Connector{cfg: cfg, api: cfg.API, log: cfg.Logger, now: cfg.Now, state: st, fields: map[string]fieldCache{}, calls: calls}
+	c := &Connector{cfg: cfg, api: cfg.API, log: cfg.Logger, now: cfg.Now, state: st, fields: map[string]fieldCache{}, calls: calls, wake: make(chan struct{}, 1)}
 	if c.now == nil {
 		c.now = time.Now
 	}
@@ -194,7 +213,28 @@ func (c *Connector) Connect(ctx context.Context, out chan<- event.Message) error
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(wait):
+		case <-c.wake:
 		}
+	}
+}
+
+// AgentEvent takes Lark's task agent event for a task assigned to an app in
+// Config.AgentApps (the app's connection receives it). The next tick, started
+// now, archives it (Raw.Type "agent") and reads the task and its comments.
+// Events another client of the app took are not lost work: the task feed sees
+// the same tasks on its own, a tick later.
+func (c *Connector) AgentEvent(id, taskGUID string, raw json.RawMessage) {
+	if id == "" || taskGUID == "" {
+		return
+	}
+	c.mu.Lock()
+	if len(c.agentQ) < maxAgentQueue {
+		c.agentQ = append(c.agentQ, agentEvent{id: id, task: taskGUID, raw: raw, at: c.now().UTC()})
+	}
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -233,6 +273,7 @@ type seen struct {
 	updated   *Task // changed since the cursor (full, no custom fields)
 	listing   bool  // the sources were listed this tick
 	bootstrap bool  // first seen in a source's first listing
+	agent     bool  // a task agent event came for it
 }
 
 // Tick runs one poll. Exported for tests and for an on-demand poll.
@@ -298,7 +339,13 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 	c.mu.Lock()
 	since := c.state.sf.Cursor
 	self := c.self
+	agents := c.agentQ
+	c.agentQ = nil
 	c.mu.Unlock()
+	for _, a := range agents {
+		c.emit(ctx, out, agentMessage(self, a))
+		get(a.task).agent = true
+	}
 	if since == "" {
 		since = strconv.FormatInt(now.Add(-c.cfg.PollInterval).UnixMicro(), 10)
 	}
@@ -352,7 +399,8 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 			(s.listed != nil && fingerprint(*s.listed) != st.Listed) ||
 			(s.full != nil && s.full.UpdatedAt != st.UpdatedAt) ||
 			(s.updated != nil && s.updated.UpdatedAt != st.UpdatedAt) ||
-			(listNow && s.listed == nil && s.full == nil && st.Open)
+			(listNow && s.listed == nil && s.full == nil && st.Open) ||
+			s.agent
 		read := changed || (st.Open && due(st.LastRead, c.cfg.WarmInterval))
 		comments := st.Fields == nil || changed || due(st.LastComments, c.cfg.CommentInterval)
 		c.mu.Unlock()
@@ -479,7 +527,7 @@ func (c *Connector) readTask(ctx context.Context, out chan<- event.Message, self
 		st.Listed = fingerprint(*s.listed)
 	}
 	// Open: not completed, and in a source (by this tick's listings, or by the task itself between listings).
-	open := millis(t.CompletedAt).IsZero() && (s.listed != nil || s.full != nil || (!s.listing && c.inSources(t, self)))
+	open := millis(t.CompletedAt).IsZero() && (s.listed != nil || s.full != nil || (!s.listing && c.inSources(t, self)) || c.agentTask(t))
 	st.Open = open
 	emitIt := !quiet && (prev == nil || len(changes) > 0)
 	if emitIt {
@@ -658,6 +706,17 @@ func (c *Connector) Status(context.Context) (connectors.LoginStatus, error) {
 	return connectors.LoginStatus{Detail: "larktask: starting"}, nil
 }
 
+// agentTask: the task is assigned to an app in Config.AgentApps. It is watched
+// wherever it lives (no listing names it, so a listing never drops it).
+func (c *Connector) agentTask(t Task) bool {
+	for _, m := range t.Members {
+		if m.Role == "assignee" && m.Type == "app" && slices.Contains(c.cfg.AgentApps, m.ID) {
+			return true
+		}
+	}
+	return false
+}
+
 // inSources: the task is in a watched tasklist, or (MyTasks) assigned to the user.
 func (c *Connector) inSources(t Task, self string) bool {
 	for _, l := range t.Tasklists {
@@ -666,6 +725,9 @@ func (c *Connector) inSources(t Task, self string) bool {
 				return true
 			}
 		}
+	}
+	if c.agentTask(t) {
+		return true
 	}
 	if c.cfg.MyTasks {
 		for _, m := range t.Members {

@@ -118,6 +118,7 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 | `POST /bot/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
 | `POST /bot/request` | `{message_id, decision}`: the owner's decision (`approve` or `reject`) on a request from someone off the allow list (see below). |
 | `POST /bot/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
+| `POST /bot/task` | `{platform, task_guid, op, …}`: the bot's work on a task given to it (Lark task agents, see [LARKTASK.md](LARKTASK.md)): `comment` (`text`), `status` (`status` 1 to 4: not started, running, waiting for a person, done; `progress` a short line), `steps` (`steps`, the task's step log) or `report` (`state` running, blocked, completed, stopped or failed, for `execution_id`). Only a task assigned to this app and made by someone on the allow list. |
 
 Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
 id (a Lark `open_id`) and the text, with other people's mentions shown as `@Name` and the bot's own mention removed.

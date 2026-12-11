@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,6 +135,26 @@ func (d *Daemon) BotReact(ctx context.Context, msgID, emoji string) error {
 		return err
 	}
 	return bm.BotReact(ctx, msgID, emoji)
+}
+
+// BotTask implements api.BotTaskBackend: a write by the platform's bot on a
+// task given to it. The connector checks the task is assigned to its bot; the
+// bot allow list decides whose tasks it takes.
+func (d *Daemon) BotTask(ctx context.Context, req connectors.BotTaskRequest) (connectors.BotTaskResult, error) {
+	c, ok := d.connectors[req.Platform]
+	if !ok {
+		return connectors.BotTaskResult{}, fmt.Errorf("%w %q", connectors.ErrNoConnector, req.Platform)
+	}
+	bt, ok := c.(connectors.BotTasker)
+	if !ok {
+		return connectors.BotTaskResult{}, fmt.Errorf("%w: %q has no bot that takes tasks", connectors.ErrNoBot, req.Platform)
+	}
+	var mayAsk func(string) bool
+	if d.botAllow != nil {
+		allowed := d.botSenders(req.Platform)
+		mayAsk = func(id string) bool { return id != "" && slices.Contains(allowed, id) }
+	}
+	return bt.BotTask(ctx, req, mayAsk)
 }
 
 // BotIdentity implements api.Backend.

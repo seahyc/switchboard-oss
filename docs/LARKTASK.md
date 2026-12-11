@@ -48,3 +48,20 @@ logs `larktask: lark calls` with the measured rate every 10 minutes.
 The first listing of each source is remembered without emitting anything; later tasks and comments are emitted as they
 appear. `POST /backfill` with a task chat (or none, for all known tasks) emits each task's current version and its
 comments. State is in `-larktask-state` (default `~/.switchboard/larktask-state.json`, mode 0600).
+
+## Task agents
+
+With `-larktask-agent`, the Lark app's bot is also a task agent: Lark Tasks shows it as an agent people can give tasks
+to, and a task whose assignee is the app ("Owned by Agent") is work for its bot.
+
+- Such tasks are archived wherever they live, found through the user's own task feed (the user creates them or follows
+  them), so a task given to the bot is seen within a poll even when no event arrives. The task's `assignees` field
+  lists the app id, and `agent_status` and `agent_progress` carry what the agent shows on it.
+- The app's connection receives Lark's `task.task.update_user_access_v2` events for them (created, commented, started
+  or stopped from the task). Each is archived as a `larktask` event with `raw.type` `"agent"` and the event in
+  `raw.agent`, and the task is read at once. Lark gives an event to one of an app's connections: if another program
+  holds a connection for the same app, it takes some events, and the poll still sees the change.
+- The bot answers on the task as itself through `POST /bot/task`: comments, the agent status, the step log, and an
+  execution's state. A task not assigned to the app, or made by someone off the bot allow list, is refused.
+- Who sees these tasks is Lark's rule: the app owns the agent's list ("Owned by Agent"), the person who gave the task
+  follows it, and anyone added to the task sees it.

@@ -70,7 +70,7 @@ func botPath(r *http.Request) (bot, acts bool) {
 	switch {
 	case r.Method == http.MethodGet && (r.URL.Path == "/bot/inbox" || r.URL.Path == "/bot/identity"):
 		return true, false
-	case r.Method == http.MethodPost && (r.URL.Path == "/bot/send" || r.URL.Path == "/bot/edit" || r.URL.Path == "/bot/react" || r.URL.Path == "/bot/file" || r.URL.Path == "/bot/request"):
+	case r.Method == http.MethodPost && (r.URL.Path == "/bot/send" || r.URL.Path == "/bot/edit" || r.URL.Path == "/bot/react" || r.URL.Path == "/bot/file" || r.URL.Path == "/bot/request" || r.URL.Path == "/bot/task"):
 		return true, true
 	}
 	return false, false
