@@ -182,6 +182,15 @@ func kindOf(m *tg.Message) string {
 		return event.KindText
 	}
 	switch media := m.Media.(type) {
+	case *tg.MessageMediaWebPage:
+		// A link preview decorates a text message; it carries no attachment.
+		return event.KindText
+	case *tg.MessageMediaUnsupported, *tg.MessageMediaEmpty:
+		// A rich message (see richtext.go) may come with a placeholder media.
+		if _, rich := m.GetRichMessage(); rich {
+			return event.KindText
+		}
+		return event.KindMedia
 	case *tg.MessageMediaPoll:
 		return event.KindPoll
 	case *tg.MessageMediaPhoto:
@@ -426,21 +435,19 @@ func uiOf(m *tg.Message) event.UI {
 // encodeButton serializes an inline button. For callback buttons the id is the
 // base64 of the callback data so tap_button can round-trip it back to
 // messages.getBotCallbackAnswer.
-func encodeButton(b tg.KeyboardButtonClass) json.RawMessage {
+func encodeButton(b tg.KeyboardInlineButton) json.RawMessage {
 	type btn struct {
 		Text string `json:"text"`
 		Type string `json:"type"`
 		ID   string `json:"id,omitempty"`
 		URL  string `json:"url,omitempty"`
 	}
-	var v btn
-	switch t := b.(type) {
-	case *tg.KeyboardButtonCallback:
-		v = btn{Text: t.Text, Type: "callback", ID: base64.StdEncoding.EncodeToString(t.Data)}
-	case *tg.KeyboardButtonURL:
-		v = btn{Text: t.Text, Type: "url", URL: t.URL}
-	case *tg.KeyboardButton:
-		v = btn{Text: t.Text, Type: "text"}
+	v := btn{Text: b.Text}
+	switch t := b.Type.(type) {
+	case *tg.InlineButtonTypeCallback:
+		v.Type, v.ID = "callback", base64.StdEncoding.EncodeToString(t.Data)
+	case *tg.InlineButtonTypeURL:
+		v.Type, v.URL = "url", t.URL
 	default:
 		return nil
 	}
@@ -510,7 +517,7 @@ func mapMessage(m *tg.Message, ix entityIndex, source string, ingestedAt time.Ti
 		Sender:      ix.senderFromMessage(m),
 		TS:          time.Unix(int64(m.Date), 0).UTC(),
 		Kind:        kindOf(m),
-		Text:        m.Message,
+		Text:        messageText(m),
 		Mentions:    mentionsOf(m, ix.selfID),
 		Attachments: attachmentsOf(m),
 		UI:          uiOf(m),
@@ -536,6 +543,18 @@ func mapMessage(m *tg.Message, ix entityIndex, source string, ingestedAt time.Ti
 	}
 
 	return msg
+}
+
+// messageText is the message's text: its plain text, or for a rich message
+// with none, the rich message flattened to plain text.
+func messageText(m *tg.Message) string {
+	if m.Message != "" {
+		return m.Message
+	}
+	if rm, ok := m.GetRichMessage(); ok {
+		return richMessageText(rm)
+	}
+	return ""
 }
 
 // mapDelete builds canonical delete events for a set of deleted message ids in a
