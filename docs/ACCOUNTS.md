@@ -34,6 +34,8 @@ private `-accounts-file` (0600):
 | `state_file` | Gmail and Drive: the cursor file (default `~/.switchboard/<platform>-<address>.json`). Telegram: the session file (default `~/.switchboard/telegram-<name>.session`). WhatsApp: the session database (default `~/.switchboard/whatsapp-<name>.db`) |
 | `files` | Drive: file ids this account always watches |
 | `config_dir` | Lark: the app's config directory |
+| `allow_file` | An account a bot sends as (kind `bot`, or `owner: false`): for a bot, the people it serves (`<platform>:<user id>` per line, as `-bot-allow-file`, which applies when this is absent); for any other account, the chat ids it may write in (required to send at all) |
+| `rate_per_min`, `rate_per_day` | That account's send caps (default 30 and 1000; 0 = no cap) |
 
 An account the flags already run is skipped with a warning, so it never runs
 twice. A new Gmail instance starts from now; use `POST /backfill` for history.
@@ -48,6 +50,34 @@ with the app's `config_dir` turns the bot account on; without it, websocket
 events are filed under the user, as before. A message both see is stored once
 with a sighting per account. A further app or tenant is another `kind: user`
 entry with its own `config_dir`.
+
+### The bot inbox is a view of the bot's feed
+
+With the bot account on, `GET /bot/inbox` reads the bot account's feed and
+keeps what addresses the bot (a direct message, a group message that mentions
+it, a group reply in a thread with it), decided from the archived message by
+the same rules as on arrival, then applies `-bot-allow-file`,
+`-bot-group-window` and `-bot-request-window` as before. The response and
+`after=` are unchanged. A view item's `seq` is its feed seq plus 2^40, so a
+`seq` a reader kept from the older bot inbox table is recognised and moved to
+the first message it had not read. The table is still written for that and for
+the `/bot/*` allow checks, until it is removed.
+
+### People across apps
+
+A Lark `open_id` is per app. People are joined on `union_id` (the same under
+every app of a tenant), falling back to `user_id`, looked up through whichever
+app the `open_id` belongs to.
+
+### Sending as an account
+
+A subscriber with `send_as` sends through `POST /accounts/<account>/send`,
+`/edit`, `/react` and `/file` ([SUBSCRIBERS.md](SUBSCRIBERS.md)), as a bot
+account of any app or an account that is not yours, through that account's own
+instance. A bot writes in a direct chat where someone it serves wrote to it in
+the last two weeks, or a group where one of them addressed it within
+`-bot-group-window`, judged from its own account's feed. What a bot sends is
+filed under its account. `/bot/*` stays as the alias for the first app's bot.
 
 ## Telegram and WhatsApp
 

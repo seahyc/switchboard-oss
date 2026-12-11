@@ -539,3 +539,18 @@ func TestPageHashSkipsUnchangedAcrossRestart(t *testing.T) {
 		t.Fatalf("restart: a changed page must be written, got %d", f2.pageCount())
 	}
 }
+
+// Lark open_ids differ per app: two ids with the same person key (union_id)
+// resolve to one person.
+func TestResolverJoinsLarkAppsOnPersonKey(t *testing.T) {
+	r := NewResolver()
+	a := r.Observe(identity{Platform: event.PlatformLark, UserID: "ou_app1", Names: NameSet{Display: "Ann"}, PersonKey: "lark_union:on_1"})
+	b := r.Observe(identity{Platform: event.PlatformLark, UserID: "ou_app2", Names: NameSet{Display: "Ann"}, PersonKey: "lark_union:on_1"})
+	if a.Canonical.ID != b.Canonical.ID {
+		t.Fatalf("one person under two apps became %s and %s", a.Canonical.ID, b.Canonical.ID)
+	}
+	c := r.Observe(identity{Platform: event.PlatformLark, UserID: "ou_app3", Names: NameSet{Display: "Bob"}, PersonKey: "lark_union:on_2"})
+	if c.Canonical.ID == a.Canonical.ID {
+		t.Fatal("different union ids merged")
+	}
+}

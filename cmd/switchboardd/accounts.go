@@ -178,5 +178,51 @@ func registerAccounts(ctx context.Context, d *daemon.Daemon, accs []accounts.Acc
 		}
 		lk.EnableBotAccount()
 		log.Info("lark app reads as its bot too", "instance", a.ID)
+		p, err := sendPolicy(a, true)
+		if err != nil {
+			log.Error("lark bot account: sending as it is off", "instance", a.ID, "err", err)
+			p = daemon.SendAsPolicy{Allow: []string{}}
+		}
+		d.SetBotSendPolicy(lk, p)
 	}
+	// An account that is not the user's (a bot's own mailbox) may be sent as
+	// within its allow_file.
+	for _, a := range accs {
+		if a.Kind == accounts.KindBot || a.IsOwner() {
+			continue
+		}
+		p, err := sendPolicy(a, false)
+		if err != nil {
+			log.Error("account: sending as it is off", "instance", a.ID, "err", err)
+			continue
+		}
+		d.SetAccountSendPolicy(a.ID, p)
+	}
+}
+
+// sendPolicy is how an account may be sent as (daemon/sendas.go): a bot's
+// allow_file names the people it serves, any other account's the chats it
+// may write in.
+func sendPolicy(a accounts.Account, bot bool) (daemon.SendAsPolicy, error) {
+	perMin, perDay := a.Rates()
+	p := daemon.SendAsPolicy{PerMinute: perMin, PerDay: perDay}
+	if a.AllowFile == "" {
+		return p, nil
+	}
+	if !bot {
+		chats, err := api.LoadOutboundRecipients(a.AllowFile)
+		p.Allow = chats
+		return p, err
+	}
+	people, err := api.LoadBotAllow(a.AllowFile)
+	if err != nil {
+		return p, err
+	}
+	p.Allow = []string{}
+	for _, e := range people {
+		if platform, id, _ := strings.Cut(e, ":"); platform == a.Platform {
+			p.Allow = append(p.Allow, id)
+		}
+	}
+	return p, nil
 }

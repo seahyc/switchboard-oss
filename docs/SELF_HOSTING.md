@@ -110,7 +110,7 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 
 | Call | What it does |
 |---|---|
-| `GET /bot/inbox?platform=lark&after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. Entries are kept 14 days. |
+| `GET /bot/inbox?platform=lark&after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. When the accounts file lists the app's bot, this is a view of the bot account's feed (see [ACCOUNTS.md](ACCOUNTS.md)); a `seq` kept from before moves over by itself. |
 | `GET /bot/identity?platform=lark` | The bot's id and name. |
 | `POST /bot/send` | `{chat_id, text, plain?, reply_to?, in_thread?, key?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. |
 | `POST /bot/send` with `card: true` | Sends `text` (Markdown) as a card the bot can edit later, for a message that shows progress. |

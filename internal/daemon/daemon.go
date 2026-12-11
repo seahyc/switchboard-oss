@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,6 +101,7 @@ type Daemon struct {
 	botAllow       map[string][]string // platform → allowed senders; nil = unrestricted (bot.go)
 	botGroupWindow time.Duration       // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
 	botRequests    BotRequests         // with botAllow, requests from everyone else (botrequests.go)
+	sendAs         sendAsRegistry      // per-account send policies (sendas.go)
 	salienceMu     sync.Mutex          // guards against overlapping salience recomputes — tick vs reproject vs on-demand (#59)
 }
 
@@ -387,8 +389,8 @@ func (d *Daemon) RegisterAs(name string, c connectors.Connector) {
 	// If the connector exposes a lazy identity enricher (Lark's open_id→email
 	// lookup), wire it into the gbrain-feed projector so it can enrich sparse
 	// senders on demand — never on the connector hot path (locked design).
-	if lc, ok := c.(*lark.Connector); ok {
-		d.proj.RegisterEnricher(c.Name(), larkEnricherAdapter{e: lc.Enricher()})
+	if _, ok := c.(*lark.Connector); ok {
+		d.proj.RegisterEnricher(c.Name(), larkEnricherAdapter{d: d})
 	}
 	// If the connector can download attachment bytes, wire it into the media
 	// store so the gated worker can fetch this platform's media on demand.
@@ -404,24 +406,64 @@ func (d *Daemon) RegisterAs(name string, c connectors.Connector) {
 	}
 }
 
-// larkEnricherAdapter maps the Lark connector's Enricher (open_id → Profile)
-// onto the platform-agnostic gbrainfeed.Enricher (user id → Aliases).
-type larkEnricherAdapter struct{ e *lark.Enricher }
+// larkEnricherAdapter maps the Lark connectors' Enrichers (open_id → Profile)
+// onto the platform-agnostic gbrainfeed.Enricher (user id → Aliases). An
+// open_id belongs to one app, so ids the primary app cannot look up are tried
+// with each further app; the person key (union_id) then joins the same person
+// across apps.
+type larkEnricherAdapter struct{ d *Daemon }
 
 func (a larkEnricherAdapter) Enrich(ctx context.Context, userIDs []string) (map[string]gbrainfeed.Aliases, error) {
-	profs, err := a.e.Enrich(ctx, userIDs)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]gbrainfeed.Aliases, len(profs))
-	for id, p := range profs {
-		out[id] = gbrainfeed.Aliases{
-			Email:       p.Email,
-			Phone:       p.Phone,
-			DisplayName: p.DisplayName,
+	out := make(map[string]gbrainfeed.Aliases, len(userIDs))
+	missing := userIDs
+	var firstErr error
+	for _, lc := range a.d.larkInstances() {
+		if len(missing) == 0 {
+			break
 		}
+		profs, err := lc.Enricher().Enrich(ctx, missing)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		var still []string
+		for _, id := range missing {
+			p, ok := profs[id]
+			if !ok {
+				still = append(still, id)
+				continue
+			}
+			out[id] = gbrainfeed.Aliases{
+				Email:       p.Email,
+				Phone:       p.Phone,
+				DisplayName: p.DisplayName,
+				PersonKey:   p.PersonKey(),
+			}
+		}
+		missing = still
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
+}
+
+// larkInstances lists the Lark app instances, the primary first.
+func (d *Daemon) larkInstances() []*lark.Connector {
+	var out []*lark.Connector
+	if lc, ok := d.connectors[event.PlatformLark].(*lark.Connector); ok {
+		out = append(out, lc)
+	}
+	names := make([]string, 0, len(d.instances))
+	for name := range d.instances {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if lc, ok := d.instances[name].(*lark.Connector); ok && (len(out) == 0 || lc != out[0]) {
+			out = append(out, lc)
+		}
+	}
+	return out
 }
 
 // --- api.Backend ---

@@ -28,6 +28,7 @@ func isUserOpenID(id string) bool { return strings.HasPrefix(id, "ou_") }
 // auto-merge a Lark identity with the same person seen on other channels.
 type Profile struct {
 	OpenID      string
+	UnionID     string // the same for the person under every app of the tenant
 	UserID      string
 	DisplayName string
 	Email       string // personal email; falls back to enterprise_email
@@ -182,6 +183,7 @@ func profilesFromUsers(users []*larkcontact.User) []Profile {
 		}
 		out = append(out, Profile{
 			OpenID:      deref(u.OpenId),
+			UnionID:     deref(u.UnionId),
 			UserID:      deref(u.UserId),
 			DisplayName: deref(u.Name),
 			Email:       email,
@@ -205,4 +207,16 @@ func chunkStrings(s []string, size int) [][]string {
 		out = append(out, s[i:end])
 	}
 	return out
+}
+
+// PersonKey is the person's key across Lark apps: union_id, else user_id
+// (open_id differs per app). Empty when Lark gave neither.
+func (p Profile) PersonKey() string {
+	switch {
+	case p.UnionID != "":
+		return "lark_union:" + p.UnionID
+	case p.UserID != "":
+		return "lark_user:" + p.UserID
+	}
+	return ""
 }

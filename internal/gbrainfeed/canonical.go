@@ -591,6 +591,9 @@ func mergeIdentity(a, b identity) identity {
 	if out.Handle == "" {
 		out.Handle = a.Handle
 	}
+	if out.PersonKey == "" {
+		out.PersonKey = a.PersonKey
+	}
 	out.Names = mergeNames(a.Names, b.Names)
 	out.IsSelf = a.IsSelf || b.IsSelf
 	out.FromContact = a.FromContact || b.FromContact
