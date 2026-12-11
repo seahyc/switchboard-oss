@@ -130,6 +130,8 @@ type Backend interface {
 	// + last_error (surfaces auth failures) + newest ingested ts + account. Backs GET
 	// /connectors/{name}/health, which a monitor can poll after a re-auth. No mutation.
 	ConnectorHealth(ctx context.Context, name string) (ConnectorHealth, error)
+	// Instances lists the connector instances (GET /connectors).
+	Instances() []InstanceInfo
 	// Observability is the phase-2 read-only health snapshot: per-platform coverage,
 	// ingestion lag, connector health, and last backfill-sweep convergence delta.
 	// Backs GET /observability. No mutation.
@@ -285,10 +287,22 @@ type ConnectorHealth struct {
 	LastError string `json:"last_error"`
 	NewestTS  string `json:"newest_ts,omitempty"`
 	Account   string `json:"account,omitempty"`
+	// Accounts are the account ids this instance reads as (several for a Lark
+	// app: its user and its bot), when the connector reports them.
+	Accounts []string `json:"accounts,omitempty"`
 	// Problems counts the connector's trouble signals (undecryptable messages, failed
 	// state syncs, disconnects) over the last hour and day. A connector can be
 	// connected and still be missing messages; this is how that shows.
 	Problems map[string]ProblemCount `json:"problems,omitempty"`
+}
+
+// InstanceInfo is one connector instance: one account (or, for a Lark app, its
+// user and its bot) on one platform. Name is what /connectors/{name}/health takes.
+type InstanceInfo struct {
+	Name     string   `json:"name"`
+	Platform string   `json:"platform"`
+	Primary  bool     `json:"primary"`
+	Accounts []string `json:"accounts,omitempty"`
 }
 
 // QuerySQLBody is the POST /query-sql request (#36): the read-only SELECT to run.

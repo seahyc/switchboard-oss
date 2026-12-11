@@ -49,6 +49,10 @@ type Pipeline struct {
 	selfMu sync.Mutex
 	sinks  []Sink
 	log    *slog.Logger
+	// notOwner reports accounts that are not the user's (a bot's own account,
+	// another person's mailbox): they never teach self ids, and is_self on their
+	// events means "the user sent it", as everywhere else in the archive.
+	notOwner atomic.Pointer[func(accountID string) bool]
 
 	clock func() time.Time // overridable for tests
 }
@@ -143,6 +147,9 @@ func accountUserID(accountID string) string {
 // platforms where the user has several ids (WhatsApp phone and lid) work without
 // configuration.
 func (p *Pipeline) learnSelf(m event.Message) []string {
+	if p.isNotOwner(m.AccountID) {
+		return nil
+	}
 	ids := []string{accountUserID(m.AccountID)}
 	if m.Sender.IsSelf {
 		ids = append(ids, m.Sender.PlatformUserID)
@@ -195,6 +202,11 @@ func (p *Pipeline) Ingest(ctx context.Context, m event.Message) (bool, error) {
 				p.log.Warn("chat_id resolution failed", "id", m.ID, "target", target, "err", err)
 			}
 		}
+	}
+	if p.isNotOwner(m.AccountID) {
+		// The account's own "self" is not the user: is_self is whether the user
+		// sent it, from the ids the user's own accounts taught.
+		m.Sender.IsSelf = m.Sender.PlatformUserID != "" && p.SelfIDs()[m.Sender.PlatformUserID]
 	}
 	if added := p.learnSelf(m); len(added) > 0 {
 		p.log.Info("learned a self id", "platform", m.Platform, "ids", added)
@@ -273,4 +285,12 @@ func (p *Pipeline) Run(ctx context.Context, in <-chan event.Message) error {
 			}
 		}
 	}
+}
+
+// SetNotOwner installs the test for accounts that are not the user's.
+func (p *Pipeline) SetNotOwner(f func(accountID string) bool) { p.notOwner.Store(&f) }
+
+func (p *Pipeline) isNotOwner(accountID string) bool {
+	f := p.notOwner.Load()
+	return f != nil && accountID != "" && (*f)(accountID)
 }

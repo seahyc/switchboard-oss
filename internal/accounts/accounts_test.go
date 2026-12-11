@@ -1,0 +1,50 @@
+package accounts
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParse(t *testing.T) {
+	good := `{"accounts":[
+	 {"id":"gmail:Bot@Example.com","platform":"gmail","owner":false,"credentials_file":"/p/g.json"},
+	 {"id":"gmail:me@work.example","platform":"gmail","keyring":true},
+	 {"id":"gdrive:bot@example.com","platform":"gdrive","owner":false,"credentials_file":"/p/g.json","files":["f1"]},
+	 {"id":"lark:me","platform":"lark","config_dir":"/p/lark/"},
+	 {"id":"lark:bot","platform":"lark","kind":"bot","config_dir":"/p/lark"}]}`
+	accs, err := Parse([]byte(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accs[0].ID != "gmail:bot@example.com" || accs[0].IsOwner() || !accs[1].IsOwner() || accs[4].IsOwner() {
+		t.Fatalf("accounts = %+v", accs)
+	}
+	if accs[3].ConfigDir != "/p/lark" || accs[3].Kind != KindUser {
+		t.Fatalf("lark = %+v", accs[3])
+	}
+	if got := accs[0].StatePath("/s"); got != "/s/gmail-bot@example.com.json" {
+		t.Fatalf("state = %s", got)
+	}
+	for name, bad := range map[string]string{
+		"telegram":         `{"accounts":[{"id":"telegram:2","platform":"telegram"}]}`,
+		"whatsapp":         `{"accounts":[{"id":"whatsapp:2","platform":"whatsapp"}]}`,
+		"dup":              `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"/a"},{"id":"lark:a","platform":"lark","config_dir":"/b"}]}`,
+		"gmail id":         `{"accounts":[{"id":"gmail:nobody","platform":"gmail","credentials_file":"/x"}]}`,
+		"no creds":         `{"accounts":[{"id":"gmail:a@b","platform":"gmail"}]}`,
+		"both creds":       `{"accounts":[{"id":"gmail:a@b","platform":"gmail","keyring":true,"credentials_file":"/x"}]}`,
+		"drive keyring":    `{"accounts":[{"id":"gdrive:a@b","platform":"gdrive","keyring":true}]}`,
+		"relative lark":    `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"lark"}]}`,
+		"two lark users":   `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"/a"},{"id":"lark:b","platform":"lark","config_dir":"/a"}]}`,
+		"gmail bot":        `{"accounts":[{"id":"gmail:a@b","platform":"gmail","kind":"bot","credentials_file":"/x"}]}`,
+		"unknown field":    `{"accounts":[{"id":"lark:a","platform":"lark","config_dir":"/a","token":"x"}]}`,
+		"unknown kind":     `{"accounts":[{"id":"lark:a","platform":"lark","kind":"robot","config_dir":"/a"}]}`,
+		"slash in id":      `{"accounts":[{"id":"lark:a/b","platform":"lark","config_dir":"/a"}]}`,
+		"unknown platform": `{"accounts":[{"id":"x:a","platform":"slack"}]}`,
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("%s: accepted", name)
+		} else if name == "telegram" && !strings.Contains(err.Error(), "qualified") {
+			t.Errorf("telegram error = %v", err)
+		}
+	}
+}

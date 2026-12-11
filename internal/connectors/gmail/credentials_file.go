@@ -28,9 +28,14 @@ func loadCredentialsFile(path string) ([]credential, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gmail: read credentials file: %w", err)
 	}
+	// A list of account records, or one authorized_user file that names its email.
 	var records []credentialFileRecord
 	if err := json.Unmarshal(b, &records); err != nil {
-		return nil, fmt.Errorf("gmail: parse credentials file: %w", err)
+		var one credentialFileRecord
+		if err1 := json.Unmarshal(b, &one); err1 != nil {
+			return nil, fmt.Errorf("gmail: parse credentials file: %w", err)
+		}
+		records = []credentialFileRecord{one}
 	}
 	if len(records) == 0 {
 		return nil, fmt.Errorf("gmail: credentials file has no account records")

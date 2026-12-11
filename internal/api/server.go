@@ -51,6 +51,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /grep", s.handleGrep)
 	s.mux.HandleFunc("GET /coverage", s.handleCoverage)
 	s.mux.HandleFunc("GET /observability", s.handleObservability)
+	s.mux.HandleFunc("GET /connectors", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.be.Instances()) })
 	s.mux.HandleFunc("GET /connectors/{name}/health", s.handleConnectorHealth)
 	s.mux.HandleFunc("POST /query-sql", s.handleQuerySQL)
 	s.mux.HandleFunc("GET /mentions", s.handleMentions)
