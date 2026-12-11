@@ -106,6 +106,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /feed", s.handleFeed)
 	s.mux.HandleFunc("POST /feed/ack", s.handleFeedAck)
 	s.mux.HandleFunc("GET /feed/cursors", s.handleFeedCursors)
+	s.mux.HandleFunc("DELETE /feed/cursors", s.handleDeleteFeedCursor)
 	s.mux.HandleFunc("GET /accounts", s.handleAccounts)
 	s.watchRoutes()
 	s.botRoutes()

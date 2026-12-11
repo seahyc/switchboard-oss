@@ -256,3 +256,26 @@ func TestOwnerOnlyClassesAreChecked(t *testing.T) {
 		}
 	}
 }
+
+// A cursor nothing reads any more is retired by the administrator only; then
+// it no longer counts as lag.
+func TestRetireFeedCursor(t *testing.T) {
+	f := ownerOnlyFixture(t)
+	if code, body := f.do(http.MethodPost, "/feed/ack", "guest-token", `{"cursor": "inbox", "seq": 1}`); code != http.StatusOK {
+		t.Fatalf("ack = %d %s", code, body)
+	}
+	for _, tok := range []string{"guest-token", "owner-token", "reader"} {
+		if code, _ := f.do(http.MethodDelete, "/feed/cursors?subscriber=guest-lane&name=inbox", tok, ""); code != http.StatusForbidden {
+			t.Fatalf("%s retired a cursor: %d", tok, code)
+		}
+	}
+	if code, body := f.do(http.MethodDelete, "/feed/cursors?subscriber=guest-lane&name=inbox", "admin", ""); code != http.StatusOK {
+		t.Fatalf("admin delete = %d %s", code, body)
+	}
+	if _, body := f.do(http.MethodGet, "/feed/cursors?subscriber=guest-lane", "admin", ""); strings.Contains(body, `"inbox"`) {
+		t.Fatalf("cursor still listed: %s", body)
+	}
+	if code, _ := f.do(http.MethodDelete, "/feed/cursors?subscriber=guest-lane&name=inbox", "admin", ""); code != http.StatusNotFound {
+		t.Fatalf("second delete = %d", code)
+	}
+}

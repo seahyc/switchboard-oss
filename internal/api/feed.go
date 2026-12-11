@@ -201,6 +201,28 @@ func (s *Server) handleFeedCursors(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, cs)
 }
 
+// handleDeleteFeedCursor retires a cursor nothing reads any more
+// (DELETE /feed/cursors?subscriber=&name=, the administrator only): it stops
+// counting as lag. 404 when there is none.
+func (s *Server) handleDeleteFeedCursor(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sub, name := q.Get("subscriber"), q.Get("name")
+	if sub == "" || name == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("subscriber and name required"))
+		return
+	}
+	ok, err := s.be.Store().DeleteFeedCursor(r.Context(), sub, name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("no cursor %s/%s", sub, name))
+		return
+	}
+	writeJSON(w, map[string]any{"deleted": true, "subscriber": sub, "name": name})
+}
+
 // handleAccounts lists the connected accounts the archive has events from,
 // limited to the caller's scope.
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
