@@ -24,6 +24,8 @@ const (
 	PlatformSlack     = "slack"
 	// PlatformGDrive is Google Drive comments: a file is a chat, a comment thread a thread in it.
 	PlatformGDrive = "gdrive"
+	// PlatformLarkTask is Lark Tasks: a task is a chat, its changes and comments the messages in it.
+	PlatformLarkTask = "larktask"
 )
 
 // Chat types.
@@ -38,6 +40,9 @@ const (
 	// conversation. Bucketed per-author as "<platform>:feed:<author_id>" so feed
 	// activity stays out of DM/group reads while remaining author-attributable.
 	ChatFeed = "feed"
+	// ChatTask is a task-as-chat (Lark Tasks): the task's changes are system
+	// messages and its comments text messages.
+	ChatTask = "task"
 )
 
 // Message kinds.

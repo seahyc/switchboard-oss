@@ -28,6 +28,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
+	"github.com/seahyc/switchboard-oss/internal/connectors/larktask"
 	"github.com/seahyc/switchboard-oss/internal/connectors/meta"
 	"github.com/seahyc/switchboard-oss/internal/connectors/slack"
 	"github.com/seahyc/switchboard-oss/internal/connectors/telegram"
@@ -89,6 +90,11 @@ func main() {
 		gmailOn          = flag.Bool("gmail", false, "enable the Gmail connector (needs -gmail-credentials-file, or OAuth credentials in a local keyrings.alt keyring)")
 		larkMailOn       = flag.Bool("larkmail", false, "enable the Lark Mail connector (shares the Lark connector's user session; needs -lark-config)")
 		larkMailAcct     = flag.String("larkmail-account", "", "your Lark Mail address, used in Lark Mail account and chat ids")
+		larkTaskLists    = flag.String("larktask-tasklists", "", "comma-separated Lark tasklist guids whose tasks are archived (Lark Tasks connector; shares the Lark connector's user session)")
+		larkTaskMine     = flag.Bool("larktask-my-tasks", false, "archive the Lark user's own open tasks, including ones colleagues assign (Lark Tasks connector)")
+		larkTaskState    = flag.String("larktask-state", "", "Lark Tasks state file (default: ~/.switchboard/larktask-state.json)")
+		larkTaskPoll     = flag.Duration("larktask-poll-interval", larktask.DefaultPollInterval, "how often Lark Tasks listings and recently active tasks are polled (at least 5s)")
+		larkTaskWarm     = flag.Duration("larktask-warm-interval", larktask.DefaultWarmInterval, "how often other open tasks are read in full and their comments listed")
 		gmailKeyring     = flag.String("gmail-keyring", "", "keyrings.alt PlaintextKeyring path (default: ~/.local/share/python_keyring/keyring_pass.cfg)")
 		gmailState       = flag.String("gmail-state", "", "Gmail historyId cursor file (default: ~/.switchboard/gmail-state.json)")
 		gmailAccts       = flag.String("gmail-accounts", "", "comma-separated allow-list of Gmail addresses (default: all gmail-scoped accounts)")
@@ -367,6 +373,23 @@ func main() {
 				} else {
 					d.Register(lm)
 					logger.Info("registered connector", "platform", "larkmail")
+				}
+			}
+			if *larkTaskLists != "" || *larkTaskMine {
+				lt, err := larktask.New(larktask.Config{
+					Token:        lk.UserAccessToken,
+					Tasklists:    splitNonEmpty(*larkTaskLists),
+					MyTasks:      *larkTaskMine,
+					StatePath:    *larkTaskState,
+					PollInterval: *larkTaskPoll,
+					WarmInterval: *larkTaskWarm,
+					Logger:       logger,
+				})
+				if err != nil {
+					logger.Error("lark tasks connector init failed — skipping", "err", err)
+				} else {
+					d.Register(lt)
+					logger.Info("registered connector", "platform", "larktask", "tasklists", len(splitNonEmpty(*larkTaskLists)), "my_tasks", *larkTaskMine)
 				}
 			}
 		}
