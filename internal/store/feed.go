@@ -372,17 +372,29 @@ func validCursorName(name string) bool {
 	return true
 }
 
-// SetFeedCursor stores a subscriber's named cursor. It may move backwards: a
-// subscriber replays by setting its cursor to an earlier seq.
-func (s *Store) SetFeedCursor(ctx context.Context, subscriber, name string, seq int64) error {
+// SetFeedCursor stores a subscriber's named cursor and returns the seq stored.
+// It only moves forward: an acknowledgement older than the stored cursor (a
+// late, retried request landing after a newer one) is ignored, so the cursor
+// is monotonic and nothing already acknowledged is delivered again. Moving
+// back is explicit: with replay the cursor is set to seq whatever it was.
+// Delivery stays at least once: an acknowledgement is still the subscriber's
+// "processed up to here", and nothing ever moves the cursor past it.
+func (s *Store) SetFeedCursor(ctx context.Context, subscriber, name string, seq int64, replay bool) (int64, error) {
 	if !validCursorName(name) || seq < 0 || subscriber == "" {
-		return ErrBadCursor
+		return 0, ErrBadCursor
 	}
-	_, err := s.db.ExecContext(ctx,
+	var stored int64
+	err := s.db.QueryRowContext(ctx,
 		`INSERT INTO feed_cursors(subscriber, name, seq, updated_at) VALUES (?,?,?,?)
-		 ON CONFLICT(subscriber, name) DO UPDATE SET seq=excluded.seq, updated_at=excluded.updated_at`,
-		subscriber, name, seq, time.Now().UTC().Format(time.RFC3339Nano))
-	return err
+		 ON CONFLICT(subscriber, name) DO UPDATE SET seq=excluded.seq, updated_at=excluded.updated_at
+		 WHERE excluded.seq >= feed_cursors.seq OR ?
+		 RETURNING seq`,
+		subscriber, name, seq, time.Now().UTC().Format(time.RFC3339Nano), replay).Scan(&stored)
+	if err == sql.ErrNoRows {
+		// The upsert's WHERE kept the row as it was: read what is stored.
+		err = s.db.QueryRowContext(ctx, `SELECT seq FROM feed_cursors WHERE subscriber=? AND name=?`, subscriber, name).Scan(&stored)
+	}
+	return stored, err
 }
 
 // FeedCursor returns a subscriber's named cursor; ok is false when it was never set.

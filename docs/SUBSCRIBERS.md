@@ -168,7 +168,10 @@ POST /feed/ack {"cursor":"main","seq":<next>}
   resumes from the last acknowledged seq and may see some entries again.
   Delivery is at least once; use the event `id` to deduplicate.
 - When nothing is new, `wait` long-polls for up to 30 seconds.
-- To replay, acknowledge an earlier seq.
+- The cursor only moves forward: an acknowledgement older than the stored one
+  (a late or retried request) is ignored and answered `{"seq": <stored>,
+  "stale": true}`. To replay, move it back on purpose:
+  `POST /feed/ack {"cursor":"main","seq":<earlier>,"replay":true}`.
 - `GET /feed/cursors` shows each cursor's lag behind the head: `lag` in rows,
   and `behind_seconds`, the age of the oldest row it has not reached (0 when
   caught up). A reader that stopped shows up here within the hour.

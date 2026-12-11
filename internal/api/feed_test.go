@@ -102,6 +102,16 @@ func TestFeedCursorAckAndResume(t *testing.T) {
 	if code, _ := f.do(http.MethodPost, "/feed/ack", "reader", `{"cursor":"bot","seq":99}`); code != 400 {
 		t.Fatalf("ack past head = %d", code)
 	}
+	// A late acknowledgement of an earlier seq is ignored and says so; replay moves back on purpose.
+	if code, body := f.do(http.MethodPost, "/feed/ack", "reader", `{"cursor":"bot","seq":0}`); code != 200 || !strings.Contains(body, `"stale":true`) || !strings.Contains(body, `"seq":1`) {
+		t.Fatalf("stale ack = %d %s", code, body)
+	}
+	if code, body := f.do(http.MethodPost, "/feed/ack", "reader", `{"cursor":"bot","seq":0,"replay":true}`); code != 200 || !strings.Contains(body, `"seq":0`) || strings.Contains(body, "stale") {
+		t.Fatalf("replay ack = %d %s", code, body)
+	}
+	if code, _ := f.do(http.MethodPost, "/feed/ack", "reader", `{"cursor":"bot","seq":1}`); code != 200 {
+		t.Fatalf("ack after replay = %d", code)
+	}
 	f.st.Append(ctx, feedMsg("b", "telegram:1", "telegram:c1"), nil)
 	p = f.page("/feed?cursor=bot", "reader")
 	if len(p.Entries) != 1 || p.Entries[0].ID != "telegram:b" {

@@ -169,7 +169,7 @@ func TestFeedCursorsAndNotify(t *testing.T) {
 	if _, ok, err := s.FeedCursor(ctx, "bot", "main"); ok || err != nil {
 		t.Fatalf("unset cursor: %v %v", ok, err)
 	}
-	if err := s.SetFeedCursor(ctx, "bot", "bad name!", 1); err != ErrBadCursor {
+	if _, err := s.SetFeedCursor(ctx, "bot", "bad name!", 1, false); err != ErrBadCursor {
 		t.Fatalf("bad name: %v", err)
 	}
 	ch := s.FeedChanged()
@@ -181,15 +181,22 @@ func TestFeedCursorsAndNotify(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("feed write did not notify")
 	}
-	if err := s.SetFeedCursor(ctx, "bot", "main", 1); err != nil {
+	if _, err := s.SetFeedCursor(ctx, "bot", "main", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	if seq, ok, _ := s.FeedCursor(ctx, "bot", "main"); !ok || seq != 1 {
 		t.Fatalf("cursor = %d %v", seq, ok)
 	}
-	// Rewind for replay is allowed.
-	if err := s.SetFeedCursor(ctx, "bot", "main", 0); err != nil {
-		t.Fatal(err)
+	// A late acknowledgement of an earlier seq never moves it back (verification finding CursorMonotonic).
+	if stored, err := s.SetFeedCursor(ctx, "bot", "main", 0, false); err != nil || stored != 1 {
+		t.Fatalf("stale ack: stored %d, %v", stored, err)
+	}
+	if seq, _, _ := s.FeedCursor(ctx, "bot", "main"); seq != 1 {
+		t.Fatalf("stale ack moved the cursor back to %d", seq)
+	}
+	// Rewind for replay is explicit.
+	if stored, err := s.SetFeedCursor(ctx, "bot", "main", 0, true); err != nil || stored != 0 {
+		t.Fatalf("replay: stored %d, %v", stored, err)
 	}
 	cs, _ := s.FeedCursors(ctx, "bot")
 	if len(cs) != 1 || cs[0].Seq != 0 || cs[0].Lag != 1 || cs[0].OldestUnreadAt == "" {
@@ -204,7 +211,7 @@ func TestFeedCursorsAndNotify(t *testing.T) {
 		t.Fatalf("behind = %d", cs[0].BehindSeconds)
 	}
 	// Caught up: nothing behind.
-	if err := s.SetFeedCursor(ctx, "bot", "main", 1); err != nil {
+	if _, err := s.SetFeedCursor(ctx, "bot", "main", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	cs, _ = s.FeedCursors(ctx, "bot")

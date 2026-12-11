@@ -1,9 +1,11 @@
 # <config> <rule> <holds|breaks>: the result each rule must have. verify/run.sh checks every line.
 # Code configs (the code at the sync commit of .claude/skills/verify-event-feed/SKILL.md).
-# A rule marked "breaks" on a code config is a known finding: it stays "breaks" until the code changes.
+# Every rule holds on the code (CursorMonotonic since acknowledgements only move forward).
 Feed                   NoLoss            holds
 Feed                   ScopeKept         holds
-Feed                   CursorMonotonic   breaks
+Feed                   CursorMonotonic   holds
 # Broken on purpose: each must break, or the model cannot catch the break it stands for.
 Feed-broken-reuse      NoLoss            breaks
 Feed-broken-snapshot   NoLoss            breaks
+Feed-broken-backack    CursorMonotonic   breaks
+Feed-broken-backack    NoLoss            holds

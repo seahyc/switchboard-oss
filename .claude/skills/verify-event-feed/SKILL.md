@@ -11,7 +11,7 @@ The feed's promises, each a harm if broken:
 |---|---|---|
 | A subscriber that acknowledges what it processed never skips a row its scope admits, across crashes and restarts, including a placeholder upgraded under its old id. | A bot never sees a mail, comment or message: silent loss. | `verify/tla/Feed.tla` NoLoss; `TestFeedPropertyNoLossNoLeakUnderConcurrentWrites` |
 | A subscriber never receives a row outside its credential's scope. | One person's or bot's events reach another. | `verify/tla/Feed.tla` ScopeKept; the same Go test (real SQL, random scopes) |
-| The stored cursor never moves back. | Events are delivered again (duplicates, not loss). | `verify/tla/Feed.tla` CursorMonotonic (a known finding, see below) |
+| The stored cursor never moves back (except an explicit replay). | Events are delivered again (duplicates, not loss). | `verify/tla/Feed.tla` CursorMonotonic; `TestFeedCursorsAndNotify`, `TestFeed` (API) |
 
 ## When a change touches this
 
@@ -44,13 +44,18 @@ Read every TLC result with the pstack `/statechart` skill: it shows each invaria
 | `Requeue` | `store.go` `upgradePlaceholder` + `feed.go` `requeueFirst` (DELETE then INSERT in one transaction) |
 | `SeqIn` | `event_feed.seq INTEGER PRIMARY KEY AUTOINCREMENT` (`feedSchema`) |
 | `Read`, `ReadHead`, `PageOf` | `feed.go` `Feed` (one read transaction: head, then rows `after < seq <= head` in scope, `LIMIT`; `Next`) and `scope.go` `accountSQL`/`chatSQL` |
-| `SendAck`, `ApplyAck` | `internal/api/feed.go` `handleFeedAck` -> `SetFeedCursor` (an upsert; any seq up to the head) |
+| `SendAck`, `ApplyAck` | `internal/api/feed.go` `handleFeedAck` -> `SetFeedCursor` (an upsert up to the head that only moves forward: `ForwardOnly`; `replay` moves back on purpose, which no modelled subscriber sends) |
 | `Process`, `Crash` | a subscriber that records before it acknowledges, as pi-telegram-plugins `packages/inbox` `pollFeed` does |
 
-**Synced at commit `e9840bb`.** After a change to the covered code, confirm the model still describes it, then move this commit forward. Do not move it without that check.
+**Synced at the commit that made acknowledgements forward-only (CursorMonotonic fixed).** After a change to the covered code, confirm the model still describes it, then move this commit forward. Do not move it without that check.
 
 Bounds: 2 events, 2 accounts (scope: 1), page size 1, seq up to 4, 1 subscriber crash, at most 2 acknowledgements in flight. Not covered: the long poll's wake-up (a missed wake only delays a read), purge, several subscribers sharing one cursor name, and the subscriber's own deduplication.
 
-## Known finding
+## Finding (fixed)
 
-**CursorMonotonic**: the stored cursor can move back. `SetFeedCursor` accepts any seq up to the head (on purpose: setting an earlier seq replays), so a late acknowledgement can land after a newer one. Path: the subscriber acknowledges seq 1 and the request times out at the client; it reads on, processes up to seq 2 and acknowledges 2; then the delayed acknowledgement of 1 lands and the cursor is back at 1. The next read delivers seq 2 again. Nothing is lost (NoLoss holds with these orders), but subscribers must deduplicate by event id. A fix, if wanted: a forward-only acknowledgement (`seq > stored` or an explicit `replay` flag for moving back).
+**CursorMonotonic**: the stored cursor could move back. `SetFeedCursor` accepted any seq up to the head, so a late
+acknowledgement could land after a newer one: the subscriber acknowledges seq 1 and the request times out at the
+client; it reads on, processes up to seq 2 and acknowledges 2; then the delayed acknowledgement of 1 lands and the
+cursor is back at 1, so seq 2 is delivered again. Nothing was lost (NoLoss held). Now an older acknowledgement is
+ignored (answered `"stale": true`) and moving back needs `"replay": true`. `Feed-broken-backack` keeps the old upsert:
+it must break CursorMonotonic and still hold NoLoss (delivery stays at least once either way).
