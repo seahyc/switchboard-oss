@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -159,7 +160,13 @@ func OpenReadOnly(path string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite (ro): %w", err)
 	}
 	db.SetMaxOpenConns(4)
-	return &Store{db: db, roDB: db, readOnly: true}, nil
+	st := &Store{db: db, roDB: db, readOnly: true}
+	// A database from before compressed storage has no dictionaries to load.
+	if st.dict, err = loadDicts(db); err != nil && !strings.Contains(err.Error(), "no such table") {
+		db.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // querier is the read side shared by *sql.DB and *sql.Tx.
@@ -222,11 +229,12 @@ func misdirectedOwner(chatID, target, replyTo string, rawID sql.NullInt64) (misd
 }
 
 // editScanColumns are the fields read from a logged edit without loading its body.
+// sb_body reads a logged body whether or not it is compressed (compress.go).
 const editScanColumns = `seq, id, chat_id,
-	COALESCE(json_extract(body,'$.target_id'),''),
-	COALESCE(json_extract(body,'$.reply_to'),''),
-	CASE WHEN json_type(body,'$.raw.ID')='integer' THEN json_extract(body,'$.raw.ID') END,
-	COALESCE(json_extract(body,'$.edited_ts'), json_extract(body,'$.ts'), ts)`
+	COALESCE(json_extract(sb_body(body, body_z),'$.target_id'),''),
+	COALESCE(json_extract(sb_body(body, body_z),'$.reply_to'),''),
+	CASE WHEN json_type(sb_body(body, body_z),'$.raw.ID')='integer' THEN json_extract(sb_body(body, body_z),'$.raw.ID') END,
+	COALESCE(json_extract(sb_body(body, body_z),'$.edited_ts'), json_extract(sb_body(body, body_z),'$.ts'), ts)`
 
 type scannedEdit struct {
 	seq     int64
@@ -269,7 +277,7 @@ func findMisdirectedEdits(ctx context.Context, q querier, chatID string) (editRe
 	query := `SELECT ` + editScanColumns + ` FROM event_log
 		WHERE id >= 'telegram:' AND id < 'telegram:~' AND instr(id, ':edit:') > 0
 		  AND platform = 'telegram'
-		  AND json_extract(body,'$.target_id') = json_extract(body,'$.reply_to')`
+		  AND json_extract(sb_body(body, body_z),'$.target_id') = json_extract(sb_body(body, body_z),'$.reply_to')`
 	args := []any{}
 	if chatID != "" {
 		query += ` AND chat_id = ?`
@@ -313,6 +321,7 @@ type editRepairPlan struct {
 	curText   string
 	curEdited sql.NullString
 	curBody   string
+	curRawZ   []byte
 
 	// What to write. full writes the whole row (a new row, or one that replaces
 	// a made-up row); otherwise only text, edited_ts and body change.
@@ -321,6 +330,7 @@ type editRepairPlan struct {
 	full   bool
 	msg    event.Message
 	body   []byte
+	rawZ   any // messages.raw_z: the raw payload when it is not logged under id
 
 	// The message_versions row the message should have (nil = none), and whether
 	// the current one differs.
@@ -345,14 +355,14 @@ func (p editRepairPlan) changes() bool { return p.write || p.remove || p.fixVers
 // planEditRepair works out the true state of one message from the log and
 // compares it with its row. moved are the message's own edits that were applied
 // to its parent.
-func planEditRepair(ctx context.Context, q querier, id string, isParent bool, moved []loggedEdit) (editRepairPlan, error) {
+func planEditRepair(ctx context.Context, q querier, dict uint32, id string, isParent bool, moved []loggedEdit) (editRepairPlan, error) {
 	p := editRepairPlan{id: id, parent: isParent, reply: len(moved) > 0}
 
 	// The row as it is.
 	var curReplyTo string
 	var curDeleted int
-	err := q.QueryRowContext(ctx, `SELECT text, reply_to, deleted, edited_ts, body FROM messages WHERE id=?`, id).
-		Scan(&p.curText, &curReplyTo, &curDeleted, &p.curEdited, &p.curBody)
+	err := q.QueryRowContext(ctx, `SELECT text, reply_to, deleted, edited_ts, body, raw_z FROM messages WHERE id=?`, id).
+		Scan(&p.curText, &curReplyTo, &curDeleted, &p.curEdited, &p.curBody, &p.curRawZ)
 	switch {
 	case err == nil:
 		p.curExists = true
@@ -485,13 +495,23 @@ func planEditRepair(ctx context.Context, q querier, id string, isParent bool, mo
 	}
 	p.msg = base
 
-	// Same storage rule as projectLifecycle: only edited messages keep raw inline.
-	stored := base
-	if stored.EditedTS == nil {
-		stored.Raw = nil
-	}
-	if p.body, err = json.Marshal(stored); err != nil {
+	// Same storage rule as projectLifecycle: the body never keeps the raw
+	// payload, and raw_z keeps it when it is not the one logged under id.
+	if p.body, err = stripRaw(base); err != nil {
 		return p, fmt.Errorf("edit repair %s: encode row: %w", id, err)
+	}
+	var wantRaw []byte
+	if source.ID != id && hasRaw(base.Raw) {
+		wantRaw = base.Raw
+		if p.rawZ, err = z(dict, base.Raw); err != nil {
+			return p, fmt.Errorf("edit repair %s: %w", id, err)
+		}
+	}
+	var curRaw []byte
+	if len(p.curRawZ) > 0 {
+		if curRaw, err = unz(p.curRawZ); err != nil {
+			return p, fmt.Errorf("edit repair %s: %w", id, err)
+		}
 	}
 
 	// Does the version row match?
@@ -509,7 +529,7 @@ func planEditRepair(ctx context.Context, q querier, id string, isParent bool, mo
 	if base.EditedTS != nil {
 		wantEdited = sql.NullString{String: base.EditedTS.Format(time.RFC3339Nano), Valid: true}
 	}
-	same := p.curExists && !madeUp && p.curText == base.Text && p.curEdited == wantEdited && p.curBody == string(p.body)
+	same := p.curExists && !madeUp && p.curText == base.Text && p.curEdited == wantEdited && p.curBody == string(p.body) && bytes.Equal(curRaw, wantRaw)
 	switch {
 	case same:
 		p.outcome = EditRepairUnchanged
@@ -528,10 +548,15 @@ func planEditRepair(ctx context.Context, q querier, id string, isParent bool, mo
 
 func loadLoggedEvent(ctx context.Context, q querier, seq int64, into *event.Message) error {
 	var body string
-	if err := q.QueryRowContext(ctx, `SELECT body FROM event_log WHERE seq=?`, seq).Scan(&body); err != nil {
+	var bodyZ []byte
+	if err := q.QueryRowContext(ctx, `SELECT body, body_z FROM event_log WHERE seq=?`, seq).Scan(&body, &bodyZ); err != nil {
 		return fmt.Errorf("read logged event: %w", err)
 	}
-	if err := json.Unmarshal([]byte(body), into); err != nil {
+	b, err := logBody(body, bodyZ)
+	if err != nil {
+		return fmt.Errorf("read logged event: %w", err)
+	}
+	if err := json.Unmarshal(b, into); err != nil {
 		return fmt.Errorf("decode logged event: %w", err)
 	}
 	return nil
@@ -552,7 +577,7 @@ func applyEditRepair(ctx context.Context, tx *sql.Tx, p editRepairPlan, selfIDs 
 		}
 	case p.write && p.full:
 		// A message with no text has no full-text row to remove.
-		if err := projectMessage(ctx, tx, p.msg, p.body, selfIDs, p.curExists && p.curText != ""); err != nil {
+		if err := projectMessage(ctx, tx, p.msg, p.body, p.rawZ, selfIDs, p.curExists && p.curText != ""); err != nil {
 			return fmt.Errorf("edit repair %s: %w", p.id, err)
 		}
 		if p.insertedChat {
@@ -567,8 +592,8 @@ func applyEditRepair(ctx context.Context, tx *sql.Tx, p editRepairPlan, selfIDs 
 		if p.msg.EditedTS != nil {
 			edited = p.msg.EditedTS.Format(time.RFC3339Nano)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE messages SET text=?, edited_ts=?, body=? WHERE id=?`,
-			p.msg.Text, edited, string(p.body), p.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET text=?, edited_ts=?, body=?, raw_z=? WHERE id=?`,
+			p.msg.Text, edited, string(p.body), p.rawZ, p.id); err != nil {
 			return fmt.Errorf("edit repair %s: update row: %w", p.id, err)
 		}
 		if p.msg.Text != p.curText {
@@ -810,7 +835,7 @@ func (s *Store) repairEditBatch(ctx context.Context, ids []string, work editRepa
 	plans := make([]editRepairPlan, 0, len(ids))
 	if !apply {
 		for _, id := range ids {
-			p, err := planEditRepair(ctx, s.roDB, id, work.parents[id], work.moved[id])
+			p, err := planEditRepair(ctx, s.roDB, s.dictID(), id, work.parents[id], work.moved[id])
 			if err != nil {
 				return nil, err
 			}
@@ -825,7 +850,7 @@ func (s *Store) repairEditBatch(ctx context.Context, ids []string, work editRepa
 	defer tx.Rollback()
 	touched := map[string]bool{}
 	for _, id := range ids {
-		p, err := planEditRepair(ctx, tx, id, work.parents[id], work.moved[id])
+		p, err := planEditRepair(ctx, tx, s.dictID(), id, work.parents[id], work.moved[id])
 		if err != nil {
 			return nil, err
 		}

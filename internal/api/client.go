@@ -482,6 +482,24 @@ func (c *Client) Backfill(ctx context.Context, body BackfillBody) error {
 const repairTimeout = 30 * time.Minute
 
 // RepairTelegramEdits → POST /repair/telegram-edits. A dry run unless opts.Apply.
+// CompressLog asks the daemon to compress older rows (POST /maintenance/compress-log).
+// One call runs at most opts.MaxBatches batches when set; call again to continue.
+func (c *Client) CompressLog(ctx context.Context, opts store.CompressOptions) (store.CompressReport, error) {
+	var out store.CompressReport
+	slow := *c.http
+	slow.Timeout = repairTimeout
+	b, err := json.Marshal(opts)
+	if err != nil {
+		return out, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/maintenance/compress-log", bytes.NewReader(b))
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return out, c.doWith(&slow, req, &out)
+}
+
 func (c *Client) RepairTelegramEdits(ctx context.Context, opts store.EditRepairOptions) (store.EditRepairReport, error) {
 	var out store.EditRepairReport
 	slow := *c.http

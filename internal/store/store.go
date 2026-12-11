@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -47,6 +48,9 @@ type Store struct {
 	// readOnly is set by OpenReadOnly: db is the read-only pool too and no write
 	// may be attempted.
 	readOnly bool
+	// dict is the zstd dictionary new rows are compressed with (0 = none yet).
+	dictMu sync.RWMutex
+	dict   uint32
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies the
@@ -101,6 +105,10 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, lease: lease}
 	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if s.dict, err = loadDicts(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -324,6 +332,18 @@ func (s *Store) migrate() error {
 	if err := s.addMissingColumns("chats", chatCols); err != nil {
 		return err
 	}
+	// Compressed storage (compress.go): event bodies in event_log.body_z, and the
+	// raw payload of a message whose payload is not logged under its id in
+	// messages.raw_z. Adding a nullable column rewrites nothing.
+	if _, err := s.db.Exec(logDictSchema); err != nil {
+		return fmt.Errorf("migrate log dictionaries: %w", err)
+	}
+	if err := s.addMissingColumns("event_log", map[string]string{"body_z": "BLOB"}); err != nil {
+		return err
+	}
+	if err := s.addMissingColumns("messages", map[string]string{"raw_z": "BLOB"}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -377,6 +397,10 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 	if err != nil {
 		return AppendResult{}, fmt.Errorf("append: marshal: %w", err)
 	}
+	bodyZ, err := s.encodeLogBody(body)
+	if err != nil {
+		return AppendResult{}, fmt.Errorf("append: compress: %w", err)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -410,9 +434,9 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 
 	// 1. Append to the log, idempotent on id.
 	res, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO event_log(id, platform, chat_id, ts, source, body, ingested_at)
-		 VALUES (?,?,?,?,?,?,?)`,
-		m.ID, m.Platform, m.ChatID, tsStr, m.Source, string(body), ingStr)
+		`INSERT OR IGNORE INTO event_log(id, platform, chat_id, ts, source, body, body_z, ingested_at)
+		 VALUES (?,?,?,?,?,'',?,?)`,
+		m.ID, m.Platform, m.ChatID, tsStr, m.Source, bodyZ, ingStr)
 	if err != nil {
 		return AppendResult{}, fmt.Errorf("append log: %w", err)
 	}
@@ -420,7 +444,7 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 	if n == 0 {
 		// A content-less placeholder (an empty system row, such as the key-only
 		// part of a WhatsApp message) gives way to the real message under its id.
-		upgraded, err := upgradePlaceholder(ctx, tx, m, string(body), tsStr, ingStr, selfIDs)
+		upgraded, err := upgradePlaceholder(ctx, tx, m, bodyZ, tsStr, ingStr, selfIDs)
 		if err != nil {
 			return AppendResult{}, err
 		}
@@ -437,7 +461,7 @@ func (s *Store) Append(ctx context.Context, m event.Message, selfIDs map[string]
 		return AppendResult{Inserted: false}, nil
 	}
 
-	if err := projectLifecycle(ctx, tx, m, selfIDs); err != nil {
+	if err := s.projectLifecycle(ctx, tx, m, selfIDs); err != nil {
 		return AppendResult{}, err
 	}
 	if err := bumpCursor(ctx, tx, m, tsStr); err != nil {
@@ -475,7 +499,10 @@ func claimEmailKey(ctx context.Context, tx *sql.Tx, eventID string) (dup bool, e
 
 // projectMessage writes the messages row and its FTS entry. replacing reports
 // whether a messages row with this id already existed.
-func projectMessage(ctx context.Context, tx *sql.Tx, m event.Message, body []byte, selfIDs map[string]bool, replacing bool) error {
+//
+// body is the row's JSON without the raw payload; rawZ is the messages.raw_z
+// value (the compressed raw payload, or nil when the log holds it under m.ID).
+func projectMessage(ctx context.Context, tx *sql.Tx, m event.Message, body []byte, rawZ any, selfIDs map[string]bool, replacing bool) error {
 	mentionsJSON, _ := json.Marshal(m.Mentions)
 	mentionsSelf := 0
 	for _, mid := range m.Mentions {
@@ -492,11 +519,11 @@ func projectMessage(ctx context.Context, tx *sql.Tx, m event.Message, body []byt
 		`INSERT OR REPLACE INTO messages(
 			id, platform, account_id, chat_id, chat_type,
 			sender_id, sender_name, sender_handle, sender_phone, sender_email, is_self,
-			ts, kind, text, reply_to, thread_id, mentions, mentions_self, deleted, edited_ts, source, body)
-		 VALUES (?,?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?,?,?,?,?,?,?)`,
+			ts, kind, text, reply_to, thread_id, mentions, mentions_self, deleted, edited_ts, source, body, raw_z)
+		 VALUES (?,?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?,?,?,?,?,?,?,?)`,
 		m.ID, m.Platform, m.AccountID, m.ChatID, m.ChatType,
 		m.Sender.PlatformUserID, m.Sender.DisplayName, m.Sender.Handle, m.Sender.Phone, m.Sender.Email, boolInt(m.Sender.IsSelf),
-		m.TS.UTC().Format(time.RFC3339Nano), m.Kind, m.Text, m.ReplyTo, m.ThreadID, string(mentionsJSON), mentionsSelf, boolInt(m.Deleted), editedTS, m.Source, string(body))
+		m.TS.UTC().Format(time.RFC3339Nano), m.Kind, m.Text, m.ReplyTo, m.ThreadID, string(mentionsJSON), mentionsSelf, boolInt(m.Deleted), editedTS, m.Source, string(body), rawZ)
 	if err != nil {
 		return fmt.Errorf("project message: %w", err)
 	}
@@ -873,7 +900,7 @@ func (s *Store) DistinctSenders(ctx context.Context) ([]SenderInfo, error) {
 // chatID is non-empty the scan is scoped to that chat (bounded rollout). The
 // LIKE pre-filter keeps this to the media-bearing subset.
 func (s *Store) MessagesWithAttachments(ctx context.Context, chatID string) ([]event.Message, error) {
-	q := `SELECT body FROM event_log WHERE body LIKE '%"attachments":[{%'`
+	q := `SELECT body FROM (SELECT sb_body(body, body_z) AS body, chat_id, ts FROM event_log) WHERE body LIKE '%"attachments":[{%'`
 	var args []any
 	if chatID != "" {
 		q += ` AND chat_id = ?`
@@ -950,29 +977,43 @@ func (s *Store) NewestMessageAtOrBefore(ctx context.Context, chatID string, befo
 // message id. Used to (a) resolve a reaction/edit/delete event whose own
 // chat_id is empty by joining on the target message, and (b) recover the target
 // participant for platform reactions that need the original sender.
-// AttachRaw fills Raw on messages whose stored projection omits it, from the
-// message's event_log entry. messages.body keeps raw only for edited messages, so
-// callers that need the platform payload (raw API responses, ref and phone
-// recovery) call this. Deleted messages stay without raw, as projected.
+// AttachRaw fills Raw on messages whose stored projection omits it. messages.body
+// never keeps the raw payload: it is the one logged under the message's id, or,
+// when that is not the current one (an edit, a repair), the row's raw_z. Callers
+// that need the platform payload (raw API responses, ref and phone recovery)
+// call this. Deleted messages stay without raw, as projected.
 func (s *Store) AttachRaw(ctx context.Context, msgs []event.Message) error {
 	for i := range msgs {
 		m := &msgs[i]
-		// A stripped body decodes raw as the 4-byte JSON literal null.
-		if (len(m.Raw) > 0 && string(m.Raw) != "null") || m.Deleted || m.ID == "" {
+		if hasRaw(m.Raw) || m.Deleted || m.ID == "" {
 			continue
 		}
-		var body string
-		err := s.roDB.QueryRowContext(ctx, `SELECT body FROM event_log WHERE id = ?`, m.ID).Scan(&body)
-		if errors.Is(err, sql.ErrNoRows) {
+		var rawZ, bodyZ []byte
+		var body sql.NullString
+		err := s.roDB.QueryRowContext(ctx, `SELECT (SELECT raw_z FROM messages WHERE id = ?1), e.body, e.body_z
+			FROM (SELECT 1) LEFT JOIN event_log e ON e.id = ?1`, m.ID).Scan(&rawZ, &body, &bodyZ)
+		if err != nil {
+			return fmt.Errorf("attach raw %s: %w", m.ID, err)
+		}
+		if len(rawZ) > 0 {
+			raw, err := unz(rawZ)
+			if err != nil {
+				return fmt.Errorf("attach raw %s: %w", m.ID, err)
+			}
+			m.Raw = raw
 			continue
 		}
+		if !body.Valid && len(bodyZ) == 0 {
+			continue
+		}
+		b, err := logBody(body.String, bodyZ)
 		if err != nil {
 			return fmt.Errorf("attach raw %s: %w", m.ID, err)
 		}
 		var logged struct {
 			Raw json.RawMessage `json:"raw"`
 		}
-		if json.Unmarshal([]byte(body), &logged) == nil && len(logged.Raw) > 0 && string(logged.Raw) != "null" {
+		if json.Unmarshal(b, &logged) == nil && hasRaw(logged.Raw) {
 			m.Raw = logged.Raw
 		}
 	}
@@ -984,11 +1025,16 @@ func (s *Store) AttachRaw(ctx context.Context, msgs []event.Message) error {
 // the platform for metadata (#48 ciphertext recovery).
 func (s *Store) RawByEventID(ctx context.Context, eventID string) ([]byte, error) {
 	var body string
-	if err := s.roDB.QueryRowContext(ctx, `SELECT body FROM event_log WHERE id = ?`, eventID).Scan(&body); err != nil {
+	var bodyZ []byte
+	if err := s.roDB.QueryRowContext(ctx, `SELECT body, body_z FROM event_log WHERE id = ?`, eventID).Scan(&body, &bodyZ); err != nil {
+		return nil, err
+	}
+	b, err := logBody(body, bodyZ)
+	if err != nil {
 		return nil, err
 	}
 	var m event.Message
-	if err := json.Unmarshal([]byte(body), &m); err != nil {
+	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
 	return []byte(m.Raw), nil
@@ -2047,7 +2093,7 @@ func boolInt(b bool) int {
 // upgradePlaceholder replaces a stored empty system message with m when m has
 // content. It reports whether it did. Placeholders have no text, so they have
 // no FTS row to remove and the chat already counts them.
-func upgradePlaceholder(ctx context.Context, tx *sql.Tx, m event.Message, body, tsStr, ingStr string, selfIDs map[string]bool) (bool, error) {
+func upgradePlaceholder(ctx context.Context, tx *sql.Tx, m event.Message, bodyZ []byte, tsStr, ingStr string, selfIDs map[string]bool) (bool, error) {
 	if m.TargetID != "" || m.Kind == event.KindSystem || m.Kind == "" {
 		return false, nil
 	}
@@ -2069,17 +2115,15 @@ func upgradePlaceholder(ctx context.Context, tx *sql.Tx, m event.Message, body, 
 	if len(old.Attachments) > 0 {
 		return false, nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE event_log SET ts=?, source=?, body=?, ingested_at=? WHERE id=?`,
-		tsStr, m.Source, body, ingStr, m.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE event_log SET ts=?, source=?, body='', body_z=?, ingested_at=? WHERE id=?`,
+		tsStr, m.Source, bodyZ, ingStr, m.ID); err != nil {
 		return false, fmt.Errorf("upgrade placeholder log: %w", err)
 	}
-	stored := m
-	stored.Raw = nil
-	projected, err := json.Marshal(stored)
+	projected, err := stripRaw(m)
 	if err != nil {
 		return false, err
 	}
-	if err := projectMessage(ctx, tx, m, projected, selfIDs, false); err != nil {
+	if err := projectMessage(ctx, tx, m, projected, nil, selfIDs, false); err != nil {
 		return false, err
 	}
 	return true, nil
