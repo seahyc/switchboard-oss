@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/store"
@@ -38,10 +39,15 @@ func principalOf(r *http.Request) principal {
 const maxFeedWait = 30 * time.Second
 
 // handleFeed reads the durable feed: GET /feed?after=<seq>&limit=<n>&wait=<seconds>.
-// Without after, a named cursor (cursor=<name>) supplies the position; a cursor
-// never acknowledged starts at the head (start=latest, the default) or at the
-// beginning (start=earliest). wait long-polls up to 30 seconds when nothing is
-// new. The response's next is what to acknowledge once the page is processed.
+// Without after, since=<RFC3339 time, or an age such as 7d or 36h> replays from
+// the first row written at or after that time. Without either, a named cursor
+// (cursor=<name>) supplies the position; a cursor never acknowledged starts at
+// the head (start=latest, the default) or at the beginning (start=earliest).
+// partition=<k>/<n> returns only the chats whose stable hash falls in partition
+// k of n (store.ChatPartition), so n workers each keep one chat's order. wait
+// long-polls up to 30 seconds when nothing is new. The response's next is what
+// to acknowledge once the page is processed; gap is set when retention pruned
+// rows the position had not reached.
 func (s *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	p := principalOf(r)
@@ -55,6 +61,18 @@ func (s *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		after = n
+	case q.Get("since") != "":
+		t, err := ParseSince(q.Get("since"), time.Now())
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		seq, err := st.FeedSeqAt(r.Context(), t)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		after = seq
 	case q.Get("cursor") != "":
 		seq, ok, err := st.FeedCursor(r.Context(), p.Name, q.Get("cursor"))
 		if errors.Is(err, store.ErrBadCursor) {
@@ -82,15 +100,24 @@ func (s *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	default:
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("after or cursor required"))
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("after, since or cursor required"))
 		return
+	}
+	var opts store.FeedOpts
+	if v := q.Get("partition"); v != "" {
+		k, n, err := parsePartition(v)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		opts.Partition, opts.Partitions = k, n
 	}
 	limit := parseInt(q.Get("limit"), 100)
 	wait := time.Duration(parseInt(q.Get("wait"), 0)) * time.Second
 	wait = min(max(wait, 0), maxFeedWait)
 
 	changed := st.FeedChanged() // before reading, so a write in between still wakes us
-	page, err := st.Feed(r.Context(), after, limit, p.Scope)
+	page, err := st.FeedWith(r.Context(), after, limit, p.Scope, opts)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -100,7 +127,7 @@ func (s *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 		defer timer.Stop()
 		select {
 		case <-changed:
-			page, err = st.Feed(r.Context(), page.Next, limit, p.Scope)
+			page, err = st.FeedWith(r.Context(), page.Next, limit, p.Scope, opts)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
 				return
@@ -173,4 +200,32 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, accs)
+}
+
+// ParseSince reads a replay start: an RFC3339 time, or an age before now such
+// as 90m, 36h or 7d.
+func ParseSince(v string, now time.Time) (time.Time, error) {
+	v = strings.TrimSpace(v)
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t, nil
+	}
+	if d, ok := strings.CutSuffix(v, "d"); ok {
+		if n, err := strconv.Atoi(d); err == nil && n >= 0 && n <= 3650 {
+			return now.Add(-time.Duration(n) * 24 * time.Hour), nil
+		}
+	}
+	if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+		return now.Add(-d), nil
+	}
+	return time.Time{}, fmt.Errorf("since must be an RFC3339 time or an age such as 7d or 36h")
+}
+
+func parsePartition(v string) (int, int, error) {
+	a, b, ok := strings.Cut(v, "/")
+	k, err1 := strconv.Atoi(a)
+	n, err2 := strconv.Atoi(b)
+	if !ok || err1 != nil || err2 != nil || n < 1 || n > 256 || k < 0 || k >= n {
+		return 0, 0, fmt.Errorf("partition is k/n with 0 <= k < n <= 256")
+	}
+	return k, n, nil
 }

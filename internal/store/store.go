@@ -54,6 +54,8 @@ type Store struct {
 	// feedCh is closed at the next feed write (FeedChanged).
 	feedMu sync.Mutex
 	feedCh chan struct{}
+	// outcomeCh is closed at the next recorded watch outcome (OutcomesChanged).
+	outcomeCh chan struct{}
 }
 
 // Open opens (creating if needed) the SQLite database at path and applies the
@@ -327,6 +329,9 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.db.Exec(mediaTextSchema); err != nil {
 		return fmt.Errorf("migrate media text: %w", err)
+	}
+	if _, err := s.db.Exec(watchSchema); err != nil {
+		return fmt.Errorf("migrate watch: %w", err)
 	}
 	// Additive column migrations for databases created before the chat-metadata
 	// fields existed (task #11). SQLite lacks ADD COLUMN IF NOT EXISTS, so add

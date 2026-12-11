@@ -1,0 +1,158 @@
+# Watchers and decision models
+
+A subscriber (docs/SUBSCRIBERS.md) reads only its scope. Within that scope it
+decides what deserves attention with **watchers** it writes itself, and with
+**decision models** a broker inside the daemon runs for it. Every decision is
+recorded, so "what would this have woken me for last week" is one call, and
+every change is audited.
+
+Start the daemon with `-watch` (and, for models, `-jev-key-file`).
+
+```
+ subscriber scope            accounts, platforms, chats            (subscribers file, administrator)
+        │
+ watchers                    jq match → wake | digest | drop | decide:<model>     (the subscriber)
+        │
+ decision models             a judge's yes/no over the event and a context recipe (the broker holds the key)
+        │
+ outcomes                    the audit trail and the queue readers pull wakes and digests from
+```
+
+## Watchers
+
+A watcher is declarative JSON:
+
+```json
+{
+  "description": "mail from the people I work for",
+  "priority": 10,
+  "source": "gmail",
+  "accounts": ["gmail:*"],
+  "match": "(.actor.email // \"\") | test(\"@example.com$\")",
+  "transform": "{from: .actor.name, subject, text: .text[0:300]}",
+  "action": "wake",
+  "lane": "mail"
+}
+```
+
+- Watchers run in `priority` order (then by name). **The first enabled watcher
+  whose `source`, `accounts` and `match` admit the event decides.** No match is
+  a digest: nothing is silently dropped unless a watcher says so.
+- `match` and `transform` are jq, run embedded (gojq) with no environment
+  (`$ENV` and `env` are empty), no `input`, no modules, a 100 ms limit, and
+  only the event as input. A watcher can only narrow what the scope admits.
+  A match that errors on an event is noted on the outcome and skipped.
+- `action` is `wake`, `digest`, `drop`, or `decide:<model>`.
+- `jev` is an inline yes/no question (`{"instructions", "criteria",
+  "threshold"}`): below the threshold, evaluation goes on to the next watcher.
+- An event older than 48 hours (a backfill, a replay) never wakes: it goes to
+  the digest, unless the watcher sets `wake_old`.
+
+### The event a watcher sees
+
+```json
+{
+  "id": "<event id>", "seq": 123, "platform": "gmail", "source": "gmail",
+  "kind": "message", "account": "gmail:me@example.com", "chat": "…", "chat_type": "email",
+  "at": "2026-12-11T08:00:00Z", "age_seconds": 30, "backfill": false,
+  "actor": {"id": "…", "name": "Ann", "email": "ann@example.com", "handle": "", "is_self": false},
+  "subject": "…", "text": "…", "link": "…", "mentions": [], "reply_to": "", "thread_id": "", "target_id": "",
+  "raw": {"account": "…", "chat": "…", "seq": 123, "…": "per platform"},
+  "event": { "the canonical event, without its raw payload" }
+}
+```
+
+- `source` is the platform, except Drive, whose source is `drive`.
+- `kind`: `message` for mail and chat text; Drive `comment`, or the file
+  activity `shared_with_me`, `modified`, `removed`; Lark Tasks `task` or
+  `task_comment`; otherwise the event's own kind (`media`, `reaction`, `edit`,
+  `delete`, `system`, …).
+- `subject`: a mail's subject, a Drive file's name, a task's summary.
+- `raw` keeps the fields rules use: mail `to`, `cc`, `labels`, `threadId`;
+  Drive `fileId`, `mimeType`, `byMe`, `author_verified`; Lark Tasks `change`,
+  `changes`, `fields`, `task_guid`.
+
+### Versions, dry runs, rollback
+
+| call | does |
+|---|---|
+| `GET /watchers` | the subscriber's watchers in evaluation order (`?all=true` with deleted ones) |
+| `PUT /watchers/<name>[?expect_version=N&note=…]` | a new version; 409 when `expect_version` is not current |
+| `DELETE /watchers/<name>` | a deletion, itself a version |
+| `GET /watchers/<name>/versions` | every version |
+| `POST /watchers/<name>/rollback?to=N` | version N again, as a new version |
+| `POST /watchers/<name>/dry-run?since=7d` | body: a draft spec; replays the scoped feed through the live set with the draft in place |
+| `POST /watchers/dry-run?since=7d` | body: `{"watchers": {name: spec or {"deleted": true}}, "models": {…}, "replace": false}` |
+
+A dry run records nothing. It returns counts per outcome and per watcher,
+samples, and the events it would decide differently from the live engine
+(`changed`). Models are not run unless `model_calls=N` (at most 50, counted
+against the budget); their decisions are `pending_model`.
+
+## Decision models
+
+```json
+{
+  "instructions": "Does this need YC's assistant to act or reply today?",
+  "criteria": {"true": "…", "false": "…"},
+  "threshold": 0.7, "above": "wake", "below": "digest",
+  "recipe": {"actor": true, "chat_history": 5, "chat_relevance": true,
+             "bot_context": true, "files": ["work/priorities.md"]}
+}
+```
+
+`PUT /models/<name>` and the same version calls as watchers. A watcher uses a
+model with `"action": "decide:<name>"`; a subscriber can also ask one directly,
+`POST /decide/<name> {"event_id": …}` (the event must be in its scope).
+
+- **The broker holds the judge's key** (TypeSafe's Jev, `-jev-key-file`). A
+  subscriber never sees it.
+- **The context recipe is read within the subscriber's scope**: `actor` (how
+  often the sender wrote in chats in scope in 90 days, and how often the
+  account owner wrote there), `chat_history` (the last n messages of the chat,
+  in scope), `chat_relevance` (the subscriber's decisions in the chat in 30 days
+  and how many it marked useful), `bot_context` (the note the subscriber
+  publishes, `PUT /subscribers/me/context {"text"}`), and `files` from
+  `-watch-context-dir`, only those the subscriber's `context_files` patterns
+  admit (links are resolved and checked too).
+- **Budgets per subscriber** (subscribers file, `"budget": {"calls_per_minute",
+  "calls_per_day", "usd_per_day"}`; default 10, 500, $1). When a budget is
+  spent the decision becomes a digest with the reason. It is never dropped.
+
+## Outcomes, delivery, audit
+
+Every decision is a row: event, account, chat, watcher and version, model and
+version, outcome, reason, probability, cost, latency.
+
+| call | does |
+|---|---|
+| `GET /watch/outcomes?cursor=<name>&outcome=wake,digest&wait=30` | decisions after the cursor (a new cursor starts at the newest; `start=earliest`); `watcher=` and `exclude_watcher=` split delivery between readers |
+| `POST /watch/outcomes/ack {"cursor","id"}` | stores the reader's position |
+| `POST /watch/outcomes/<id>/feedback {"useful": true}` | feeds `chat_relevance` |
+| `GET /watch/audit` | every change to watchers, models, the context note, and every replay |
+| `GET /watch/status` | the engine's position, dead letters, today's budget use |
+
+An event is decided once per subscriber, whichever account in scope saw it
+first. The engine starts a new subscriber at the feed head.
+
+## Dead letters
+
+A judge failure is retried with backoff (3 attempts). After that the event is
+filed in the dead-letter queue and still goes to the digest with the reason.
+`GET /watch/dlq` lists them; `POST /watch/dlq/replay {"ids": [..]}` or
+`{"all": true}` decides them again with today's watchers and records the
+outcome as a replay.
+
+## Who can do what
+
+- A subscriber credential reaches these endpoints for **its own** watchers,
+  models, outcomes and note only; a `subscriber` parameter is ignored.
+- The administrator acts for a named subscriber (`?subscriber=<name>`); each
+  change is audited under `admin`.
+- The read credential can read them (`?subscriber=`) and change nothing.
+
+## Feed retention
+
+Feed rows are kept 400 days, then pruned (the archive's events are kept);
+decisions share that retention. A reader whose position is older than the
+oldest kept row gets `"gap": true` and the oldest kept `seq`.

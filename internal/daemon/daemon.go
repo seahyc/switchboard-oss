@@ -43,11 +43,13 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/pipeline"
 	"github.com/seahyc/switchboard-oss/internal/privatefs"
 	"github.com/seahyc/switchboard-oss/internal/store"
+	"github.com/seahyc/switchboard-oss/internal/watch"
 	"github.com/seahyc/switchboard-oss/internal/xweb"
 )
 
 // Daemon owns the running system.
 type Daemon struct {
+	watch *watch.Service // nil unless Config.Watch
 	store *store.Store
 	pipe  *pipeline.Pipeline
 	hub   *api.Hub
@@ -104,6 +106,9 @@ type Daemon struct {
 // Config configures a Daemon.
 type Config struct {
 	APIPolicy api.Policy
+	// Watch, when set, runs subscribers' watchers and decision models
+	// (internal/watch) over their scoped feeds.
+	Watch *WatchConfig
 	// BotAllow, when non-nil, limits every bot to the people listed, as
 	// "<platform>:<user id>" ("lark:ou_…"): the bot inbox shows only their
 	// direct messages to the bot, and the bot sends, edits and reacts only in
@@ -323,8 +328,33 @@ func New(cfg Config) (*Daemon, error) {
 		ec := *cfg.Extract
 		d.extract = extract.NewWorker(st, mediaMgr, &docFetcher{d: d, cfg: ec.Extract, tmp: cfg.ExtractTmp}, ec, logger)
 	}
+	if cfg.Watch != nil {
+		b, err := watch.NewBroker(watch.BrokerConfig{
+			Store: st, Grants: api.WatchGrants(cfg.APIPolicy.Subscribers), JevKeyFile: cfg.Watch.JevKeyFile,
+			JevModel: cfg.Watch.JevModel, CostPerCall: cfg.Watch.CostPerCall, ContextDir: cfg.Watch.ContextDir,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("watch: %w", err)
+		}
+		d.watch = watch.New(watch.Config{Store: st, Broker: b, Logger: logger.With("component", "watch")})
+	}
 	return d, nil
 }
+
+// WatchConfig configures the watch service (internal/watch).
+type WatchConfig struct {
+	// JevKeyFile is TypeSafe's API key for decision models (private file).
+	// Empty: watchers run, and any decision that needs a model goes to the digest.
+	JevKeyFile string
+	JevModel   string
+	// CostPerCall is what one judge call counts against a subscriber's daily dollars.
+	CostPerCall float64
+	// ContextDir is where recipe context files are read from (read-only).
+	ContextDir string
+}
+
+// Watch returns the watch service (nil when not enabled).
+func (d *Daemon) Watch() *watch.Service { return d.watch }
 
 // Register adds a connector under its Name(). Call before Run.
 func (d *Daemon) Register(c connectors.Connector) {
@@ -1793,6 +1823,16 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	// stored before it existed, in short batches that leave ingest room.
 	go d.backfillChatAccounts(ctx)
 
+	// Feed retention: sightings older than store.FeedRetention are pruned (the
+	// archive itself is kept).
+	go d.pruneFeed(ctx)
+
+	// Subscribers' watchers and decision models over their scoped feeds.
+	if d.watch != nil {
+		go d.watch.Run(ctx)
+		d.log.Info("watch engine started", "judge", d.watch.Broker().Ready())
+	}
+
 	// Identity-matcher worker: off-ingest LLM adjudication sweep (#19), propose-only.
 	// Started only when enabled so the binary can deploy dormant.
 	if d.matchEnabled {
@@ -2122,6 +2162,41 @@ func platformOf(chatID string) string {
 		}
 	}
 	return ""
+}
+
+// pruneFeed deletes feed rows past retention, a batch at a time, every hour.
+func (d *Daemon) pruneFeed(ctx context.Context) {
+	for {
+		var total int64
+		for {
+			n, err := d.store.PruneFeed(ctx, time.Now().Add(-store.FeedRetention), 5000)
+			if err != nil {
+				d.log.Warn("feed retention", "err", err)
+				break
+			}
+			total += n
+			if n == 0 {
+				// Decisions share the feed's retention.
+				if m, err := d.store.PruneOutcomes(ctx, time.Now().Add(-store.FeedRetention), 5000); err == nil {
+					total += m
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		if total > 0 {
+			d.log.Info("feed retention: pruned", "rows", total)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Hour):
+		}
+	}
 }
 
 // backfillChatAccounts runs store.BackfillChatAccounts to completion, one short

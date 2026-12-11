@@ -317,9 +317,11 @@ func (c *Connector) Tick(ctx context.Context, addr string, out chan<- event.Mess
 		return fmt.Errorf("gdrive: unknown account %q", addr)
 	}
 	now := c.now().UTC()
-	if err := c.pollChanges(ctx, acc, now); err != nil {
+	acts, err := c.pollChanges(ctx, acc, now)
+	if err != nil {
 		return err
 	}
+	c.emit(ctx, out, acts)
 	for _, id := range c.dueFiles(acc, now) {
 		msgs, err := c.pollFile(ctx, acc, id, now)
 		if err != nil {
@@ -342,7 +344,7 @@ func (c *Connector) Tick(ctx context.Context, addr string, out chan<- event.Mess
 
 // pollChanges reads the changes feed from the stored page token. The first run
 // stores a token and watches the files modified within ActiveWindow.
-func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time) error {
+func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time) ([]event.Message, error) {
 	c.mu.Lock()
 	st := c.state.account(acc.addr)
 	token := st.PageToken
@@ -350,11 +352,11 @@ func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time
 	if token == "" {
 		start, err := acc.api.StartPageToken(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		recent, err := acc.api.RecentFiles(ctx, now.Add(-c.cfg.ActiveWindow), bootstrapFiles)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -367,7 +369,8 @@ func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time
 			}
 		}
 		st.PageToken = start
-		return nil
+		st.LastChanges = now
+		return nil, nil
 	}
 	var changes []Change
 	next := ""
@@ -375,13 +378,13 @@ func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time
 		p, err := acc.api.Changes(ctx, page)
 		if err != nil {
 			if !isBadPageToken(err) {
-				return err
+				return nil, err
 			}
 			// The cursor is gone: start again from now, and list every watched
 			// file in full once to cover what happened meanwhile.
 			start, serr := acc.api.StartPageToken(ctx)
 			if serr != nil {
-				return serr
+				return nil, serr
 			}
 			c.log.Warn("gdrive: changes cursor rejected; starting from a new one", "account", acc.addr, "err", err)
 			c.mu.Lock()
@@ -390,7 +393,7 @@ func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time
 				fs.LastFull = time.Time{}
 			}
 			c.mu.Unlock()
-			return nil
+			return nil, nil
 		}
 		changes = append(changes, p.Changes...)
 		if p.NewStartToken != "" {
@@ -401,6 +404,8 @@ func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	acts := activity(acc.addr, st, changes, st.LastChanges, now)
+	st.LastChanges = now
 	for _, ch := range changes {
 		if ch.Removed || ch.File == nil || ch.File.Trashed {
 			delete(st.Files, ch.FileID)
@@ -428,7 +433,7 @@ func (c *Connector) pollChanges(ctx context.Context, acc *account, now time.Time
 	if next != "" {
 		st.PageToken = next
 	}
-	return nil
+	return acts, nil
 }
 
 // dueFiles picks the files to poll now: reported changed, pinned or hot every

@@ -1,0 +1,438 @@
+package watch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/store"
+)
+
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+var t0 = time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+
+func msg(account, id, chat, from, text string, at time.Time) event.Message {
+	platform, _, _ := strings.Cut(account, ":")
+	return event.Message{
+		ID: platform + ":" + id, Platform: platform, AccountID: account, ChatID: chat, ChatType: event.ChatDM,
+		Sender: event.Sender{PlatformUserID: from, DisplayName: from, Email: from}, TS: at, Kind: event.KindText,
+		Text: text, Source: event.SourceLive, IngestedAt: at,
+	}
+}
+
+func add(t *testing.T, s *store.Store, m event.Message) {
+	t.Helper()
+	if _, err := s.Append(context.Background(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type fakeJudge struct {
+	mu    sync.Mutex
+	p     float64
+	err   error
+	calls int
+}
+
+func (f *fakeJudge) Judge(_ context.Context, _ string, _ ModelRef, _ map[string]any) (float64, float64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.p, 0.001, f.err
+}
+
+func spec(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func newService(t *testing.T, st *store.Store, grants map[string]Grant) *Service {
+	t.Helper()
+	b, err := NewBroker(BrokerConfig{Store: st, Grants: grants})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(Config{Store: st, Broker: b, Backoff: time.Millisecond, Attempts: 3})
+}
+
+func scopeOf(accounts ...string) Grant {
+	return Grant{Scope: &store.Scope{Accounts: accounts}}
+}
+
+// The jq sandbox: no environment, no input, no modules, a time limit.
+func TestJQSandbox(t *testing.T) {
+	t.Setenv("SECRET_FOR_TEST", "hunter2")
+	ctx := context.Background()
+	for _, expr := range []string{`$ENV.SECRET_FOR_TEST`, `env.SECRET_FOR_TEST`, `$ENV | length`} {
+		code, err := CompileJQ(expr)
+		if err != nil {
+			t.Fatalf("%s: %v", expr, err)
+		}
+		v, err := runJQ(ctx, code, map[string]any{})
+		if err == nil && v != nil && v != 0 && fmt.Sprint(v) != "0" {
+			t.Fatalf("%s leaked %v", expr, v)
+		}
+	}
+	for _, expr := range []string{`import "a" as a; .`, `include "a"; .`} {
+		if _, err := CompileJQ(expr); err == nil {
+			t.Fatalf("%s compiled", expr)
+		}
+	}
+	if code, err := CompileJQ(`input`); err == nil {
+		if _, err := runJQ(ctx, code, map[string]any{}); err == nil {
+			t.Fatal("input must fail")
+		}
+	}
+	code, _ := CompileJQ(`def f: f; f`)
+	start := time.Now()
+	if _, err := runJQ(ctx, code, map[string]any{}); err == nil {
+		t.Fatal("a runaway program must stop")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("time limit not applied: %v", time.Since(start))
+	}
+	if _, err := CompileJQ(strings.Repeat("1+", MaxExpr)); err == nil {
+		t.Fatal("over-long expression compiled")
+	}
+}
+
+func TestDecideOrderFiltersAndInlineJev(t *testing.T) {
+	ctx := context.Background()
+	f := false
+	set, err := NewSet([]NamedWatcher{
+		{Name: "b-second", Spec: Watcher{Priority: 20, Match: `.text | test("hello")`, Action: Wake}},
+		{Name: "a-off", Spec: Watcher{Priority: 0, Enabled: &f, Match: `true`, Action: Drop}},
+		{Name: "a-first", Spec: Watcher{Priority: 10, Source: "gmail", Match: `true`, Action: Digest}},
+		{Name: "c-judged", Spec: Watcher{Priority: 30, Match: `true`, Action: Wake, Jev: &InlineJev{Instructions: "important?", Threshold: 0.5}}},
+		{Name: "d-acct", Spec: Watcher{Priority: 5, Accounts: []string{"lark:*"}, Match: `true`, Action: Drop}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(set.Watchers(), ","); got != "a-off,d-acct,a-first,b-second,c-judged" {
+		t.Fatalf("order %s", got)
+	}
+	view := func(account, text string) map[string]any {
+		return ViewOf(store.FeedEntry{ID: "x", AccountID: account, ChatID: "c", Event: msg(account, "x", "c", "p", text, time.Now())}, time.Now())
+	}
+	cases := []struct {
+		account, text, want, watcher string
+		p                            float64
+	}{
+		{"gmail:me", "hello", Digest, "a-first", 0},     // source filter admits gmail first
+		{"telegram:me", "hello", Wake, "b-second", 0},   // not gmail: next
+		{"lark:me", "hello", Drop, "d-acct", 0},         // accounts filter
+		{"telegram:me", "other", Wake, "c-judged", 0.9}, // judge says yes
+		{"telegram:me", "other", Digest, "", 0.1},       // judge says no: next, then no match
+	}
+	for _, c := range cases {
+		j := &fakeJudge{p: c.p}
+		d, err := set.Decide(ctx, view(c.account, c.text), Options{Judge: j})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Outcome != c.want || d.Watcher != c.watcher {
+			t.Fatalf("%s %q: got %s/%s want %s/%s (%s)", c.account, c.text, d.Outcome, d.Watcher, c.want, c.watcher, d.Reason)
+		}
+	}
+	// A judge failure is an error (retried by the runner); a spent budget is a digest.
+	_, err = set.Decide(ctx, view("telegram:me", "other"), Options{Judge: &fakeJudge{err: errors.New("503")}})
+	if err == nil {
+		t.Fatal("judge failure must surface")
+	}
+	d, err := set.Decide(ctx, view("telegram:me", "other"), Options{Judge: &fakeJudge{err: fmt.Errorf("%w: 500 calls", ErrBudget)}})
+	if err != nil || d.Outcome != Digest || !strings.HasPrefix(d.Reason, "budget:") {
+		t.Fatalf("budget: %+v %v", d, err)
+	}
+}
+
+func TestOldEventsNeverWake(t *testing.T) {
+	set, _ := NewSet([]NamedWatcher{{Name: "all", Spec: Watcher{Match: "true", Action: Wake}}}, nil)
+	old := msg("gmail:me", "x", "c", "p", "hi", time.Now().Add(-72*time.Hour))
+	v := ViewOf(store.FeedEntry{ID: old.ID, AccountID: old.AccountID, ChatID: "c", Event: old}, time.Now())
+	d, _ := set.Decide(context.Background(), v, Options{})
+	if d.Outcome != Digest || !strings.Contains(d.Reason, "too old") {
+		t.Fatalf("old event: %+v", d)
+	}
+	set, _ = NewSet([]NamedWatcher{{Name: "all", Spec: Watcher{Match: "true", Action: Wake, WakeOld: true}}}, nil)
+	if d, _ := set.Decide(context.Background(), v, Options{}); d.Outcome != Wake {
+		t.Fatalf("wake_old: %+v", d)
+	}
+}
+
+func TestTransformAndSummary(t *testing.T) {
+	set, _ := NewSet([]NamedWatcher{{Name: "w", Spec: Watcher{Match: "true", Action: Wake, Transform: `{from: .actor.name, subject}`}}}, nil)
+	m := msg("gmail:me", "x", "c", "Ann", "Lunch?\n\nAre you free", time.Now())
+	d, _ := set.Decide(context.Background(), ViewOf(store.FeedEntry{ID: m.ID, AccountID: m.AccountID, ChatID: "c", Event: m}, time.Now()), Options{})
+	if d.Summary != `{"from":"Ann","subject":"Lunch?"}` {
+		t.Fatalf("summary %q", d.Summary)
+	}
+}
+
+func TestVersionsRollbackDeleteAudit(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	svc := newService(t, st, map[string]Grant{"bot": scopeOf("*")})
+	w1 := spec(t, Watcher{Match: "true", Action: Digest})
+	w2 := spec(t, Watcher{Match: "false", Action: Wake})
+	if v, err := svc.PutWatcher(ctx, "bot", "bot", "w", w1, "", 0); err != nil || v != 1 {
+		t.Fatalf("create: %d %v", v, err)
+	}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "w", w2, "", 0); !errors.Is(err, store.ErrWatchVersion) {
+		t.Fatalf("stale expect: %v", err)
+	}
+	if v, err := svc.PutWatcher(ctx, "bot", "bot", "w", w2, "", 1); err != nil || v != 2 {
+		t.Fatalf("update: %d %v", v, err)
+	}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "bad", spec(t, Watcher{Match: "(((", Action: Wake}), "", -1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("bad jq: %v", err)
+	}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "bad", []byte(`{"match":"true","action":"wake","shell":"rm -rf /"}`), "", -1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown field: %v", err)
+	}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "bad", spec(t, Watcher{Match: "true", Action: "decide:nope"}), "", -1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing model: %v", err)
+	}
+	if v, err := svc.Rollback(ctx, "bot", "admin", store.WatchKindWatcher, "w", 1, ""); err != nil || v != 3 {
+		t.Fatalf("rollback: %d %v", v, err)
+	}
+	objs, _ := st.WatchObjects(ctx, "bot", store.WatchKindWatcher, false)
+	if len(objs) != 1 || objs[0].Version != 3 || string(objs[0].Spec) != string(w1) {
+		t.Fatalf("after rollback: %+v", objs)
+	}
+	if _, err := svc.Delete(ctx, "bot", "bot", store.WatchKindWatcher, "w", "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if objs, _ := st.WatchObjects(ctx, "bot", store.WatchKindWatcher, false); len(objs) != 0 {
+		t.Fatal("deleted watcher is live")
+	}
+	vs, _ := st.WatchVersions(ctx, "bot", store.WatchKindWatcher, "w")
+	if len(vs) != 4 || !vs[3].Deleted {
+		t.Fatalf("versions: %+v", vs)
+	}
+	audit, _ := st.WatchAuditRows(ctx, "bot", 0, 100)
+	var acts []string
+	for _, a := range audit {
+		acts = append(acts, a.Actor+":"+a.Action)
+	}
+	if got := strings.Join(acts, ","); got != "bot:create,bot:update,admin:rollback,bot:delete" {
+		t.Fatalf("audit: %s", got)
+	}
+	// Another subscriber's objects are its own.
+	if objs, _ := st.WatchObjects(ctx, "other", store.WatchKindWatcher, true); len(objs) != 0 {
+		t.Fatal("objects leaked across subscribers")
+	}
+	// A model in use cannot be deleted.
+	if _, err := svc.PutModel(ctx, "bot", "bot", "m", spec(t, Model{Instructions: "important?"}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "uses", spec(t, Watcher{Match: "true", Action: "decide:m"}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Delete(ctx, "bot", "bot", store.WatchKindModel, "m", "", -1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("delete model in use: %v", err)
+	}
+}
+
+// The engine sees only the subscriber's scope, starts at the head, decides each
+// event once however many accounts in scope saw it, and advances its cursor.
+func TestRunnerScopeOnceAndCursor(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	add(t, st, msg("gmail:bot", "before", "gmail:bot:t0", "a@x", "before the watchers", t0))
+	svc := newService(t, st, map[string]Grant{"bot": scopeOf("gmail:bot", "gmail:other")})
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "all", spec(t, Watcher{Match: "true", Action: Wake}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.Step(ctx, "bot", 100); err != nil || n != 0 {
+		t.Fatalf("first step positions at the head: %d %v", n, err)
+	}
+	add(t, st, msg("gmail:bot", "m1", "gmail:bot:t1", "a@x", "mine", t0))
+	add(t, st, msg("telegram:owner", "m2", "telegram:c", "b", "not in scope", t0))
+	// The same email in a second mailbox in scope: one event, two sightings.
+	same := msg("gmail:other", "m1", "gmail:other:t9", "a@x", "mine", t0)
+	add(t, st, same)
+	for i := 0; i < 5; i++ {
+		if _, err := svc.Step(ctx, "bot", 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outs, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
+	if len(outs) != 1 || outs[0].EventID != "gmail:m1" || outs[0].Outcome != Wake {
+		t.Fatalf("outcomes: %+v", outs)
+	}
+	if len(outs[0].View) == 0 {
+		t.Fatal("a wake carries its event view")
+	}
+	var v map[string]any
+	_ = json.Unmarshal(outs[0].View, &v)
+	if _, has := v["event"]; has {
+		t.Fatal("outcome view must not carry the canonical event")
+	}
+	head, _ := st.FeedHead(ctx)
+	pos, _, _ := st.WatchCursor(ctx, "bot", engineCursor)
+	if pos != head {
+		t.Fatalf("cursor %d head %d", pos, head)
+	}
+	// A subscriber without a grant never runs.
+	if _, err := svc.PutWatcher(ctx, "ghost", "admin", "all", spec(t, Watcher{Match: "true", Action: Wake}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := svc.Step(ctx, "ghost", 100); n != 0 {
+		t.Fatal("ungranted subscriber ran")
+	}
+}
+
+func TestDeadLetterAndReplay(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	j := &fakeJudge{err: errors.New("jev: HTTP 503")}
+	svc := newService(t, st, map[string]Grant{"bot": scopeOf("*")})
+	testJudge = j
+	t.Cleanup(func() { testJudge = nil })
+	if _, err := svc.PutModel(ctx, "bot", "bot", "m", spec(t, Model{Instructions: "important?"}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "ask", spec(t, Watcher{Match: "true", Action: "decide:m"}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	svc.Step(ctx, "bot", 10)
+	add(t, st, msg("gmail:bot", "m1", "gmail:bot:t1", "a@x", "hi", t0))
+	if _, err := svc.Step(ctx, "bot", 10); err != nil {
+		t.Fatal(err)
+	}
+	if j.calls != 3 {
+		t.Fatalf("attempts: %d", j.calls)
+	}
+	dl, _ := st.DeadLetters(ctx, "bot", false, 10)
+	if len(dl) != 1 || dl[0].EventID != "gmail:m1" || dl[0].Attempts != 3 {
+		t.Fatalf("dead letters: %+v", dl)
+	}
+	outs, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
+	if len(outs) != 1 || outs[0].Outcome != Digest || !strings.Contains(outs[0].Reason, "dead-lettered") {
+		t.Fatalf("a dead letter still reaches the digest: %+v", outs)
+	}
+	// Replay while still failing: it stays, attempts counted.
+	res, _ := svc.ReplayDeadLetters(ctx, "bot", "bot", nil)
+	if len(res) != 1 || res[0].Error == "" {
+		t.Fatalf("failing replay: %+v", res)
+	}
+	j.err, j.p = nil, 0.95
+	res, err := svc.ReplayDeadLetters(ctx, "bot", "bot", []int64{dl[0].ID})
+	if err != nil || len(res) != 1 || res[0].Outcome != Wake {
+		t.Fatalf("replay: %+v %v", res, err)
+	}
+	if left, _ := st.DeadLetters(ctx, "bot", false, 10); len(left) != 0 {
+		t.Fatal("replayed letter still pending")
+	}
+	outs, _ = st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
+	if len(outs) != 2 || outs[1].Source != "replay" || outs[1].Outcome != Wake {
+		t.Fatalf("replay outcome: %+v", outs)
+	}
+}
+
+func TestBudgetsAndContextFiles(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "work"), 0o755)
+	os.WriteFile(filepath.Join(dir, "work", "priorities.md"), []byte("ship the DD"), 0o644)
+	os.WriteFile(filepath.Join(dir, "secret.md"), []byte("not for bots"), 0o644)
+	os.Symlink(filepath.Join(dir, "secret.md"), filepath.Join(dir, "work", "link.md"))
+	key := filepath.Join(dir, "key")
+	os.WriteFile(key, []byte("k-test\n"), 0o600)
+	g := Grant{Scope: &store.Scope{Accounts: []string{"*"}}, Budget: Budget{CallsPerDay: 2, CallsPerMinute: 100, USDPerDay: 10}, ContextFiles: []string{"work/*.md"}}
+	b, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, ContextDir: dir, JevKeyFile: key, JevURL: "http://127.0.0.1:1/never"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.AllowsFile("secret.md") || !g.AllowsFile("work/priorities.md") || g.AllowsFile("work/../secret.md") {
+		t.Fatal("allow list")
+	}
+	if _, err := ParseModel(spec(t, Model{Instructions: "q", Recipe: Recipe{Files: []string{"secret.md"}}}), g.AllowsFile); err == nil {
+		t.Fatal("a model may not name a file outside the allow list")
+	}
+	state, err := b.State(ctx, "bot", Recipe{Files: []string{"work/priorities.md", "work/link.md"}, BotContext: true}, map[string]any{"text": "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := state["context_files"].(map[string]string)
+	if files["work/priorities.md"] != "ship the DD" || !strings.Contains(files["work/link.md"], "outside") {
+		t.Fatalf("files: %v", files)
+	}
+	if _, err := b.State(ctx, "nobody", Recipe{}, map[string]any{}); err == nil {
+		t.Fatal("a subscriber with no grant has no scope")
+	}
+	// Two calls a day: the third is refused as a budget, without a call.
+	m := ModelRef{Name: "m", Spec: Model{Instructions: "q"}}
+	for i := 0; i < 2; i++ {
+		if _, _, err := b.Judge(ctx, "bot", m, map[string]any{}); err == nil || errors.Is(err, ErrBudget) {
+			t.Fatalf("call %d: %v (the URL fails, but the budget allows it)", i, err)
+		}
+	}
+	if _, _, err := b.Judge(ctx, "bot", m, map[string]any{}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("third call: %v", err)
+	}
+	// A key file others can read is refused.
+	os.Chmod(key, 0o644)
+	if _, err := NewBroker(BrokerConfig{Store: st, JevKeyFile: key}); err == nil {
+		t.Fatal("world-readable key accepted")
+	}
+}
+
+func TestDryRunComparesWithoutWriting(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	svc := newService(t, st, map[string]Grant{"bot": scopeOf("gmail:*")})
+	svc.PutWatcher(ctx, "bot", "bot", "all", spec(t, Watcher{Match: "true", Action: Wake}), "", -1)
+	svc.Step(ctx, "bot", 100)
+	for i := 0; i < 6; i++ {
+		add(t, st, msg("gmail:bot", fmt.Sprintf("m%d", i), "gmail:bot:t", "a@x", fmt.Sprintf("n%d", i), t0))
+	}
+	add(t, st, msg("telegram:me", "tg", "telegram:c", "b", "out of scope", t0))
+	for i := 0; i < 3; i++ {
+		svc.Step(ctx, "bot", 100)
+	}
+	before, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
+	draft, err := svc.Draft(ctx, "bot", map[string]json.RawMessage{
+		"evens": spec(t, Watcher{Priority: -1, Match: `.subject | test("n[024]")`, Action: Drop}),
+	}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.DryRun(ctx, "bot", draft, DryRunOptions{Since: time.Now().Add(-time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Events != 6 || res.Counts[Drop] != 3 || res.Counts[Wake] != 3 || res.Compared != 6 || len(res.Changed) != 3 {
+		t.Fatalf("dry run: %+v", res)
+	}
+	after, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
+	if len(after) != len(before) {
+		t.Fatal("a dry run recorded outcomes")
+	}
+	if objs, _ := st.WatchObjects(ctx, "bot", store.WatchKindWatcher, false); len(objs) != 1 {
+		t.Fatal("a dry run saved a watcher")
+	}
+}

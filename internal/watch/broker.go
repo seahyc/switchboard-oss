@@ -1,0 +1,405 @@
+package watch
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/store"
+)
+
+// JevURL is TypeSafe's System One endpoint: one or more "noul" questions over
+// a state, each answered with the probability of yes.
+const JevURL = "https://api.typesafe.ai/v1/systemone"
+
+// Budget caps one subscriber's decision calls. Zero fields use the defaults.
+type Budget struct {
+	CallsPerMinute int     `json:"calls_per_minute,omitempty"`
+	CallsPerDay    int     `json:"calls_per_day,omitempty"`
+	USDPerDay      float64 `json:"usd_per_day,omitempty"`
+}
+
+// DefaultBudget applies to a subscriber the administrator gave none.
+var DefaultBudget = Budget{CallsPerMinute: 10, CallsPerDay: 500, USDPerDay: 1}
+
+func (b Budget) withDefaults() Budget {
+	if b.CallsPerMinute <= 0 {
+		b.CallsPerMinute = DefaultBudget.CallsPerMinute
+	}
+	if b.CallsPerDay <= 0 {
+		b.CallsPerDay = DefaultBudget.CallsPerDay
+	}
+	if b.USDPerDay <= 0 {
+		b.USDPerDay = DefaultBudget.USDPerDay
+	}
+	return b
+}
+
+// Grant is what the administrator gives a subscriber beyond its scope (the
+// subscribers file): its decision budget and the context files its models may
+// read, as path patterns relative to the context directory (path.Match).
+type Grant struct {
+	Scope        *store.Scope
+	Budget       Budget
+	ContextFiles []string
+}
+
+// AllowsFile reports whether a context file is in the subscriber's allow list.
+func (g Grant) AllowsFile(p string) bool {
+	if !cleanRelPath(p) {
+		return false
+	}
+	for _, pat := range g.ContextFiles {
+		if ok, _ := path.Match(pat, p); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// BrokerConfig configures the broker.
+type BrokerConfig struct {
+	Store *store.Store
+	// Grants by subscriber. A subscriber without one cannot run models.
+	Grants map[string]Grant
+	// JevKeyFile holds TypeSafe's API key (private, 0600). Empty: no models run;
+	// every decision that needs one becomes a digest with that reason.
+	JevKeyFile string
+	JevURL     string
+	JevModel   string
+	// CostPerCall is what one judge call is counted as against USDPerDay.
+	CostPerCall float64
+	// ContextDir is the directory recipe files are read from (the brain's
+	// read-only checkout); empty: recipes cannot name files.
+	ContextDir string
+	HTTP       *http.Client
+	Now        func() time.Time
+}
+
+// Broker runs decision models for subscribers. It holds the judge's key and
+// builds each model's context within the subscriber's scope.
+type Broker struct {
+	cfg BrokerConfig
+	key string
+
+	mu     sync.Mutex
+	minute map[string][]time.Time
+}
+
+// NewBroker reads the judge's key (when configured).
+func NewBroker(cfg BrokerConfig) (*Broker, error) {
+	if cfg.JevURL == "" {
+		cfg.JevURL = JevURL
+	}
+	if cfg.JevModel == "" {
+		cfg.JevModel = "jev-latest"
+	}
+	if cfg.CostPerCall <= 0 {
+		cfg.CostPerCall = 0.002
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: 20 * time.Second}
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	b := &Broker{cfg: cfg, minute: map[string][]time.Time{}}
+	if cfg.JevKeyFile != "" {
+		raw, err := os.ReadFile(cfg.JevKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("jev key: %w", err)
+		}
+		if fi, err := os.Stat(cfg.JevKeyFile); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("jev key %s: must not be readable by group or others", cfg.JevKeyFile)
+		}
+		b.key = strings.TrimSpace(string(raw))
+	}
+	return b, nil
+}
+
+// Ready reports whether models can run at all.
+func (b *Broker) Ready() bool { return b != nil && b.key != "" }
+
+// Grant returns a subscriber's grant.
+func (b *Broker) Grant(sub string) (Grant, bool) {
+	g, ok := b.cfg.Grants[sub]
+	return g, ok
+}
+
+// Usage is a subscriber's decision use today against its budget.
+type Usage struct {
+	Day         string  `json:"day"`
+	Calls       int     `json:"calls"`
+	CostUSD     float64 `json:"cost_usd"`
+	LastMinute  int     `json:"last_minute"`
+	Budget      Budget  `json:"budget"`
+	JudgeReady  bool    `json:"judge_ready"`
+	CostPerCall float64 `json:"cost_per_call_usd"`
+}
+
+func (b *Broker) day() string { return b.cfg.Now().UTC().Format("2006-01-02") }
+
+// UsageOf reports a subscriber's use today.
+func (b *Broker) UsageOf(ctx context.Context, sub string) (Usage, error) {
+	g := b.cfg.Grants[sub]
+	calls, cost, err := b.cfg.Store.WatchUsage(ctx, sub, b.day())
+	b.mu.Lock()
+	n := len(b.recent(sub))
+	b.mu.Unlock()
+	return Usage{Day: b.day(), Calls: calls, CostUSD: cost, LastMinute: n, Budget: g.Budget.withDefaults(), JudgeReady: b.Ready(), CostPerCall: b.cfg.CostPerCall}, err
+}
+
+func (b *Broker) recent(sub string) []time.Time {
+	cut := b.cfg.Now().Add(-time.Minute)
+	ts := b.minute[sub]
+	i := 0
+	for i < len(ts) && ts[i].Before(cut) {
+		i++
+	}
+	b.minute[sub] = ts[i:]
+	return b.minute[sub]
+}
+
+// take reserves one call against the budget, or says why not.
+func (b *Broker) take(ctx context.Context, sub string) error {
+	g, ok := b.cfg.Grants[sub]
+	if !ok {
+		return fmt.Errorf("%w: %s has no grant to run models", ErrBudget, sub)
+	}
+	bud := g.Budget.withDefaults()
+	calls, cost, err := b.cfg.Store.WatchUsage(ctx, sub, b.day())
+	if err != nil {
+		return err
+	}
+	if calls >= bud.CallsPerDay {
+		return fmt.Errorf("%w: %d calls today (cap %d)", ErrBudget, calls, bud.CallsPerDay)
+	}
+	if cost+b.cfg.CostPerCall > bud.USDPerDay+1e-9 {
+		return fmt.Errorf("%w: $%.3f today (cap $%.2f)", ErrBudget, cost, bud.USDPerDay)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.recent(sub)) >= bud.CallsPerMinute {
+		return fmt.Errorf("%w: %d calls in the last minute (cap %d)", ErrBudget, bud.CallsPerMinute, bud.CallsPerMinute)
+	}
+	b.minute[sub] = append(b.minute[sub], b.cfg.Now())
+	return nil
+}
+
+// Judge implements Judge: it checks the budget, builds the recipe's context
+// within the subscriber's scope, and asks Jev.
+func (b *Broker) Judge(ctx context.Context, sub string, m ModelRef, view map[string]any) (float64, float64, error) {
+	if !b.Ready() {
+		return 0, 0, fmt.Errorf("%w: no judge key is configured", ErrBudget)
+	}
+	if err := b.take(ctx, sub); err != nil {
+		return 0, 0, err
+	}
+	state, err := b.State(ctx, sub, m.Spec.Recipe, view)
+	if err != nil {
+		return 0, 0, fmt.Errorf("context: %w", err)
+	}
+	cost := b.cfg.CostPerCall
+	if _, _, err := b.cfg.Store.AddWatchUsage(ctx, sub, b.day(), 1, cost); err != nil {
+		return 0, 0, err
+	}
+	p, err := b.ask(ctx, m.Spec, state)
+	return p, cost, err
+}
+
+// State is what the judge is given: the event and the recipe's context. It is
+// exported so a dry run can show it.
+func (b *Broker) State(ctx context.Context, sub string, r Recipe, view map[string]any) (map[string]any, error) {
+	g, ok := b.cfg.Grants[sub]
+	if !ok || g.Scope == nil {
+		return nil, fmt.Errorf("%s has no scope", sub)
+	}
+	ev := map[string]any{}
+	for _, k := range []string{"source", "kind", "at", "actor", "subject", "text", "link", "chat_type", "mentions"} {
+		if v, ok := view[k]; ok {
+			ev[k] = v
+		}
+	}
+	if raw, ok := view["raw"].(map[string]any); ok {
+		d := map[string]any{}
+		for k, v := range raw {
+			if k != "seq" {
+				d[k] = v
+			}
+		}
+		ev["details"] = d
+	}
+	state := map[string]any{"event": ev}
+	chat, _ := view["chat"].(string)
+	platform, _ := view["platform"].(string)
+	if r.Actor {
+		actor, _ := view["actor"].(map[string]any)
+		id, _ := actor["id"].(string)
+		act, err := b.cfg.Store.SenderActivityOf(ctx, platform, id, g.Scope, b.cfg.Now().Add(-90*24*time.Hour))
+		if err != nil {
+			return nil, err
+		}
+		state["sender_history_90d"] = act
+	}
+	if r.ChatHistory > 0 && chat != "" {
+		before := b.cfg.Now()
+		if at, _ := view["at"].(string); at != "" {
+			if t, err := time.Parse(time.RFC3339, at); err == nil {
+				before = t
+			}
+		}
+		msgs, err := b.cfg.Store.ReadScoped(ctx, chat, store.ReadOpts{Before: before, Limit: r.ChatHistory, Desc: true}, g.Scope)
+		if err != nil {
+			return nil, err
+		}
+		hist := make([]map[string]any, 0, len(msgs))
+		for i := len(msgs) - 1; i >= 0; i-- {
+			m := msgs[i]
+			who := m.Sender.DisplayName
+			if m.Sender.IsSelf {
+				who = "(the account owner)"
+			}
+			hist = append(hist, map[string]any{"from": who, "at": m.TS.UTC().Format(time.RFC3339), "text": clip(m.Text, 500)})
+		}
+		state["chat_history"] = hist
+	}
+	if r.ChatRelevance && chat != "" {
+		rel, err := b.cfg.Store.ChatRelevanceOf(ctx, sub, chat, b.cfg.Now().Add(-30*24*time.Hour))
+		if err != nil {
+			return nil, err
+		}
+		state["chat_decisions_30d"] = rel
+	}
+	if r.BotContext {
+		note, at, err := b.cfg.Store.WatchContext(ctx, sub)
+		if err != nil {
+			return nil, err
+		}
+		if note != "" {
+			state["assistant_current_work"] = map[string]any{"note": note, "updated_at": at}
+		}
+	}
+	if len(r.Files) > 0 {
+		files := map[string]string{}
+		for _, f := range r.Files {
+			text, err := b.readContextFile(g, f)
+			if err != nil {
+				files[f] = "(unavailable: " + err.Error() + ")"
+				continue
+			}
+			files[f] = text
+		}
+		state["context_files"] = files
+	}
+	return state, nil
+}
+
+const maxContextFile = 8 << 10
+
+func (b *Broker) readContextFile(g Grant, rel string) (string, error) {
+	if b.cfg.ContextDir == "" {
+		return "", errors.New("no context directory is configured")
+	}
+	if !g.AllowsFile(rel) {
+		return "", errors.New("not in the allowed context files")
+	}
+	root, err := filepath.EvalSymlinks(b.cfg.ContextDir)
+	if err != nil {
+		return "", err
+	}
+	full, err := filepath.EvalSymlinks(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", errors.New("not found")
+	}
+	r, err := filepath.Rel(root, full)
+	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", errors.New("outside the context directory")
+	}
+	// A link must land on a file the allow list admits too.
+	if !g.AllowsFile(filepath.ToSlash(r)) {
+		return "", errors.New("links outside the allowed context files")
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return "", errors.New("not readable")
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, maxContextFile+1))
+	if err != nil {
+		return "", err
+	}
+	s := string(buf)
+	if len(buf) > maxContextFile {
+		s = clip(s[:maxContextFile], maxContextFile) + "\n…(truncated)"
+	}
+	return s, nil
+}
+
+var defaultCriteria = Criteria{
+	True:  "The answer to the question is yes for this event.",
+	False: "The answer to the question is no for this event.",
+}
+
+func (b *Broker) ask(ctx context.Context, m Model, state map[string]any) (float64, error) {
+	c := defaultCriteria
+	if m.Criteria != nil {
+		c = *m.Criteria
+	}
+	model := m.JevModel
+	if model == "" {
+		model = b.cfg.JevModel
+	}
+	body, _ := json.Marshal(map[string]any{
+		"model": model,
+		"state": state,
+		"questions": map[string]any{"q": map[string]any{
+			"type": "noul", "instructions": m.Instructions,
+			"criteria": map[string]string{"true": c.True, "false": c.False},
+		}},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.cfg.JevURL, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.key)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := b.cfg.HTTP.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("jev: %w", scrubKey(err, b.key))
+	}
+	defer res.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("jev: HTTP %d %s", res.StatusCode, clip(strings.ReplaceAll(string(data), b.key, "…"), 160))
+	}
+	var out struct {
+		Answers map[string]struct {
+			Noul *float64 `json:"noul"`
+		} `json:"answers"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return 0, fmt.Errorf("jev: %w", err)
+	}
+	a, ok := out.Answers["q"]
+	if !ok || a.Noul == nil {
+		return 0, errors.New("jev: no answer")
+	}
+	return *a.Noul, nil
+}
+
+func scrubKey(err error, key string) error {
+	if key == "" {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), key, "…"))
+}

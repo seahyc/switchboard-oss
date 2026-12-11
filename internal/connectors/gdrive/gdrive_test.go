@@ -319,7 +319,7 @@ func TestChangedFileYieldsOnlyCommentsFromAroundTheChange(t *testing.T) {
 	at := h.clock.add(time.Minute)
 	d.setComments("doc", comment("old", "Ana", at.Add(-48*time.Hour), "from last week"), comment("new", "Ana", at.Add(-time.Minute), "@bot@example.com have a look"))
 	d.change(File{ID: "doc", Name: "Memo", MimeType: docMIME}, at) // shared with the bot just now
-	got := h.tick(t, bot)
+	got := withoutActivity(h.tick(t, bot))
 	if len(got) != 1 || got[0].ID != "gdrive:bot@example.com:doc:new" {
 		t.Fatalf("want only the comment made around the share, got %v", ids(got))
 	}
@@ -733,4 +733,15 @@ func TestOwnPostsAreVerifiedWithoutALookup(t *testing.T) {
 	if d.lookups != before {
 		t.Fatal("an own post was looked up")
 	}
+}
+
+// withoutActivity keeps the comment events (file activity is activity_test.go's).
+func withoutActivity(msgs []event.Message) []event.Message {
+	var out []event.Message
+	for _, m := range msgs {
+		if m.Kind != event.KindSystem || !strings.Contains(string(m.Raw), `"change"`) {
+			out = append(out, m)
+		}
+	}
+	return out
 }

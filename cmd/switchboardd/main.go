@@ -60,6 +60,11 @@ func main() {
 		outboundPerDay        = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
 		botTokenFile          = flag.String("bot-token-file", "", "private bot API credential file, generated when missing; empty disables it. The bot credential reads only the bot inbox and sends only as a connector's own bot (the Lark app's bot), never as the user")
 		accountsFile          = flag.String("accounts-file", "", "private JSON file of further connected accounts, each its own connector instance (Gmail, Drive, Lark apps and their bots): {\"accounts\":[{\"id\",\"platform\",\"kind\",\"owner\",…}]}; see internal/accounts. The per-platform flags keep configuring the first (legacy) instance of each platform")
+		watchOn               = flag.Bool("watch", false, "run each subscriber's watchers (jq, versioned, dry-run replay) and decision models over its scoped feed; see docs/WATCHERS.md")
+		jevKeyFile            = flag.String("jev-key-file", "", "private file with TypeSafe's API key: the judge decision models ask (Jev). Held by the daemon, never given to a subscriber; empty: decisions that need a model go to the digest")
+		jevModel              = flag.String("jev-model", "jev-latest", "Jev model decision models use unless they name one")
+		jevCost               = flag.Float64("jev-cost-per-call", 0.002, "dollars one judge call counts against a subscriber's daily budget")
+		watchContextDir       = flag.String("watch-context-dir", "", "read-only directory decision models' context files are read from (a subscriber reads only the files its context_files allow)")
 		subscribersFile       = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
 		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
 		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /bot/send with ack_for), and after the owner's approval (POST /bot/request) reply to that request for this long (e.g. 2h; 0 = off)")
@@ -312,6 +317,7 @@ func main() {
 		BotAllow:            botAllow,
 		BotGroupWindow:      *botGroupWindow,
 		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
+		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),
 		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
 		SelfIDs:             splitNonEmpty(*selfIDs),
 		GBrain:              gb,
@@ -640,4 +646,11 @@ func splitNonEmpty(s string) []string {
 		}
 	}
 	return out
+}
+
+func watchConfig(on bool, keyFile, model string, cost float64, contextDir string) *daemon.WatchConfig {
+	if !on {
+		return nil
+	}
+	return &daemon.WatchConfig{JevKeyFile: keyFile, JevModel: model, CostPerCall: cost, ContextDir: contextDir}
 }
