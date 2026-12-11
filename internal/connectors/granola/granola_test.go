@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
 // fakeGranola serves /v1/notes, /v1/notes/{id} and /v1/notes/{id}/transcript from
@@ -117,7 +118,7 @@ func setup(t *testing.T, notes ...Note) (*fakeGranola, *Connector) {
 	if err := os.WriteFile(key, []byte("grn_test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := New(Config{BaseURL: srv.URL, TokenFile: key, StatePath: filepath.Join(dir, "state.json")})
+	c, err := New(Config{BaseURL: srv.URL, TokenFile: key, Owner: "Owner@Example.com", StatePath: filepath.Join(dir, "state.json")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,5 +272,108 @@ func TestBackfillOfOneMeeting(t *testing.T) {
 	}
 	if n != 3 {
 		t.Fatalf("%d messages", n)
+	}
+}
+
+// Without the key owner's email the connector does not start: it could not
+// tell the owner's notes from those colleagues shared.
+func TestOwnerIsRequired(t *testing.T) {
+	if _, err := New(Config{TokenFile: "/nonexistent", StatePath: filepath.Join(t.TempDir(), "s.json")}); err == nil || !strings.Contains(err.Error(), "-granola-owner") {
+		t.Fatalf("started without an owner: %v", err)
+	}
+}
+
+// A note a colleague shared is listed with the owner's notes: it is filed
+// under the configured account, and neither its summary nor its "me"
+// (microphone) turns are the owner's words.
+func TestSharedNoteIsNotSelf(t *testing.T) {
+	shared := note("not_ssssssssssssss", "2026-12-01T10:00:00Z")
+	shared.Owner = User{Name: sp("Colleague"), Email: "other@example.com"}
+	shared.Transcript = append(shared.Transcript, TranscriptItem{Speaker: Speaker{Source: "microphone"}, Text: "From my mic.", StartTime: "2026-12-01T09:00:11Z"})
+	_, c := setup(t, shared, note("not_aaaaaaaaaaaaaa", "2026-12-02T10:00:00Z"))
+	msgs := tick(t, c)
+	var own, theirs []event.Message
+	for _, m := range msgs {
+		if m.AccountID != "granola:owner@example.com" {
+			t.Fatalf("account %q, want the configured owner's for every note", m.AccountID)
+		}
+		if strings.Contains(m.ChatID, "not_ssss") {
+			theirs = append(theirs, m)
+		} else {
+			own = append(own, m)
+		}
+	}
+	if len(theirs) != 4 || len(own) != 3 {
+		t.Fatalf("messages: %d shared, %d own", len(theirs), len(own))
+	}
+	for _, m := range theirs {
+		if m.Sender.IsSelf {
+			t.Fatalf("a shared note's message is self: %+v", m)
+		}
+	}
+	if s := theirs[0]; s.Sender.Email != "other@example.com" || strings.Contains(s.Text, "My notes:") || !strings.Contains(s.Text, "Notes by Colleague:") {
+		t.Fatalf("shared summary: %+v", s)
+	}
+	// "me" in the colleague's transcript is the colleague.
+	if m := theirs[1]; m.Sender.Email != "other@example.com" || m.Sender.DisplayName != "Colleague" {
+		t.Fatalf("shared note's me turn: %+v", m.Sender)
+	}
+	if m := theirs[3]; m.Text != "From my mic." || m.Sender.Email != "other@example.com" {
+		t.Fatalf("shared note's microphone turn: %+v", m)
+	}
+	// The owner's own note (its email in another case) is self.
+	if !own[0].Sender.IsSelf || !own[1].Sender.IsSelf || own[2].Sender.IsSelf {
+		t.Fatalf("own note: %+v", own)
+	}
+}
+
+// When a refetched note's transcript changed, its turns go out as edits, so
+// the stored turns take the new text (the store keeps the first message under
+// an id). An unchanged transcript goes out as before.
+func TestChangedTranscriptTurnsAreEdits(t *testing.T) {
+	f, c := setup(t, note("not_aaaaaaaaaaaaaa", "2026-12-01T10:00:00Z"))
+	first := tick(t, c)
+	for _, m := range first[1:] {
+		if m.EditedTS != nil {
+			t.Fatalf("a first transcript is not an edit: %+v", m)
+		}
+	}
+	f.mu.Lock()
+	n := f.notes["not_aaaaaaaaaaaaaa"]
+	n.UpdatedAt = "2026-12-03T10:00:00Z"
+	n.SummaryMarkdown = sp("### Decisions\n- Ship it later")
+	f.notes[n.ID] = n
+	f.mu.Unlock()
+	for _, m := range tick(t, c)[1:] {
+		if m.EditedTS != nil {
+			t.Fatalf("an unchanged transcript was sent as edits: %+v", m)
+		}
+	}
+	f.mu.Lock()
+	n.UpdatedAt = "2026-12-04T10:00:00Z"
+	n.Transcript = append([]TranscriptItem(nil), n.Transcript...)
+	n.Transcript[2].Text = "Yes, let us."
+	f.notes[n.ID] = n
+	f.mu.Unlock()
+	msgs := tick(t, c)
+	turn := msgs[2]
+	if turn.ID != "granola:not_aaaaaaaaaaaaaa:t1" || turn.Text != "Yes, let us." || turn.EditedTS == nil || !turn.EditedTS.Equal(time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("changed turn: %+v", turn)
+	}
+	// Through the store: the turn now reads the new text.
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	for _, m := range append(first, msgs...) {
+		if _, err := st.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, ok, err := st.MessageByID(ctx, "granola:not_aaaaaaaaaaaaaa:t1")
+	if err != nil || !ok || got.Text != "Yes, let us." {
+		t.Fatalf("stored turn: %+v %v %v", got, ok, err)
 	}
 }

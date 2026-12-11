@@ -85,6 +85,9 @@ func (s *Service) set(ctx context.Context, sub string) (*Set, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A stored watcher that fails today's checks is off in this set; record
+	// that in the store so the subscriber sees it.
+	s.persistDisabled(ctx, sub, set.Broken())
 	s.mu.Lock()
 	s.sets[sub] = set
 	s.mu.Unlock()
@@ -96,6 +99,34 @@ func (s *Service) changed(sub string) {
 	delete(s.sets, sub)
 	s.mu.Unlock()
 	s.Kick()
+}
+
+// DisabledBy is the actor recorded when the engine disables a watcher.
+const DisabledBy = "switchboard"
+
+// persistDisabled writes a new version of each watcher with enabled set to
+// false and the reason as its note, unless it changed since. GET /watchers
+// then shows it disabled, by switchboard, and why.
+func (s *Service) persistDisabled(ctx context.Context, sub string, ds []Disabled) {
+	for _, d := range ds {
+		cur, err := s.current(ctx, sub, store.WatchKindWatcher, d.Name)
+		if err != nil || cur.Deleted || cur.Version != d.Version {
+			continue
+		}
+		var spec map[string]any
+		if err := json.Unmarshal(cur.Spec, &spec); err != nil {
+			continue
+		}
+		spec["enabled"] = false
+		b, _ := json.Marshal(spec)
+		if _, err := s.st.PutWatchObject(ctx, sub, store.WatchKindWatcher, d.Name, b, false, DisabledBy, "disable", d.Reason, d.Version); err != nil {
+			if !errors.Is(err, store.ErrWatchVersion) {
+				s.log.Warn("watch: disable", "subscriber", sub, "watcher", d.Name, "err", err)
+			}
+			continue
+		}
+		s.log.Warn("watch: watcher disabled", "subscriber", sub, "watcher", d.Name, "reason", d.Reason)
+	}
 }
 
 // Kick asks the engine to look for work now.
@@ -190,9 +221,17 @@ func (s *Service) decideLive(ctx context.Context, sub string, set *Set, e store.
 	view := ViewOf(e, s.cfg.Now())
 	var d Decision
 	var lastErr error
+	var disabled []Disabled
+	defer func() {
+		if len(disabled) > 0 {
+			s.persistDisabled(context.WithoutCancel(ctx), sub, disabled)
+			s.changed(sub)
+		}
+	}()
 	wait := s.cfg.Backoff
 	for attempt := 1; attempt <= s.cfg.Attempts; attempt++ {
 		d, lastErr = set.Decide(ctx, view, Options{Judge: s.judge(), Subscriber: sub, Now: s.cfg.Now()})
+		disabled = append(disabled, d.Disabled...)
 		if lastErr == nil {
 			break
 		}
@@ -507,7 +546,13 @@ func (s *Service) Draft(ctx context.Context, sub string, watchers map[string]jso
 		for _, o := range live {
 			w, err := ParseWatcher(o.Spec, nil)
 			if err != nil {
-				return nil, err
+				// As in LoadSet: a stored watcher that fails today's checks is off.
+				var loose Watcher
+				if json.Unmarshal(o.Spec, &loose) != nil {
+					return nil, err
+				}
+				ws[o.Name] = NamedWatcher{Name: o.Name, Version: o.Version, Spec: loose, broken: err.Error()}
+				continue
 			}
 			ws[o.Name] = NamedWatcher{Name: o.Name, Version: o.Version, Spec: w}
 		}
@@ -795,6 +840,10 @@ func (s *Service) ReplayDeadLetters(ctx context.Context, sub, actor string, ids 
 		}
 		view := ViewOf(e, s.cfg.Now())
 		d, derr := set.Decide(ctx, view, Options{Judge: s.judge(), Subscriber: sub, Now: s.cfg.Now()})
+		if len(d.Disabled) > 0 {
+			s.persistDisabled(ctx, sub, d.Disabled)
+			s.changed(sub)
+		}
 		if derr != nil {
 			r.Error = derr.Error()
 			_ = s.st.DeadLetterFailed(ctx, dl.ID, r.Error)

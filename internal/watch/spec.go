@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/metrics"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/itchyny/gojq"
@@ -31,7 +33,6 @@ const (
 	MaxHistory      = 20
 	MaxContextFiles = 8
 	MaxContextNote  = 2000
-	jqTimeout       = 100 * time.Millisecond
 	// DefaultMaxWakeAge: an event older than this (a backfill, a replay) is
 	// never woken on: it goes to the digest. A watcher can opt out (wake_old).
 	DefaultMaxWakeAge = 48 * time.Hour
@@ -260,8 +261,9 @@ func cleanRelPath(p string) bool {
 // ---- jq ----
 
 // CompileJQ compiles a subscriber's jq: no environment ($ENV and env are
-// empty), no input or inputs, no modules (import and include fail), and the
-// only variables are those the engine passes (none).
+// empty), no input or inputs, no modules (import and include fail), the only
+// variables are those the engine passes (none), and every step that could
+// build a huge value is checked (see jqguard.go).
 func CompileJQ(expr string) (*gojq.Code, error) {
 	if len(expr) > MaxExpr {
 		return nil, fmt.Errorf("longer than %d characters", MaxExpr)
@@ -273,10 +275,14 @@ func CompileJQ(expr string) (*gojq.Code, error) {
 	if len(q.Imports) > 0 || q.Meta != nil {
 		return nil, errors.New("modules are not available")
 	}
-	return gojq.Compile(q,
+	if err := guardQuery(q); err != nil {
+		return nil, err
+	}
+	opts := append([]gojq.CompilerOption{
 		gojq.WithEnvironLoader(func() []string { return nil }),
 		gojq.WithModuleLoader(noModules{}),
-	)
+	}, jqGuardOptions()...)
+	return gojq.Compile(q, opts...)
 }
 
 type noModules struct{}
@@ -288,23 +294,96 @@ func (noModules) LoadModule(string) (*gojq.Query, error) {
 // errNoOutput marks a jq program that produced nothing.
 var errNoOutput = errors.New("no output")
 
-// runJQ returns the first output of code over v, within the time limit.
+// errJQTimeout marks a jq program stopped by the time limit; errJQMemory one
+// stopped because it allocated too much. Both count against the watcher.
+var (
+	errJQTimeout = errors.New("timed out")
+	errJQMemory  = errors.New("allocated too much memory")
+)
+
+// jqTimeout is how long one jq run may take (a variable for tests).
+var jqTimeout = 100 * time.Millisecond
+
+// jqAllocBudget is how much a jq run may allocate (all goroutines' allocations
+// while it runs are counted, so it is generous).
+var jqAllocBudget uint64 = 128 << 20
+
+// jqWatchEvery is how often a running program's allocations are checked.
+const jqWatchEvery = 5 * time.Millisecond
+
+func allocatedBytes() uint64 {
+	s := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
+	metrics.Read(s)
+	if s[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return s[0].Value.Uint64()
+}
+
+// runJQ returns the first output of code over v, within the time limit and
+// the allocation budget. gojq notices its context only between steps; the
+// guards in CompileJQ keep each step small, and a timer checks allocations
+// while the program runs (only when it runs longer than jqWatchEvery: reading
+// the counter is not free).
 func runJQ(ctx context.Context, code *gojq.Code, v any) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, jqTimeout)
+	jctx, cancel := context.WithTimeout(ctx, jqTimeout)
 	defer cancel()
-	iter := code.RunWithContext(ctx, v)
-	out, ok := iter.Next()
+	var (
+		mu      sync.Mutex
+		stopped bool
+		start   uint64
+		over    bool
+		timer   *time.Timer
+	)
+	check := func() {
+		now := allocatedBytes()
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case stopped:
+		case start == 0:
+			start = now
+			timer.Reset(jqWatchEvery)
+		case now-start > jqAllocBudget:
+			over = true
+			cancel()
+		default:
+			timer.Reset(jqWatchEvery)
+		}
+	}
+	mu.Lock()
+	timer = time.AfterFunc(jqWatchEvery, check)
+	mu.Unlock()
+	out, ok := code.RunWithContext(jctx, v).Next()
+	mu.Lock()
+	stopped = true
+	timer.Stop()
+	overran := over
+	mu.Unlock()
 	if !ok {
 		return nil, errNoOutput
 	}
 	if err, isErr := out.(error); isErr {
 		var halt *gojq.HaltError
-		if errors.As(err, &halt) && halt.Value() == nil {
+		switch {
+		case errors.As(err, &halt) && halt.Value() == nil:
 			return nil, errNoOutput
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case overran:
+			return nil, errJQMemory
+		case jctx.Err() != nil:
+			return nil, errJQTimeout
 		}
 		return nil, err
 	}
 	return out, nil
+}
+
+// countsAgainst reports whether a jq error is one that disables a watcher
+// when it keeps happening: an overrun, not an ordinary error over odd input.
+func countsAgainst(err error) bool {
+	return errors.Is(err, errJQTimeout) || errors.Is(err, errJQMemory) || errors.Is(err, errJQLimit)
 }
 
 func truthy(v any) bool { return v != nil && v != false }
