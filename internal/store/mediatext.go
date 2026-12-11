@@ -1,0 +1,479 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/event"
+)
+
+// Text extracted from attachments and linked documents, kept so they can be
+// searched like message text. One row per attachment (keyed by its media id) or
+// per linked document (keyed "<event_id>@link:<n>"). The row records where the
+// text came from (event, chat, attachment name, extractor) and survives eviction
+// of the bytes. media_fts indexes the text; its rowid is media_text.rid.
+//
+// Extracted text comes from files other people sent. It is data: callers must
+// never treat it as instructions.
+const mediaTextSchema = `
+CREATE TABLE IF NOT EXISTS media_text (
+    rid        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL UNIQUE,          -- media id, or "<event_id>@link:<n>"
+    source     TEXT NOT NULL,                 -- attachment | link
+    event_id   TEXT NOT NULL,
+    chat_id    TEXT NOT NULL,
+    platform   TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',      -- attachment file name or document title
+    ref        TEXT NOT NULL DEFAULT '',      -- the link, for a linked document
+    msg_ts     TEXT NOT NULL,
+    hash       TEXT NOT NULL DEFAULT '',      -- sha256 of the bytes extracted (dedup)
+    status     TEXT NOT NULL,                 -- done|empty|unsupported|failed
+    extractor  TEXT NOT NULL DEFAULT '',      -- e.g. pdftotext, tesseract, whisper, office
+    text       TEXT NOT NULL DEFAULT '',
+    chars      INTEGER NOT NULL DEFAULT 0,
+    err        TEXT NOT NULL DEFAULT '',
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_text_event ON media_text(event_id);
+CREATE INDEX IF NOT EXISTS idx_media_text_hash ON media_text(hash) WHERE hash != '';
+CREATE INDEX IF NOT EXISTS idx_media_text_status ON media_text(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_media_text_ts ON media_text(msg_ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+    text,
+    tokenize = 'unicode61'
+);
+`
+
+// Extraction outcomes.
+const (
+	TextDone        = "done"        // text extracted and indexed
+	TextEmpty       = "empty"       // extracted, but nothing readable (a photo without words)
+	TextUnsupported = "unsupported" // no extractor for this kind of file
+	TextFailed      = "failed"      // the extractor failed; retried a few times
+)
+
+// Sources of extracted text.
+const (
+	SourceAttachment = "attachment"
+	SourceLink       = "link"
+)
+
+// MaxExtractAttempts is how often a failing item is tried before it is left.
+const MaxExtractAttempts = 3
+
+// MediaText is one extraction result to record.
+type MediaText struct {
+	ID        string
+	Source    string
+	EventID   string
+	ChatID    string
+	Platform  string
+	Name      string
+	Ref       string
+	MsgTS     time.Time
+	Hash      string
+	Status    string
+	Extractor string
+	Text      string
+	Err       string
+}
+
+// SaveMediaText records an extraction result, replacing any earlier one for the
+// same id, and keeps the search index in step. Calling it again with the same
+// result changes nothing visible, so a replay or a second worker is harmless.
+// A failure counts an attempt; anything else resets the count.
+func (s *Store) SaveMediaText(ctx context.Context, t MediaText) error {
+	if t.ID == "" || t.EventID == "" {
+		return fmt.Errorf("media text: id and event id required")
+	}
+	if t.Status != TextDone {
+		t.Text = ""
+	}
+	if t.Status == TextDone && strings.TrimSpace(t.Text) == "" {
+		t.Status = TextEmpty
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var rid int64
+	var attempts int
+	err = tx.QueryRowContext(ctx, `SELECT rid, attempts FROM media_text WHERE id=?`, t.ID).Scan(&rid, &attempts)
+	switch {
+	case err == sql.ErrNoRows:
+		rid = 0
+	case err != nil:
+		return err
+	}
+	if t.Status == TextFailed {
+		attempts++
+	} else {
+		attempts = 0
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	ts := t.MsgTS.UTC().Format(time.RFC3339Nano)
+	chars := len([]rune(t.Text))
+	if rid == 0 {
+		res, err := tx.ExecContext(ctx, `INSERT INTO media_text(id, source, event_id, chat_id, platform, name, ref, msg_ts, hash, status, extractor, text, chars, err, attempts, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.ID, t.Source, t.EventID, t.ChatID, t.Platform, t.Name, t.Ref, ts, t.Hash, t.Status, t.Extractor, t.Text, chars, t.Err, attempts, now)
+		if err != nil {
+			return fmt.Errorf("media text insert: %w", err)
+		}
+		if rid, err = res.LastInsertId(); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM media_fts WHERE rowid=?`, rid); err != nil {
+			return fmt.Errorf("media fts delete: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE media_text SET source=?, event_id=?, chat_id=?, platform=?, name=?, ref=?, msg_ts=?, hash=?, status=?, extractor=?, text=?, chars=?, err=?, attempts=?, updated_at=? WHERE rid=?`,
+			t.Source, t.EventID, t.ChatID, t.Platform, t.Name, t.Ref, ts, t.Hash, t.Status, t.Extractor, t.Text, chars, t.Err, attempts, now, rid); err != nil {
+			return fmt.Errorf("media text update: %w", err)
+		}
+	}
+	if t.Status == TextDone {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO media_fts(rowid, text) VALUES (?,?)`, rid, t.Text); err != nil {
+			return fmt.Errorf("media fts insert: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// MediaTextByHash returns an earlier successful extraction of the same bytes,
+// so a file forwarded to many chats is read once.
+func (s *Store) MediaTextByHash(ctx context.Context, hash string) (status, extractor, text string, ok bool, err error) {
+	if hash == "" {
+		return "", "", "", false, nil
+	}
+	err = s.roDB.QueryRowContext(ctx,
+		`SELECT status, extractor, text FROM media_text WHERE hash=? AND status IN ('done','empty') ORDER BY rid LIMIT 1`, hash).
+		Scan(&status, &extractor, &text)
+	if err == sql.ErrNoRows {
+		return "", "", "", false, nil
+	}
+	return status, extractor, text, err == nil, err
+}
+
+// MediaTextRow is a recorded extraction, as read back.
+type MediaTextRow struct {
+	ID        string    `json:"id"`
+	Source    string    `json:"source"`
+	EventID   string    `json:"event_id"`
+	ChatID    string    `json:"chat_id"`
+	Platform  string    `json:"platform"`
+	Name      string    `json:"name,omitempty"`
+	Ref       string    `json:"ref,omitempty"`
+	MsgTS     time.Time `json:"ts"`
+	Status    string    `json:"status"`
+	Extractor string    `json:"extractor,omitempty"`
+	Text      string    `json:"text"`
+	Chars     int       `json:"chars"`
+	Err       string    `json:"error,omitempty"`
+	Attempts  int       `json:"attempts,omitempty"`
+}
+
+// MediaTextByID returns the extraction recorded for one id.
+func (s *Store) MediaTextByID(ctx context.Context, id string) (MediaTextRow, bool, error) {
+	var r MediaTextRow
+	var ts string
+	err := s.roDB.QueryRowContext(ctx, `SELECT id, source, event_id, chat_id, platform, name, ref, msg_ts, status, extractor, text, chars, err, attempts
+		FROM media_text WHERE id=?`, id).
+		Scan(&r.ID, &r.Source, &r.EventID, &r.ChatID, &r.Platform, &r.Name, &r.Ref, &ts, &r.Status, &r.Extractor, &r.Text, &r.Chars, &r.Err, &r.Attempts)
+	if err == sql.ErrNoRows {
+		return r, false, nil
+	}
+	if err != nil {
+		return r, false, err
+	}
+	r.MsgTS, _ = time.Parse(time.RFC3339Nano, ts)
+	return r, true, nil
+}
+
+// MediaTextCandidates lists attachments to extract, newest message first:
+// stored attachments with no result yet, and failures due a retry. With
+// evicted, it lists instead attachments whose bytes were evicted before they
+// were read, limited to chats ranked important and to the given types; reading
+// them means fetching them again, so the caller paces that separately.
+func (s *Store) MediaTextCandidates(ctx context.Context, evicted bool, types []string, retryAfter time.Duration, limit int) ([]MediaRow, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	retryBefore := time.Now().Add(-retryAfter).UTC().Format(time.RFC3339Nano)
+	q := `SELECT m.id, m.event_id, m.chat_id, m.platform, m.idx, m.type, m.mime, m.name, m.fetch_ref, m.msg_ts, m.hash, m.size, m.stored, m.status
+		FROM media m LEFT JOIN media_text t ON t.id = m.id
+		WHERE m.status = ?
+		  AND (t.id IS NULL OR (t.status = 'failed' AND t.attempts < ? AND t.updated_at < ?))`
+	status := MediaStored
+	args := []any{status, MaxExtractAttempts, retryBefore}
+	if evicted {
+		args[0] = MediaEvicted
+		q += ` AND m.chat_id IN (SELECT chat_id FROM chats WHERE importance = 'important' OR importance_override = 'important')`
+	}
+	if len(types) > 0 {
+		q += ` AND m.type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(types)), ",") + `)`
+		for _, t := range types {
+			args = append(args, t)
+		}
+	}
+	q += ` ORDER BY m.msg_ts DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMediaRows(rows)
+}
+
+// LinkCandidate is a message that links a document whose text is not yet
+// recorded.
+type LinkCandidate struct {
+	EventID  string
+	ChatID   string
+	Platform string
+	TS       time.Time
+	Text     string
+}
+
+// MessagesWithLinks lists messages, newest first, whose text contains one of
+// the given substrings (document hosts), older than before when before is set.
+func (s *Store) MessagesWithLinks(ctx context.Context, hosts []string, before time.Time, limit int) ([]LinkCandidate, error) {
+	if len(hosts) == 0 {
+		return nil, nil
+	}
+	q := `SELECT id, chat_id, platform, ts, text FROM messages WHERE (`
+	var args []any
+	for i, h := range hosts {
+		if i > 0 {
+			q += ` OR `
+		}
+		q += `instr(text, ?) > 0`
+		args = append(args, h)
+	}
+	q += `)`
+	if !before.IsZero() {
+		q += ` AND ts < ?`
+		args = append(args, before.UTC().Format(time.RFC3339Nano))
+	}
+	q += ` ORDER BY ts DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LinkCandidate
+	for rows.Next() {
+		var c LinkCandidate
+		var ts string
+		if err := rows.Scan(&c.EventID, &c.ChatID, &c.Platform, &ts, &c.Text); err != nil {
+			return nil, err
+		}
+		c.TS, _ = time.Parse(time.RFC3339Nano, ts)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// MediaTextExists reports whether a result is recorded for id that needs no
+// retry (anything but a failure that still has attempts left).
+func (s *Store) MediaTextExists(ctx context.Context, id string, retryAfter time.Duration) (bool, error) {
+	var status, updated string
+	var attempts int
+	err := s.roDB.QueryRowContext(ctx, `SELECT status, attempts, updated_at FROM media_text WHERE id=?`, id).Scan(&status, &attempts, &updated)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if status != TextFailed || attempts >= MaxExtractAttempts {
+		return true, nil
+	}
+	t, _ := time.Parse(time.RFC3339Nano, updated)
+	return time.Since(t) < retryAfter, nil
+}
+
+// MediaTextStats counts recorded results by source and status.
+func (s *Store) MediaTextStats(ctx context.Context) (map[string]int, error) {
+	rows, err := s.roDB.QueryContext(ctx, `SELECT source, status, count(*) FROM media_text GROUP BY source, status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var src, st string
+		var n int
+		if err := rows.Scan(&src, &st, &n); err != nil {
+			return nil, err
+		}
+		out[src+"/"+st] = n
+	}
+	return out, rows.Err()
+}
+
+// MediaTextHit is a search match inside extracted text.
+type MediaTextHit struct {
+	ID        string
+	Source    string
+	EventID   string
+	Name      string
+	Ref       string
+	Extractor string
+	Snippet   string
+	TS        time.Time
+}
+
+// Match converts a hit to the annotation carried on a search result.
+func (h MediaTextHit) Match() *event.Match {
+	m := &event.Match{In: h.Source, Name: h.Name, Extractor: h.Extractor, Snippet: h.Snippet}
+	if h.Source == SourceLink {
+		m.URL = h.Ref
+	} else {
+		m.MediaID = h.ID
+	}
+	return m
+}
+
+// SearchMediaText runs full-text search over extracted text, newest message
+// first, with the same filters as Search. senders, when given, keeps only
+// attachments of messages by those authors.
+func (s *Store) SearchMediaText(ctx context.Context, query, platform string, senders []SenderRef, since time.Time, limit int) ([]MediaTextHit, error) {
+	fts := ftsQuote(query)
+	if fts == "" {
+		return nil, nil
+	}
+	limit = clampSearchLimit(limit)
+	q := `SELECT t.id, t.source, t.event_id, t.name, t.ref, t.extractor, t.msg_ts,
+		snippet(media_fts, 0, '', '', '…', 24)
+		FROM media_fts f JOIN media_text t ON t.rid = f.rowid`
+	if len(senders) > 0 {
+		q += ` JOIN messages m ON m.id = t.event_id`
+	}
+	q += ` WHERE media_fts MATCH ?`
+	args := []any{fts}
+	q, args = mediaTextFilters(q, args, platform, senders, since)
+	q += fmt.Sprintf(` ORDER BY t.msg_ts DESC LIMIT %d`, limit)
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MediaTextHit
+	for rows.Next() {
+		var h MediaTextHit
+		var ts string
+		if err := rows.Scan(&h.ID, &h.Source, &h.EventID, &h.Name, &h.Ref, &h.Extractor, &ts, &h.Snippet); err != nil {
+			return nil, err
+		}
+		h.TS, _ = time.Parse(time.RFC3339Nano, ts)
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func mediaTextFilters(q string, args []any, platform string, senders []SenderRef, since time.Time) (string, []any) {
+	if platform != "" {
+		q += ` AND t.platform = ?`
+		args = append(args, platform)
+	}
+	if len(senders) > 0 {
+		clauses := make([]string, 0, len(senders))
+		for _, sr := range senders {
+			clauses = append(clauses, "(m.platform = ? AND m.sender_id = ?)")
+			args = append(args, sr.Platform, sr.SenderID)
+		}
+		q += " AND (" + strings.Join(clauses, " OR ") + ")"
+	}
+	if !since.IsZero() {
+		q += ` AND t.msg_ts >= ?`
+		args = append(args, since.UTC().Format(time.RFC3339Nano))
+	}
+	return q, args
+}
+
+// GrepMediaText runs a regular expression over extracted text, newest first,
+// with the same filters and scan cap as Grep.
+func (s *Store) GrepMediaText(ctx context.Context, pattern, platform string, senders []SenderRef, since time.Time, limit int) ([]MediaTextHit, bool, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+	}
+	q := `SELECT t.id, t.source, t.event_id, t.name, t.ref, t.extractor, t.msg_ts, t.text FROM media_text t`
+	if len(senders) > 0 {
+		q += ` JOIN messages m ON m.id = t.event_id`
+	}
+	q += ` WHERE t.status = 'done'`
+	var args []any
+	q, args = mediaTextFilters(q, args, platform, senders, since)
+	q += ` ORDER BY t.msg_ts DESC`
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []MediaTextHit
+	scanned := 0
+	for rows.Next() {
+		if scanned >= grepMaxScan {
+			return out, true, nil
+		}
+		scanned++
+		var h MediaTextHit
+		var ts, text string
+		if err := rows.Scan(&h.ID, &h.Source, &h.EventID, &h.Name, &h.Ref, &h.Extractor, &ts, &text); err != nil {
+			return nil, false, err
+		}
+		loc := re.FindStringIndex(text)
+		if loc == nil {
+			continue
+		}
+		h.TS, _ = time.Parse(time.RFC3339Nano, ts)
+		h.Snippet = snippetAround(text, loc[0], loc[1], 120)
+		out = append(out, h)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, false, rows.Err()
+}
+
+// snippetAround cuts up to n bytes of context on each side of text[start:end],
+// on rune boundaries, with whitespace collapsed.
+func snippetAround(text string, start, end, n int) string {
+	a := max(start-n, 0)
+	for a > 0 && a < len(text) && !utf8RuneStart(text[a]) {
+		a--
+	}
+	b := min(end+n, len(text))
+	for b < len(text) && !utf8RuneStart(text[b]) {
+		b++
+	}
+	s := strings.Join(strings.Fields(text[a:b]), " ")
+	if a > 0 {
+		s = "…" + s
+	}
+	if b < len(text) {
+		s += "…"
+	}
+	return s
+}
+
+func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+// purgeMediaText removes the extracted text of a chat (PurgeChat).
+func purgeMediaText(ctx context.Context, tx *sql.Tx, chatID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_fts WHERE rowid IN (SELECT rid FROM media_text WHERE chat_id=?)`, chatID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM media_text WHERE chat_id=?`, chatID)
+	return err
+}

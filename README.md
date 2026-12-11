@@ -20,6 +20,8 @@ Connect the accounts you choose. Switchboard keeps a local archive your agent ca
 4. [Give your agent access](docs/AGENT_SETUP.md).
 
 Available history and attachments depend on the connector. See [connector setup and limits](docs/CONNECTORS.md).
+With `-extract`, the text inside attachments (PDFs, Office files, images by OCR, voice notes by
+transcription) and inside linked Google and Lark documents is searchable too. See [attachment text](docs/EXTRACT.md).
 
 ## Warning: your WhatsApp or Telegram account can be banned
 

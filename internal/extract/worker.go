@@ -1,0 +1,426 @@
+package extract
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/store"
+)
+
+// MediaSource gives the path of an attachment's bytes, fetching them again if
+// they were evicted (the media manager).
+type MediaSource interface {
+	LocalPath(ctx context.Context, id string) (store.MediaRow, string, error)
+}
+
+// DocFetcher exports the text of a document a message links to (Google Docs,
+// Sheets, Slides, Drive files; Lark docs), using an account that can read it.
+type DocFetcher interface {
+	// Hosts are substrings that mark a message as possibly linking a document.
+	Hosts() []string
+	// Links returns the document links in a text, normalised, at most max.
+	Links(text string, max int) []string
+	// FetchText exports one document. ErrNoAccess means no account can read it.
+	FetchText(ctx context.Context, link string) (title, text, extractor string, err error)
+}
+
+// ErrNoAccess means no connected account can read a linked document.
+var ErrNoAccess = errors.New("no account can read this document")
+
+// WorkerConfig paces the worker.
+type WorkerConfig struct {
+	Extract Config
+	// RatePerMin caps extractions of stored attachments per minute.
+	RatePerMin int
+	// EvictedPerHour caps attachments fetched again because their bytes were
+	// evicted before they were read (0 = never). Newest first, important chats only.
+	EvictedPerHour int
+	// EvictedTypes are the attachment types worth fetching again.
+	EvictedTypes []string
+	// LinksPerHour caps linked documents exported per hour (0 = off).
+	LinksPerHour int
+	// MaxBytes skips larger files.
+	MaxBytes int64
+	// MinMemAvailMB pauses while the machine has less memory available.
+	MinMemAvailMB int64
+	// MaxLoadPerCPU pauses while the 1-minute load average per CPU is higher.
+	MaxLoadPerCPU float64
+	// RetryAfter is how long a failure waits before it is tried again.
+	RetryAfter time.Duration
+}
+
+// Worker extracts text from attachments and linked documents in the
+// background, one at a time, newest first, and records it in the store.
+type Worker struct {
+	st   *store.Store
+	src  MediaSource
+	docs DocFetcher
+	cfg  WorkerConfig
+	log  *slog.Logger
+
+	mu     sync.Mutex
+	status Status
+}
+
+// Status is what the worker is doing, for /extract/status.
+type Status struct {
+	Running     bool      `json:"running"`
+	Paused      string    `json:"paused,omitempty"`
+	Done        int       `json:"done"`
+	Failed      int       `json:"failed"`
+	Last        string    `json:"last,omitempty"`
+	LastAt      time.Time `json:"last_at,omitempty"`
+	LinkCursor  time.Time `json:"link_cursor,omitempty"`
+	SandboxOK   bool      `json:"sandbox_ok"`
+	Transcribes bool      `json:"transcribes"`
+}
+
+// NewWorker makes a worker. docs may be nil.
+func NewWorker(st *store.Store, src MediaSource, docs DocFetcher, cfg WorkerConfig, log *slog.Logger) *Worker {
+	if cfg.RatePerMin <= 0 {
+		cfg.RatePerMin = 6
+	}
+	if cfg.MaxBytes <= 0 {
+		cfg.MaxBytes = 64 << 20
+	}
+	if cfg.RetryAfter <= 0 {
+		cfg.RetryAfter = time.Hour
+	}
+	if cfg.MaxLoadPerCPU <= 0 {
+		cfg.MaxLoadPerCPU = 8
+	}
+	if len(cfg.EvictedTypes) == 0 {
+		cfg.EvictedTypes = []string{"document", "file", "voice", "audio", "image"}
+	}
+	w := &Worker{st: st, src: src, docs: docs, cfg: cfg, log: log}
+	w.status.SandboxOK = cfg.Extract.Sandbox.Bwrap != ""
+	w.status.Transcribes = cfg.Extract.WhisperBin != "" && cfg.Extract.WhisperModel != ""
+	return w
+}
+
+// Status reports the worker's state.
+func (w *Worker) Status() Status {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.status
+}
+
+func (w *Worker) setPaused(why string) {
+	w.mu.Lock()
+	w.status.Paused = why
+	w.mu.Unlock()
+}
+
+// Run works until ctx ends.
+func (w *Worker) Run(ctx context.Context) {
+	if w.cfg.Extract.Sandbox.Bwrap == "" {
+		w.log.Error("extract: bubblewrap not found; attachment text extraction is off")
+		return
+	}
+	w.mu.Lock()
+	w.status.Running = true
+	w.mu.Unlock()
+	w.log.Info("extract worker started", "rate_per_min", w.cfg.RatePerMin, "evicted_per_hour", w.cfg.EvictedPerHour,
+		"links_per_hour", w.cfg.LinksPerHour, "ocr", w.cfg.Extract.OCRLangs, "transcribe", w.status.Transcribes)
+	gap := time.Minute / time.Duration(w.cfg.RatePerMin)
+	evictedGap, linkGap := time.Duration(0), time.Duration(0)
+	if w.cfg.EvictedPerHour > 0 {
+		evictedGap = time.Hour / time.Duration(w.cfg.EvictedPerHour)
+	}
+	if w.cfg.LinksPerHour > 0 && w.docs != nil {
+		linkGap = time.Hour / time.Duration(w.cfg.LinksPerHour)
+	}
+	var nextEvicted, nextLink time.Time
+	linkCursor := time.Time{} // walk messages with links newest first; restarts from the top when done
+	for {
+		if !sleepCtx(ctx, 0) {
+			return
+		}
+		if why := w.backpressure(); why != "" {
+			w.setPaused(why)
+			if !sleepCtx(ctx, time.Minute) {
+				return
+			}
+			continue
+		}
+		w.setPaused("")
+		did := false
+		// 1. Stored attachments: new ones as they arrive, then the stored backlog.
+		rows, err := w.st.MediaTextCandidates(ctx, false, nil, w.cfg.RetryAfter, 1)
+		if err != nil {
+			w.log.Warn("extract: candidates", "err", err)
+		} else if len(rows) > 0 {
+			w.attachment(ctx, rows[0])
+			did = true
+		}
+		// 2. Evicted attachments of important chats, fetched again, slowly.
+		if !did && evictedGap > 0 && time.Now().After(nextEvicted) {
+			rows, err := w.st.MediaTextCandidates(ctx, true, w.cfg.EvictedTypes, w.cfg.RetryAfter, 1)
+			if err != nil {
+				w.log.Warn("extract: evicted candidates", "err", err)
+			} else if len(rows) > 0 {
+				w.attachment(ctx, rows[0])
+				did = true
+				nextEvicted = time.Now().Add(evictedGap)
+			}
+		}
+		// 3. Documents linked from messages.
+		if !did && linkGap > 0 && time.Now().After(nextLink) {
+			// New links first, then one page further back in history.
+			n, _ := w.links(ctx, time.Time{})
+			if n == 0 {
+				n, linkCursor = w.links(ctx, linkCursor)
+			}
+			w.mu.Lock()
+			w.status.LinkCursor = linkCursor
+			w.mu.Unlock()
+			if n > 0 {
+				did = true
+				nextLink = time.Now().Add(linkGap * time.Duration(n))
+			} else if linkCursor.IsZero() {
+				nextLink = time.Now().Add(30 * time.Minute) // all done; look for new links later
+			}
+		}
+		wait := gap
+		if !did {
+			wait = 30 * time.Second
+		}
+		if !sleepCtx(ctx, wait) {
+			return
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// backpressure names why the worker should wait, or "".
+func (w *Worker) backpressure() string {
+	if w.cfg.MinMemAvailMB > 0 {
+		if avail, ok := memAvailableMB(); ok && avail < w.cfg.MinMemAvailMB {
+			return fmt.Sprintf("memory: %d MiB available", avail)
+		}
+	}
+	if some, ok := memPressure(); ok && some > 20 {
+		return fmt.Sprintf("memory pressure %.0f%%", some)
+	}
+	if load, ok := loadAvg1(); ok && load/float64(runtime.NumCPU()) > w.cfg.MaxLoadPerCPU {
+		return fmt.Sprintf("load %.1f", load)
+	}
+	return ""
+}
+
+func memAvailableMB() (int64, bool) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(sc.Text(), "MemAvailable:"); ok {
+			kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
+			return kb / 1024, err == nil
+		}
+	}
+	return 0, false
+}
+
+func memPressure() (float64, bool) {
+	b, err := os.ReadFile("/proc/pressure/memory")
+	if err != nil {
+		return 0, false
+	}
+	for _, f := range strings.Fields(strings.SplitN(string(b), "\n", 2)[0]) {
+		if v, ok := strings.CutPrefix(f, "avg10="); ok {
+			x, err := strconv.ParseFloat(v, 64)
+			return x, err == nil
+		}
+	}
+	return 0, false
+}
+
+func loadAvg1() (float64, bool) {
+	b, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 0, false
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 0, false
+	}
+	x, err := strconv.ParseFloat(f[0], 64)
+	return x, err == nil
+}
+
+// attachment extracts one attachment and records the outcome.
+func (w *Worker) attachment(ctx context.Context, row store.MediaRow) {
+	rec := store.MediaText{
+		ID: row.ID, Source: store.SourceAttachment, EventID: row.EventID, ChatID: row.ChatID,
+		Platform: row.Platform, Name: row.Name, MsgTS: row.MsgTS, Hash: row.Hash,
+	}
+	save := func(status, extractor, text, errText string) {
+		rec.Status, rec.Extractor, rec.Text, rec.Err = status, extractor, text, errText
+		if err := w.st.SaveMediaText(ctx, rec); err != nil {
+			w.log.Warn("extract: save", "id", row.ID, "err", err)
+			return
+		}
+		w.mu.Lock()
+		if status == store.TextFailed {
+			w.status.Failed++
+		} else {
+			w.status.Done++
+		}
+		w.status.Last, w.status.LastAt = row.ID, time.Now()
+		w.mu.Unlock()
+		w.log.Info("extract: attachment", "id", row.ID, "status", status, "extractor", extractor, "chars", len([]rune(text)), "err", errText)
+	}
+	switch strings.ToLower(row.Type) {
+	case "sticker", "video", "carousel":
+		save(store.TextUnsupported, "", "", row.Type)
+		return
+	}
+	if row.Size > w.cfg.MaxBytes {
+		save(store.TextUnsupported, "", "", "too large")
+		return
+	}
+	_, path, err := w.src.LocalPath(ctx, row.ID)
+	if err != nil {
+		save(store.TextFailed, "", "", "fetch: "+short(err.Error()))
+		return
+	}
+	if st, err := os.Stat(path); err != nil {
+		save(store.TextFailed, "", "", "stat: "+short(err.Error()))
+		return
+	} else if st.Size() > w.cfg.MaxBytes {
+		save(store.TextUnsupported, "", "", "too large")
+		return
+	}
+	// The row may have been fetched just now: take its hash from the store.
+	if fresh, ok, _ := w.st.MediaByID(ctx, row.ID); ok {
+		rec.Hash = fresh.Hash
+	}
+	if status, extractor, text, ok, _ := w.st.MediaTextByHash(ctx, rec.Hash); ok {
+		save(status, extractor, text, "")
+		return
+	}
+	head, err := readHead(path, 512)
+	if err != nil {
+		save(store.TextFailed, "", "", "read: "+short(err.Error()))
+		return
+	}
+	kind := Classify(row.Type, row.MIME, row.Name, head)
+	if kind == KindUnsupported {
+		save(store.TextUnsupported, "", "", "no extractor")
+		return
+	}
+	if kind == KindAudio && w.cfg.Extract.WhisperBin == "" {
+		save(store.TextUnsupported, "", "", "transcription not configured")
+		return
+	}
+	res, err := Extract(ctx, w.cfg.Extract, kind, path)
+	if err != nil {
+		if ctx.Err() != nil {
+			return // shutting down: leave it for next time
+		}
+		save(store.TextFailed, string(kind), "", short(err.Error()))
+		return
+	}
+	extractor := res.Extractor
+	if res.Note != "" {
+		extractor += " (" + res.Note + ")"
+	}
+	save(store.TextDone, extractor, res.Text, "")
+}
+
+func readHead(path string, n int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b := make([]byte, n)
+	m, err := io.ReadFull(f, b)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return nil, err
+	}
+	return b[:m], nil
+}
+
+func short(s string) string {
+	if len(s) > 300 {
+		return s[:300]
+	}
+	return s
+}
+
+// links exports the documents linked from a page of messages older than
+// cursor (newest first) and returns how many it fetched and the next cursor;
+// a zero cursor means it reached the oldest message.
+func (w *Worker) links(ctx context.Context, cursor time.Time) (int, time.Time) {
+	const page = 50
+	msgs, err := w.st.MessagesWithLinks(ctx, w.docs.Hosts(), cursor, page)
+	if err != nil {
+		w.log.Warn("extract: link candidates", "err", err)
+		return 0, cursor
+	}
+	fetched := 0
+	for _, m := range msgs {
+		cursor = m.TS
+		for i, link := range w.docs.Links(m.Text, 5) {
+			id := fmt.Sprintf("%s@link:%d", m.EventID, i)
+			if ok, err := w.st.MediaTextExists(ctx, id, w.cfg.RetryAfter); err != nil || ok {
+				continue
+			}
+			rec := store.MediaText{ID: id, Source: store.SourceLink, EventID: m.EventID, ChatID: m.ChatID,
+				Platform: m.Platform, Ref: link, MsgTS: m.TS}
+			title, text, extractor, err := w.docs.FetchText(ctx, link)
+			switch {
+			case errors.Is(err, ErrNoAccess):
+				rec.Status, rec.Err = store.TextUnsupported, "no access"
+			case err != nil:
+				if ctx.Err() != nil {
+					return fetched, cursor
+				}
+				rec.Status, rec.Err = store.TextFailed, short(err.Error())
+			default:
+				rec.Status, rec.Name, rec.Text, rec.Extractor = store.TextDone, title, clean(text), extractor
+			}
+			if err := w.st.SaveMediaText(ctx, rec); err != nil {
+				w.log.Warn("extract: save link", "id", id, "err", err)
+				continue
+			}
+			w.log.Info("extract: link", "id", id, "status", rec.Status, "extractor", rec.Extractor, "chars", len([]rune(rec.Text)), "err", rec.Err)
+			fetched++
+			if fetched >= 3 {
+				// Keep the pace: a few per turn. Come back to this message's other links.
+				return fetched, m.TS.Add(time.Nanosecond)
+			}
+		}
+	}
+	if len(msgs) < page {
+		return fetched, time.Time{}
+	}
+	return fetched, cursor
+}

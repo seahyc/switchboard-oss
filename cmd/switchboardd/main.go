@@ -48,6 +48,7 @@ import (
 var Version = "dev"
 
 func main() {
+	runExtractHelper() // a sandboxed parser (internal/extract), not the daemon
 	var (
 		apiTokenFile          = flag.String("api-token-file", filepath.Join(api.DefaultStateDir(), "api.token"), "private administrative credential file; generated when missing")
 		readTokenFile         = flag.String("read-token-file", "", "private read-only API credential file; generated when missing (default: read.token beside -api-token-file). The CLI and MCP adapter present this credential unless asked for the administrator one")
@@ -318,6 +319,8 @@ func main() {
 		MediaTypes:          splitNonEmpty(*mediaTypes),
 		MediaEagerPlatforms: splitNonEmpty(*mediaEager),
 		MediaRatePerMin:     *mediaRate,
+		Extract:             extractConfig(logger),
+		ExtractTmp:          filepath.Join(filepath.Dir(*dbPath), "extract-tmp"),
 		EnableMatcher:       *enableMatcher,
 		OllamaURL:           *ollamaURL,
 		OllamaModel:         *ollamaModel,

@@ -78,6 +78,9 @@ func (s *Store) PurgeChat(ctx context.Context, chatID string) (PurgeResult, erro
 	if err := deleteCount(ctx, tx, &result.Media, `DELETE FROM media WHERE chat_id=?`, chatID); err != nil {
 		return PurgeResult{}, fmt.Errorf("purge chat: delete media: %w", err)
 	}
+	if err := purgeMediaText(ctx, tx, chatID); err != nil {
+		return PurgeResult{}, fmt.Errorf("purge chat: delete media text: %w", err)
+	}
 	if err := deleteCount(ctx, tx, nil, `DELETE FROM cursors WHERE chat_id=?`, chatID); err != nil {
 		return PurgeResult{}, fmt.Errorf("purge chat: delete cursor: %w", err)
 	}

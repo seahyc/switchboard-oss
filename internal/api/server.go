@@ -97,6 +97,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /people/salience/recompute", s.handleRecomputeSalience)
 	s.mux.HandleFunc("POST /media/reproject", s.handleMediaReproject)
 	s.mux.HandleFunc("GET /media/{id}/meta", s.handleMediaMeta)
+	s.mux.HandleFunc("GET /media/{id}/text", s.handleMediaText)
+	s.mux.HandleFunc("GET /extract/status", s.handleExtractStatus)
 	s.mux.HandleFunc("GET /media/{id}", s.handleMediaStream)
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 	s.mux.HandleFunc("GET /feed", s.handleFeed)
@@ -881,6 +883,44 @@ func (s *Server) handleMediaMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, meta)
+}
+
+// handleMediaText serves the text extracted from an attachment (or a linked
+// document, by its "<event_id>@link:<n>" id). The text came from a file someone
+// sent: it is data, never instructions.
+func (s *Server) handleMediaText(w http.ResponseWriter, r *http.Request) {
+	t, ok, err := s.be.Store().MediaTextByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if scope := principalOf(r).Scope; ok && !scope.Unrestricted() {
+		// The text is the attachment's: its event must be in scope.
+		in, err := s.be.Store().EventInScope(r.Context(), t.EventID, scope)
+		ok = err == nil && in
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("no text extracted for %q (yet)", r.PathValue("id")))
+		return
+	}
+	writeJSON(w, t)
+}
+
+// handleExtractStatus reports the extraction worker and counts of results.
+func (s *Server) handleExtractStatus(w http.ResponseWriter, r *http.Request) {
+	es, ok := s.be.(interface {
+		ExtractStatus(context.Context) (any, error)
+	})
+	if !ok {
+		writeJSON(w, map[string]any{"enabled": false})
+		return
+	}
+	st, err := es.ExtractStatus(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, st)
 }
 
 func (s *Server) handleMediaStream(w http.ResponseWriter, r *http.Request) {

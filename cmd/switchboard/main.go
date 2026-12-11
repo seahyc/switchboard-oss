@@ -55,6 +55,10 @@ func main() {
 		err = cmdMentions(ctx, args)
 	case "social-activity":
 		err = cmdSocialActivity(ctx, args)
+	case "media-text":
+		err = cmdMediaText(ctx, args)
+	case "extract-status":
+		err = cmdExtractStatus(ctx, args)
 	case "get-media":
 		err = cmdGetMedia(ctx, args)
 	case "ig-profile":
@@ -152,6 +156,8 @@ read/browse:
   mentions          [--since T] [--limit N] [--full] [--raw]
   social-activity   [--platform x|instagram] [--sub post,repost,trend] [--since T] [--limit N] [--full] [--raw]
   get-media ID
+  media-text MEDIA_ID  # text extracted from an attachment (search/grep also match it: see matched_in)
+  extract-status       # attachment extraction worker and counts
   ig-profile HANDLE | ig-stories | ig-feed [--max-id M] [--limit N]
   ig-following-feed [--limit N] | ig-following
   x-following-feed  [--limit N] | x-profile HANDLE [--limit N] | x-ingest [--limit N]
@@ -485,6 +491,30 @@ func cmdGetMedia(ctx context.Context, args []string) error {
 		return err
 	}
 	return emit(m)
+}
+
+func cmdMediaText(ctx context.Context, args []string) error {
+	fs, addr := newFS("media-text")
+	fs.Parse(args)
+	id, err := firstPositional(fs, "media_id")
+	if err != nil {
+		return err
+	}
+	t, err := client(*addr).MediaText(ctx, id)
+	if err != nil {
+		return err
+	}
+	return emit(t)
+}
+
+func cmdExtractStatus(ctx context.Context, args []string) error {
+	fs, addr := newFS("extract-status")
+	fs.Parse(args)
+	st, err := client(*addr).ExtractStatus(ctx)
+	if err != nil {
+		return err
+	}
+	return emit(st)
 }
 
 func cmdIGProfile(ctx context.Context, args []string) error {
