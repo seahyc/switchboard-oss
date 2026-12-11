@@ -53,13 +53,25 @@ type BotTaskBackend interface {
 }
 
 type BotRequestBackend interface {
-	BotDecide(ctx context.Context, msgID, decision string) (time.Time, error)
+	BotDecide(ctx context.Context, msgID, decision string, proof BotDecisionProof) (time.Time, error)
 }
 
 // BotRequestBody is the POST /bot/request request.
 type BotRequestBody struct {
 	MessageID string `json:"message_id"`
 	Decision  string `json:"decision"`
+	// At and Sig: a signer's Ed25519 signature over "switchboard bot
+	// request\n<message_id>\napprove\n<at>" (base64), when the daemon takes
+	// approvals only with proof (-bot-request-signers). Without them the
+	// daemon looks for the owner's own "approve" (-bot-request-owner-chats).
+	At  string `json:"at,omitempty"`
+	Sig string `json:"sig,omitempty"`
+}
+
+// BotDecisionProof is an approval's optional signature (BotRequestBody.At/Sig).
+type BotDecisionProof struct {
+	At  string
+	Sig string
 }
 
 // BotRequestResult is the POST /bot/request response.
@@ -170,7 +182,7 @@ func (s *Server) handleBotRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New(`message_id and decision ("approve" or "reject") required`))
 		return
 	}
-	until, err := rb.BotDecide(r.Context(), body.MessageID, decision)
+	until, err := rb.BotDecide(r.Context(), body.MessageID, decision, BotDecisionProof{At: body.At, Sig: body.Sig})
 	if err != nil {
 		writeErr(w, botStatus(err), err)
 		return

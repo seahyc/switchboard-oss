@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
@@ -43,7 +44,7 @@ func TestBotRequestsOffByDefault(t *testing.T) {
 	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_team")); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("no acknowledgement without requests: %v", err)
 	}
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("no decision without requests: %v", err)
 	}
 	if len(fc.sent) != 0 {
@@ -151,11 +152,11 @@ func TestBotRequestApproved(t *testing.T) {
 	ctx := context.Background()
 	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
 	fc.inbox(ctx, mention("lark:om_s2", "lark:oc_other", "ou_stranger"))
-	until, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved)
+	until, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{})
 	if err != nil || time.Until(until) < time.Hour {
 		t.Fatalf("approve: until=%v err=%v", until, err)
 	}
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("a decision is made once: %v", err)
 	}
 	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "the answer", ReplyTo: "lark:om_s1", InThread: true}); err != nil {
@@ -205,7 +206,7 @@ func TestBotRequestRejectedClosesOnce(t *testing.T) {
 	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); err != nil {
 		t.Fatal(err)
 	}
-	if until, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected); err != nil || !until.IsZero() {
+	if until, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); err != nil || !until.IsZero() {
 		t.Fatalf("reject: %v %v", until, err)
 	}
 	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "answer anyway", ReplyTo: "lark:om_s1"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
@@ -217,7 +218,7 @@ func TestBotRequestRejectedClosesOnce(t *testing.T) {
 	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("a second closing note: %v", err)
 	}
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("approve after reject: %v", err)
 	}
 	if len(fc.sent) != 2 {

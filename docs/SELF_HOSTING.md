@@ -116,7 +116,7 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 | `POST /bot/send` with `card: true` | Sends `text` (Markdown) as a card the bot can edit later, for a message that shows progress. |
 | `POST /bot/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
 | `POST /bot/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
-| `POST /bot/request` | `{message_id, decision}`: the owner's decision (`approve` or `reject`) on a request from someone off the allow list (see below). |
+| `POST /bot/request` | `{message_id, decision, at?, sig?}`: the owner's decision (`approve` or `reject`) on a request from someone off the allow list (see below). |
 | `POST /bot/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
 | `POST /bot/task` | `{platform, task_guid, op, …}`: the bot's work on a task given to it (Lark task agents, see [LARKTASK.md](LARKTASK.md)): `comment` (`text`), `status` (`status` 1 to 4: not started, running, waiting for a person, done; `progress` a short line), `steps` (`steps`, the task's step log) or `report` (`state` running, blocked, completed, stopped or failed, for `execution_id`). Only a task assigned to this app and made by someone on the allow list. |
 
@@ -155,8 +155,22 @@ To take requests from everyone else for the bot's owner to approve, add `-bot-re
   request (`reply_to` it, in its thread with `in_thread`) and react and edit in its chat for the window, and answers
   `open_until`; `"reject"` lets it post one closing note with `ack_for`. Nothing else reaches that chat.
 
-Switchboard does not ask the owner: the agent that reads the inbox does, and calls `/bot/request` with the answer. Keep
-the bot credential away from anything the request's author could steer.
+Switchboard does not ask the owner: the agent that reads the inbox does, and calls `/bot/request` with the answer. On
+its own that means anything holding the bot credential can approve a stranger. So that an approval is the owner's, set
+either or both of these:
+
+- `-bot-request-owner-chats` lists the owner's direct chats with the bot, as archived from the owner's own account
+  (for example `telegram:user:<bot user id>`). An approval then counts only if the owner said so there: a message from
+  the owner's account (`is_self`), sent after the request and in the last 30 minutes, saying `approve`, `yes`, `ok` or
+  `reply only`, in reply to a message of the bot's that contains the request's message id. The agent posts its
+  question to the owner with that id in it. When the owner's answer has not been archived yet, the call is refused
+  (`403`), and the agent retries for a short while.
+- `-bot-request-signers` is a file of Ed25519 public keys (base64, one per line). `POST /bot/request` with `at` (RFC
+  3339) and `sig` (base64 Ed25519 over `switchboard bot request\n<message_id>\napprove\n<at>`) by one of them also
+  proves an approval, if `at` is no older than 30 minutes. Use it for an owner console that holds the private key
+  where the bot cannot reach it.
+
+A rejection needs no proof. Keep the bot credential away from anything the request's author could steer anyway.
 
 Without the file the bot can post in any chat it is in, and the inbox shows everyone; deciding whom the agent obeys is
 then the agent's job alone. Set it whenever the agent's sandbox could leak the bot credential.

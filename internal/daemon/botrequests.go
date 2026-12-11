@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
@@ -142,10 +143,16 @@ func (d *Daemon) recordAck(ctx context.Context, req connectors.BotSendRequest) {
 
 // BotDecide implements api.BotRequestBackend: the owner's decision on a
 // request, recorded once.
-func (d *Daemon) BotDecide(ctx context.Context, msgID, decision string) (time.Time, error) {
+func (d *Daemon) BotDecide(ctx context.Context, msgID, decision string, proof api.BotDecisionProof) (time.Time, error) {
 	item, err := d.botRequest(ctx, msgID)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if decision == store.BotRequestApproved && d.botProof.on() {
+		if err := d.proveApproval(ctx, item, proof); err != nil {
+			d.log.Warn("bot request approval refused", "id", item.ID, "error", err)
+			return time.Time{}, err
+		}
 	}
 	now := time.Now()
 	until := now.Add(d.botRequests.Window)

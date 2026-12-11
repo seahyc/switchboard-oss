@@ -266,7 +266,7 @@ type fakeRequestBot struct {
 	decided string
 }
 
-func (f *fakeRequestBot) BotDecide(_ context.Context, msgID, decision string) (time.Time, error) {
+func (f *fakeRequestBot) BotDecide(_ context.Context, msgID, decision string, _ BotDecisionProof) (time.Time, error) {
 	f.decided = msgID + "=" + decision
 	if f.err != nil {
 		return time.Time{}, f.err
