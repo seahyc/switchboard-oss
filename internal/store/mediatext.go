@@ -133,6 +133,9 @@ func (s *Store) SaveMediaText(ctx context.Context, t MediaText) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM media_fts WHERE rowid=?`, rid); err != nil {
 			return fmt.Errorf("media fts delete: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM media_trgm WHERE rowid=?`, rid); err != nil {
+			return fmt.Errorf("media trigram delete: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE media_text SET source=?, event_id=?, chat_id=?, platform=?, name=?, ref=?, msg_ts=?, hash=?, status=?, extractor=?, text=?, chars=?, err=?, attempts=?, updated_at=? WHERE rid=?`,
 			t.Source, t.EventID, t.ChatID, t.Platform, t.Name, t.Ref, ts, t.Hash, t.Status, t.Extractor, t.Text, chars, t.Err, attempts, now, rid); err != nil {
 			return fmt.Errorf("media text update: %w", err)
@@ -141,6 +144,9 @@ func (s *Store) SaveMediaText(ctx context.Context, t MediaText) error {
 	if t.Status == TextDone {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO media_fts(rowid, text) VALUES (?,?)`, rid, t.Text); err != nil {
 			return fmt.Errorf("media fts insert: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO media_trgm(rowid, text) VALUES (?,?)`, rid, t.Text); err != nil {
+			return fmt.Errorf("media trigram insert: %w", err)
 		}
 	}
 	return tx.Commit()
@@ -413,6 +419,11 @@ func (s *Store) GrepMediaText(ctx context.Context, pattern, platform string, sen
 	}
 	q += ` WHERE t.status = 'done'`
 	var args []any
+	if fts, ok := trigramQuery(pattern); ok {
+		// Only rows containing the literal strings the pattern requires.
+		q += ` AND t.rid IN (SELECT rowid FROM media_trgm WHERE media_trgm MATCH ?)`
+		args = append(args, fts)
+	}
 	q, args = mediaTextFilters(q, args, platform, senders, since)
 	q += ` ORDER BY t.msg_ts DESC`
 	rows, err := s.roDB.QueryContext(ctx, q, args...)
@@ -472,6 +483,9 @@ func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 // purgeMediaText removes the extracted text of a chat (PurgeChat).
 func purgeMediaText(ctx context.Context, tx *sql.Tx, chatID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM media_fts WHERE rowid IN (SELECT rid FROM media_text WHERE chat_id=?)`, chatID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_trgm WHERE rowid IN (SELECT rid FROM media_text WHERE chat_id=?)`, chatID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM media_text WHERE chat_id=?`, chatID)
