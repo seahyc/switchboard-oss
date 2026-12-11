@@ -73,6 +73,8 @@ type Connector struct {
 	// returns ONLY group chats, so the user's DMs are otherwise invisible to backfill
 	// and the poll loop; discovery seeds them in. Keyed by raw chat id.
 	discovered map[string]chatRef
+	// botChatNames caches group names looked up for the bot inbox (bot.go).
+	botChatNames map[string]string
 	// enricher is the memoized contact enricher (shared cache across the projector
 	// adapter and ChatMetadata so repeated open_ids are fetched once).
 	enricher *Enricher

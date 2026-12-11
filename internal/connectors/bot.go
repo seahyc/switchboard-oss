@@ -12,6 +12,10 @@ var ErrNoBot = errors.New("no bot on this platform")
 // write to a chat or message.
 var ErrBotNotAllowed = errors.New("not allowed for the bot")
 
+// ErrBotRateLimited is returned when a cap on the bot's acknowledgements of
+// requests is reached.
+var ErrBotRateLimited = errors.New("bot acknowledgement cap reached")
+
 // BotInboxItem is one message a platform delivered to the connector's bot
 // because it was addressed to the bot: a direct chat with the bot, or a group
 // message that mentions it. It is what an agent that answers as the bot reads
@@ -31,8 +35,11 @@ type BotInboxItem struct {
 	RootID   string `json:"root_id,omitempty"`
 	ParentID string `json:"parent_id,omitempty"`
 	SenderID string `json:"sender_id"`
-	// SenderName is the mention name the platform gave, when it gave one.
+	// SenderName is the sender's name, when the platform gave or the
+	// connector could look it up.
 	SenderName string `json:"sender_name,omitempty"`
+	// ChatName is the group's name, when the connector could look it up.
+	ChatName string `json:"chat_name,omitempty"`
 	// MsgType is the platform's message type (text, post, image, file, …).
 	MsgType string `json:"msg_type"`
 	// Text is the readable text: mentions of other people as "@Name", the bot's
@@ -68,6 +75,10 @@ type BotSendRequest struct {
 	// Key makes the send idempotent: a retry with the same key within the
 	// platform's window (an hour on Lark) does not post a second message.
 	Key string
+	// AckFor names a request (a bot inbox message from someone the bot does
+	// not serve on its own) this message acknowledges, before its owner
+	// decides, or closes after a rejection. ReplyTo must be the same message.
+	AckFor string
 }
 
 // BotFileRequest is a file sent as the connector's bot: an image message when

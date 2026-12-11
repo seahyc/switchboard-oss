@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -42,7 +43,7 @@ func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, lim
 	if _, err := d.botOf(platform); err != nil {
 		return api.BotInboxResult{}, err
 	}
-	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0})
+	entries, last, err := d.store.BotInbox(ctx, platform, after, limit, store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0, Requests: d.requestsOn()})
 	if err != nil {
 		return api.BotInboxResult{}, err
 	}
@@ -57,12 +58,20 @@ func (d *Daemon) BotSend(ctx context.Context, req connectors.BotSendRequest) (co
 	if err != nil {
 		return connectors.BotSent{}, err
 	}
-	if err := d.botMayWriteChat(ctx, req.ChatID); err != nil {
+	if req.AckFor != "" {
+		err = d.botMayAck(ctx, req)
+	} else {
+		err = d.botMayWrite(ctx, req.ChatID, req.ReplyTo)
+	}
+	if err != nil {
 		return connectors.BotSent{}, err
 	}
 	sent, err := bm.BotSend(ctx, req)
 	if err != nil {
 		return connectors.BotSent{}, err
+	}
+	if req.AckFor != "" {
+		d.recordAck(ctx, req)
 	}
 	if sent.SentID != "" {
 		bot, _ := bm.BotIdentity(ctx)
@@ -138,7 +147,7 @@ func (d *Daemon) BotSendFile(ctx context.Context, req connectors.BotFileRequest)
 	if !ok {
 		return connectors.BotSent{}, fmt.Errorf("%w: %q cannot send files", connectors.ErrNoBot, platform)
 	}
-	if err := d.botMayWriteChat(ctx, req.ChatID); err != nil {
+	if err := d.botMayWrite(ctx, req.ChatID, req.ReplyTo); err != nil {
 		return connectors.BotSent{}, err
 	}
 	sent, err := fs.BotSendFile(ctx, req)
@@ -226,6 +235,23 @@ func (d *Daemon) botMayWriteChat(ctx context.Context, chatID string) error {
 	return nil
 }
 
+// botMayWrite checks a send: a chat the allow list lets the bot write in, or a
+// reply to a request its owner approved (BotRequests) that is still open.
+func (d *Daemon) botMayWrite(ctx context.Context, chatID, replyTo string) error {
+	err := d.botMayWriteChat(ctx, chatID)
+	if err == nil || !errors.Is(err, connectors.ErrBotNotAllowed) || !d.requestsOn() || replyTo == "" {
+		return err
+	}
+	open, oerr := d.store.BotRequestOpen(ctx, replyTo, chatID, time.Now())
+	if oerr != nil {
+		return oerr
+	}
+	if !open {
+		return fmt.Errorf("%w; nor is it a reply to an approved request that is still open", err)
+	}
+	return nil
+}
+
 // botMayTouchMessage checks the bot allow list for a message to edit or react
 // to: it must be in a chat the bot may write to, found from the bot inbox (a
 // message people sent the bot) or the archive (one the bot sent).
@@ -245,5 +271,18 @@ func (d *Daemon) botMayTouchMessage(ctx context.Context, msgID string) error {
 	if !ok {
 		return fmt.Errorf("%w: message %s is unknown", connectors.ErrBotNotAllowed, msgID)
 	}
-	return d.botMayWriteChat(ctx, chatID)
+	err = d.botMayWriteChat(ctx, chatID)
+	if err == nil || !errors.Is(err, connectors.ErrBotNotAllowed) || !d.requestsOn() {
+		return err
+	}
+	// A chat with an approved request still open: the bot may react to the
+	// request and edit its own replies there.
+	open, oerr := d.store.BotRequestChatOpen(ctx, chatID, time.Now())
+	if oerr != nil {
+		return oerr
+	}
+	if !open {
+		return err
+	}
+	return nil
 }

@@ -46,30 +46,33 @@ var Version = "dev"
 
 func main() {
 	var (
-		apiTokenFile    = flag.String("api-token-file", filepath.Join(api.DefaultStateDir(), "api.token"), "private administrative credential file; generated when missing")
-		readTokenFile   = flag.String("read-token-file", "", "private read-only API credential file; generated when missing (default: read.token beside -api-token-file). The CLI and MCP adapter present this credential unless asked for the administrator one")
-		readUnredacted  = flag.Bool("read-unredacted", false, "show one-time codes, card numbers and NRIC/FINs to the read credential (redacted by default)")
-		allowOutbound   = flag.Bool("allow-outbound", false, "enable outbound actions for administrative clients; callers must approve each send")
-		outboundAllow   = flag.String("outbound-allow-file", "", "private file listing the only recipients outbound actions may reach, one chat id or <platform>:* per line (default: every recipient)")
-		outboundPerMin  = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
-		outboundPerDay  = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
-		botTokenFile    = flag.String("bot-token-file", "", "private bot API credential file, generated when missing; empty disables it. The bot credential reads only the bot inbox and sends only as a connector's own bot (the Lark app's bot), never as the user")
-		subscribersFile = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
-		botAllowFile    = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
-		botGroupWindow  = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
-		botPerMin       = flag.Int("bot-rate-per-min", 30, "cap on messages and reactions sent as a bot per minute (0 = no cap)")
-		botPerDay       = flag.Int("bot-rate-per-day", 1000, "cap on messages and reactions sent as a bot per 24 hours (0 = no cap)")
-		slackTokenFile  = flag.String("slack-token-file", "", "private Slack user token file; set to enable polling")
-		slackChannels   = flag.String("slack-channels", "", "explicit comma-separated Slack channel ID allowlist")
-		slackInterval   = flag.Duration("slack-poll-interval", time.Minute, "Slack polling interval")
-		slackSince      = flag.String("slack-since", "", "initial Slack history bound in RFC3339")
-		showVersion     = flag.Bool("version", false, "print the build version (git SHA) and exit")
-		dbPath          = flag.String("db", filepath.Join(api.DefaultStateDir(), "switchboard.db"), "SQLite database path")
-		addr            = flag.String("addr", api.DefaultAddr, "local API listen address")
-		selfIDs         = flag.String("self", "", "comma-separated platform_user_ids that are the user (mentions/@me)")
-		gbrainBin       = flag.String("gbrain", "", "gbrain binary path; empty disables the gbrain-feed projector")
-		gbrainCLI       = flag.Bool("gbrain-cli", false, "use the slow per-call gbrain CLI instead of the persistent MCP server (fallback)")
-		qrDir           = flag.String("qr-dir", "", "dir to write <platform>-qr.png for QR-based auth (e.g. ~/.switchboard)")
+		apiTokenFile          = flag.String("api-token-file", filepath.Join(api.DefaultStateDir(), "api.token"), "private administrative credential file; generated when missing")
+		readTokenFile         = flag.String("read-token-file", "", "private read-only API credential file; generated when missing (default: read.token beside -api-token-file). The CLI and MCP adapter present this credential unless asked for the administrator one")
+		readUnredacted        = flag.Bool("read-unredacted", false, "show one-time codes, card numbers and NRIC/FINs to the read credential (redacted by default)")
+		allowOutbound         = flag.Bool("allow-outbound", false, "enable outbound actions for administrative clients; callers must approve each send")
+		outboundAllow         = flag.String("outbound-allow-file", "", "private file listing the only recipients outbound actions may reach, one chat id or <platform>:* per line (default: every recipient)")
+		outboundPerMin        = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
+		outboundPerDay        = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
+		botTokenFile          = flag.String("bot-token-file", "", "private bot API credential file, generated when missing; empty disables it. The bot credential reads only the bot inbox and sends only as a connector's own bot (the Lark app's bot), never as the user")
+		subscribersFile       = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
+		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
+		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /bot/send with ack_for), and after the owner's approval (POST /bot/request) reply to that request for this long (e.g. 2h; 0 = off)")
+		botRequestAcksPerChat = flag.Int("bot-request-chat-acks", 3, "with -bot-request-window, the most requests acknowledged in one chat in 24 hours")
+		botRequestAcksPerDay  = flag.Int("bot-request-daily-acks", 20, "with -bot-request-window, the most requests acknowledged in all chats in 24 hours")
+		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
+		botPerMin             = flag.Int("bot-rate-per-min", 30, "cap on messages and reactions sent as a bot per minute (0 = no cap)")
+		botPerDay             = flag.Int("bot-rate-per-day", 1000, "cap on messages and reactions sent as a bot per 24 hours (0 = no cap)")
+		slackTokenFile        = flag.String("slack-token-file", "", "private Slack user token file; set to enable polling")
+		slackChannels         = flag.String("slack-channels", "", "explicit comma-separated Slack channel ID allowlist")
+		slackInterval         = flag.Duration("slack-poll-interval", time.Minute, "Slack polling interval")
+		slackSince            = flag.String("slack-since", "", "initial Slack history bound in RFC3339")
+		showVersion           = flag.Bool("version", false, "print the build version (git SHA) and exit")
+		dbPath                = flag.String("db", filepath.Join(api.DefaultStateDir(), "switchboard.db"), "SQLite database path")
+		addr                  = flag.String("addr", api.DefaultAddr, "local API listen address")
+		selfIDs               = flag.String("self", "", "comma-separated platform_user_ids that are the user (mentions/@me)")
+		gbrainBin             = flag.String("gbrain", "", "gbrain binary path; empty disables the gbrain-feed projector")
+		gbrainCLI             = flag.Bool("gbrain-cli", false, "use the slow per-call gbrain CLI instead of the persistent MCP server (fallback)")
+		qrDir                 = flag.String("qr-dir", "", "dir to write <platform>-qr.png for QR-based auth (e.g. ~/.switchboard)")
 
 		// Connectors are opt-in: a connector is only started when its flag is set.
 		waDB      = flag.String("whatsapp-db", "", "WhatsApp session SQLite path; set to enable the WhatsApp connector")
@@ -248,7 +251,8 @@ func main() {
 			logger.Error("bot allow list", "err", err)
 			os.Exit(1)
 		}
-		logger.Info("bots serve only the people on the allow list", "people", len(botAllow), "group_window", botGroupWindow.String())
+		logger.Info("bots serve only the people on the allow list", "people", len(botAllow), "group_window", botGroupWindow.String(),
+			"request_window", botRequestWindow.String(), "request_chat_acks", *botRequestAcksPerChat, "request_daily_acks", *botRequestAcksPerDay)
 	} else if botToken != "" {
 		logger.Warn("bots read and write every chat people opened with them; set -bot-allow-file to restrict them")
 	}
@@ -288,6 +292,7 @@ func main() {
 		DBPath:              *dbPath,
 		BotAllow:            botAllow,
 		BotGroupWindow:      *botGroupWindow,
+		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
 		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
 		SelfIDs:             splitNonEmpty(*selfIDs),
 		GBrain:              gb,
