@@ -65,3 +65,41 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// The watchers decide an empty placeholder as soon as it is on the feed. When
+// its content arrives the event goes back on the feed, and its earlier live
+// decision must not keep the content from being decided.
+func TestUpgradedPlaceholderIsDecidedAgain(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	ts := time.Date(2026, 11, 26, 21, 0, 0, 0, time.UTC)
+	ph := mkMsg(event.PlatformWhatsApp, "K3", "whatsapp:g1", "", ts)
+	ph.Kind = event.KindSystem
+	if _, err := s.Append(ctx, ph, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RecordOutcome(ctx, Outcome{Subscriber: "bot", Source: "live", EventID: ph.ID, Outcome: "drop"}); err != nil {
+		t.Fatal(err)
+	}
+	if done, _ := s.HasLiveOutcome(ctx, "bot", ph.ID); !done {
+		t.Fatal("the placeholder's decision was not recorded")
+	}
+	real := mkMsg(event.PlatformWhatsApp, "K3", "whatsapp:g1", "urgent: call me", ts)
+	if _, err := s.Append(ctx, real, nil); err != nil {
+		t.Fatal(err)
+	}
+	if done, _ := s.HasLiveOutcome(ctx, "bot", real.ID); done {
+		t.Fatal("the placeholder's decision still stands for the real content")
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM watch_outcomes WHERE event_id=? AND source='superseded'`, real.ID).Scan(&n)
+	if n != 1 {
+		t.Fatalf("the old decision is kept for the record: %d rows", n)
+	}
+	if _, _, err := s.RecordOutcome(ctx, Outcome{Subscriber: "bot", Source: "live", EventID: real.ID, Outcome: "wake"}); err != nil {
+		t.Fatal(err)
+	}
+	if done, _ := s.HasLiveOutcome(ctx, "bot", real.ID); !done {
+		t.Fatal("the new decision was not recorded")
+	}
+}
