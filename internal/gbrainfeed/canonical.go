@@ -186,6 +186,11 @@ func (r *Resolver) mergeInto(survivor, absorbed string) {
 		sc.members[ik] = mergeIdentity(sc.members[ik], m)
 		r.idToCanon[ik] = survivor
 	}
+	for ik, owner := range r.idToCanon {
+		if owner == absorbed {
+			r.idToCanon[ik] = survivor
+		}
+	}
 	for s, owner := range r.sigIndex {
 		if owner == absorbed {
 			r.sigIndex[s] = survivor
@@ -316,13 +321,20 @@ func (r *Resolver) Observe(id identity) Assignment {
 
 	// 1. Find candidate canonicals: the one this identity already belongs to, plus
 	// any owning a shared strong signal.
+	// Every candidate is followed to its live survivor; an index entry that points
+	// at nothing live is skipped rather than dereferenced.
 	targets := map[string]bool{}
+	addTarget := func(c string) {
+		if c = r.resolveID(c); r.canon[c] != nil {
+			targets[c] = true
+		}
+	}
 	if c, ok := r.idToCanon[ik]; ok {
-		targets[c] = true
+		addTarget(c)
 	}
 	for _, s := range sigs {
 		if c, ok := r.sigIndex[s]; ok {
-			targets[c] = true
+			addTarget(c)
 		}
 	}
 
@@ -330,9 +342,14 @@ func (r *Resolver) Observe(id identity) Assignment {
 	var merges []MergeEvent
 	switch len(targets) {
 	case 0:
-		// Brand-new canonical, keyed on the best available anchor.
-		cid = r.newCanonicalID(id)
-		r.canon[cid] = &canonicalData{id: cid, members: map[string]identity{}}
+		// Brand-new canonical, keyed on the best available anchor. Two signals can
+		// slug to the same id ("+6591234567" and "6591234567"), and the id may
+		// belong to a canonical already absorbed elsewhere: join the live one
+		// instead of replacing it, which would orphan its members' index entries.
+		cid = r.resolveID(r.newCanonicalID(id))
+		if r.canon[cid] == nil {
+			r.canon[cid] = &canonicalData{id: cid, members: map[string]identity{}}
+		}
 	case 1:
 		for c := range targets {
 			cid = c

@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -319,6 +320,13 @@ loop:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			// A bug in projecting one identity must not take the whole daemon
+			// (and every connector) down with it: log it and drop that identity.
+			defer func() {
+				if v := recover(); v != nil {
+					p.log.Error("gbrain projection panicked; identity skipped", "platform", id.Platform, "user", id.UserID, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+				}
+			}()
 			if ctx.Err() != nil {
 				return
 			}
