@@ -92,6 +92,10 @@ type Connector struct {
 	botFailedAt time.Time
 	// agentTasks receives Lark's task agent events for tasks assigned to the app (agenttask.go).
 	agentTasks func(AgentTaskEvent)
+	// mergeForwards caches rendered merge_forward transcripts by raw message id
+	// (mergeforward.go); getMessage replaces the GET message call in tests.
+	mergeForwards map[string]string
+	getMessage    func(ctx context.Context, rawID string) ([]*larkim.Message, error)
 }
 
 // New builds a Lark connector from the given config dir (default if "").
@@ -196,6 +200,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 		OnP2MessageReceiveV1(func(_ context.Context, ev *larkim.P2MessageReceiveV1) error {
 			if m, ok := mapMessageEvent(ev, self, c.now().UTC()); ok {
 				c.sightAsBot(ctx, &m)
+				c.expandMergeForward(ctx, &m, deref(ev.Event.Message.MessageType))
 				// Register a live p2p chat so backfill + poll cover its history too
 				// (#31): DMs never appear in Im.Chat.List, so a live message is often
 				// the first time we learn the chat exists.
@@ -211,7 +216,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 					}
 				}
 				c.emit(ctx, out, m)
-				c.toBotInbox(ctx, ev)
+				c.toBotInbox(ctx, ev, m.Text)
 			}
 			return nil
 		}).
@@ -408,6 +413,7 @@ func (c *Connector) listMessages(ctx context.Context, opt larkcore.RequestOption
 				continue
 			}
 			m.Source = source
+			c.expandMergeForward(ctx, &m, deref(msg.MsgType))
 			emitFn(m)
 		}
 		if resp.Data.HasMore == nil || !*resp.Data.HasMore || resp.Data.PageToken == nil {
