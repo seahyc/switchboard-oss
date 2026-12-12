@@ -34,8 +34,9 @@ func TestBotInboxShowsTheThreadOfAMessageWithoutAMention(t *testing.T) {
 	for i := 1; i <= connectors.BotThreadMax+3; i++ {
 		put(fmt.Sprintf("om_r%02d", i), "ou_b", "Bob Example", fmt.Sprintf("reply %d", i), "omt_1", "lark:om_root", time.Duration(i)*time.Second)
 	}
+	put("om_botsays", "ou_bot", "Assistant", "the bot's own answer", "omt_1", "lark:om_root", time.Duration(connectors.BotThreadMax+4)*time.Second)
 	put("om_other", "ou_a", "Alice Example", "another thread", "omt_2", "", 40*time.Second)
-	last := connectors.BotThreadMax + 4
+	last := connectors.BotThreadMax + 5
 	put("om_new", "ou_a", "Alice Example", "can you two go ahead", "omt_1", "lark:om_root", time.Duration(last)*time.Second)
 	put("om_after", "ou_b", "Bob Example", "later", "omt_1", "lark:om_root", time.Duration(last+1)*time.Second)
 
@@ -60,8 +61,8 @@ func TestBotInboxShowsTheThreadOfAMessageWithoutAMention(t *testing.T) {
 	if th[0].ID != "lark:om_root" || !th[0].FromApp || th[0].Text != "Report: the dashboard is down" {
 		t.Fatalf("first: %+v", th[0])
 	}
-	if th[1].ID != "lark:om_r04" || th[len(th)-1].ID != fmt.Sprintf("lark:om_r%02d", connectors.BotThreadMax+3) {
-		t.Fatalf("not the latest replies, oldest first: %s … %s", th[1].ID, th[len(th)-1].ID)
+	if th[1].ID != "lark:om_r05" || th[len(th)-1].ID != "lark:om_botsays" || !th[len(th)-1].FromApp {
+		t.Fatalf("not the latest replies, oldest first, the bot's own marked: %s … %+v", th[1].ID, th[len(th)-1])
 	}
 	if th[1].FromApp || th[1].SenderName != "Bob Example" || th[1].TS == "" {
 		t.Fatalf("reply: %+v", th[1])
