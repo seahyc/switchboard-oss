@@ -65,6 +65,62 @@ func (c *Connector) getMessageItems(ctx context.Context, rawID string) ([]*larki
 	return resp.Data.Items, nil
 }
 
+// mergeForwardNestedReads bounds the extra reads for forwards inside a forward.
+const mergeForwardNestedReads = 5
+
+// mergeForwardItems is getMessageItems, plus the forwarded messages of a
+// forward inside the forward when Lark did not include them (read once each,
+// at most mergeForwardNestedReads, to mergeForwardMaxDepth).
+func (c *Connector) mergeForwardItems(ctx context.Context, rawID string) ([]*larkim.Message, error) {
+	items, err := c.getMessageItems(ctx, rawID)
+	if err != nil {
+		return nil, err
+	}
+	reads := 0
+	depth := map[string]int{rawID: 0}
+	for i := 0; i < len(items); i++ {
+		it := items[i]
+		if it == nil {
+			continue
+		}
+		id := deref(it.MessageId)
+		if up := deref(it.UpperMessageId); up != "" && id != rawID {
+			depth[id] = depth[up] + 1
+		}
+		if id == rawID || deref(it.MsgType) != msgTypeMergeForward || depth[id] >= mergeForwardMaxDepth || reads >= mergeForwardNestedReads {
+			continue
+		}
+		if hasChildren(items, id) {
+			continue
+		}
+		reads++
+		nested, err := c.getMessageItems(ctx, id)
+		if err != nil {
+			c.log.Debug("lark: nested merge_forward not readable", "id", id, "err", err)
+			continue
+		}
+		for _, n := range nested {
+			if n == nil || deref(n.MessageId) == id {
+				continue
+			}
+			if deref(n.UpperMessageId) == "" {
+				n.UpperMessageId = &id
+			}
+			items = append(items, n)
+		}
+	}
+	return items, nil
+}
+
+func hasChildren(items []*larkim.Message, id string) bool {
+	for _, it := range items {
+		if it != nil && deref(it.UpperMessageId) == id {
+			return true
+		}
+	}
+	return false
+}
+
 // expandMergeForward sets m.Text to the transcript of a merge_forward message,
 // or to a placeholder when it cannot be read. Other messages are left alone.
 func (c *Connector) expandMergeForward(ctx context.Context, m *event.Message, msgType string) {
@@ -81,7 +137,7 @@ func (c *Connector) expandMergeForward(ctx context.Context, m *event.Message, ms
 	}
 	ctx, cancel := context.WithTimeout(ctx, mergeForwardTimeout)
 	defer cancel()
-	items, err := c.getMessageItems(ctx, rawID)
+	items, err := c.mergeForwardItems(ctx, rawID)
 	if err != nil {
 		c.log.Warn("lark: merge_forward not readable", "id", m.ID, "err", err)
 		if m.Text == "" {
@@ -268,7 +324,7 @@ func (c *Connector) FetchMessages(ctx context.Context, chatID string, msgIDs []s
 	var firstErr error
 	for _, id := range msgIDs {
 		rawID := stripPrefix(id)
-		items, err := c.getMessageItems(ctx, rawID)
+		items, err := c.mergeForwardItems(ctx, rawID)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err

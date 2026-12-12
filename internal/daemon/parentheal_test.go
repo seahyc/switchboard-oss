@@ -58,12 +58,13 @@ func TestParentHealerReadsMissingParentOnce(t *testing.T) {
 		return nil
 	}
 	done := make(chan struct{}, 4)
-	h.ingest = func(_ context.Context, m event.Message) {
+	h.ingest = func(_ context.Context, m event.Message) error {
 		mu.Lock()
 		ingested = append(ingested, m)
 		stored[m.ID] = true
 		mu.Unlock()
 		done <- struct{}{}
+		return nil
 	}
 
 	reply := func(id, parent string) event.Message {

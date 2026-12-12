@@ -190,3 +190,35 @@ func TestUseForwardedText(t *testing.T) {
 		t.Fatal("text item changed")
 	}
 }
+
+func TestMergeForwardReadsNestedForward(t *testing.T) {
+	reads := map[string]int{}
+	c := testFwdConnector(func(_ context.Context, rawID string) ([]*larkim.Message, error) {
+		reads[rawID]++
+		switch rawID {
+		case "om_root":
+			return []*larkim.Message{
+				fwdItem("om_root", "", "ou_forwarder", "user", "merge_forward", "Merged and Forwarded Message", "1797000300000"),
+				fwdItem("om_inner", "om_root", "ou_alice", "user", "merge_forward", "Merged and Forwarded Message", "1797000100000"),
+				fwdItem("om_after", "om_root", "ou_alice", "user", "text", `{"text":"see above"}`, "1797000200000"),
+			}, nil
+		case "om_inner":
+			return []*larkim.Message{
+				fwdItem("om_inner", "", "ou_alice", "user", "merge_forward", "Merged and Forwarded Message", "1797000100000"),
+				fwdItem("om_deep", "om_inner", "ou_bob", "user", "text", `{"text":"the original report"}`, "1797000000000"),
+			}, nil
+		}
+		return nil, errors.New("not found")
+	})
+	m := event.Message{ID: canonMsgID("om_root")}
+	c.expandMergeForward(context.Background(), &m, "merge_forward")
+	if !strings.Contains(m.Text, "\n  [2026-12-11 14:40 UTC] Bob Example: the original report") {
+		t.Fatalf("nested forward not expanded:\n%s", m.Text)
+	}
+	if !strings.Contains(m.Text, "Alice Example") && !strings.Contains(m.Text, "someone: see above") {
+		t.Fatalf("text:\n%s", m.Text)
+	}
+	if reads["om_root"] != 1 || reads["om_inner"] != 1 {
+		t.Fatalf("reads %v", reads)
+	}
+}

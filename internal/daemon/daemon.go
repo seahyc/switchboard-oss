@@ -359,11 +359,9 @@ func New(cfg Config) (*Daemon, error) {
 		f, _ := d.connectors[platform].(connectors.MessageFetcher)
 		return f
 	}
-	heal.ingest = func(ctx context.Context, m event.Message) {
-		select {
-		case d.events <- m:
-		case <-ctx.Done():
-		}
+	heal.ingest = func(ctx context.Context, m event.Message) error {
+		_, err := d.pipe.Ingest(ctx, m)
+		return err
 	}
 	if cfg.Extract != nil && mediaMgr != nil {
 		ec := *cfg.Extract

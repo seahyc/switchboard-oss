@@ -55,7 +55,28 @@ type BotInboxItem struct {
 	// replies in a thread the bot is part of; empty otherwise. Such a message
 	// continues a conversation, so it is never a request from someone new.
 	Via string `json:"via,omitempty"`
+	// Parent is the message this one replies to, from the archive (read from
+	// the platform when the archive lacked it), so the agent sees what is
+	// being replied to. Absent when it could not be found.
+	Parent *BotInboxParent `json:"parent,omitempty"`
 }
+
+// BotInboxParent is the message a bot inbox message replies to.
+type BotInboxParent struct {
+	ID         string `json:"id"`
+	MsgType    string `json:"msg_type,omitempty"`
+	SenderID   string `json:"sender_id,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	// Text is the parent's stored text: for a Lark merge_forward, the
+	// transcript of the forwarded messages. Cut at BotParentTextMax, with
+	// Truncated set; the whole text is in the archive.
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated,omitempty"`
+	TS        string `json:"ts,omitempty"`
+}
+
+// BotParentTextMax bounds BotInboxParent.Text, in bytes.
+const BotParentTextMax = 48000
 
 // BotAttachment describes a file or image on a bot inbox message.
 type BotAttachment struct {

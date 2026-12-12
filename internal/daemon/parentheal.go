@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
@@ -57,10 +58,12 @@ type parentHealer struct {
 	has func(ctx context.Context, id string) (bool, error)
 	// fetcher is the platform's message reader, or nil when it has none.
 	fetcher func(platform string) connectors.MessageFetcher
-	// ingest hands a read parent to the pipeline.
-	ingest func(ctx context.Context, m event.Message)
+	// ingest stores a read parent through the pipeline.
+	ingest func(ctx context.Context, m event.Message) error
 
-	tried map[string]bool // used by run only
+	mu    sync.Mutex
+	tried map[string]bool
+	last  time.Time // the last platform read
 }
 
 func newParentHealer(log *slog.Logger) *parentHealer {
@@ -97,7 +100,6 @@ func (h *parentHealer) OnIngest(m event.Message) {
 
 // run works the queue until ctx is done.
 func (h *parentHealer) run(ctx context.Context) {
-	var last time.Time
 	for {
 		var req healReq
 		select {
@@ -105,42 +107,57 @@ func (h *parentHealer) run(ctx context.Context) {
 			return
 		case req = <-h.queue:
 		}
-		if h.tried[req.parentID] {
-			continue
-		}
 		if wait := req.at.Add(h.delay).Sub(h.now()); wait > 0 && !sleepCtx(ctx, wait) {
 			return
 		}
-		if found, err := h.has(ctx, req.parentID); err != nil || found {
-			continue
-		}
-		var f connectors.MessageFetcher
-		if h.fetcher != nil {
-			f = h.fetcher(req.platform)
-		}
-		if f == nil {
-			continue
-		}
-		if len(h.tried) >= parentHealTriedMax {
-			h.tried = map[string]bool{}
-		}
-		h.tried[req.parentID] = true
-		if wait := last.Add(h.gap).Sub(h.now()); !last.IsZero() && wait > 0 && !sleepCtx(ctx, wait) {
-			return
-		}
-		last = h.now()
-		h.heal(ctx, f, req)
+		h.ensure(ctx, req)
 	}
 }
 
-func (h *parentHealer) heal(ctx context.Context, f connectors.MessageFetcher, req healReq) {
+// ensure reads req's parent from the platform and ingests it, unless the
+// archive holds it or it was tried before. True when the archive now holds it.
+func (h *parentHealer) ensure(ctx context.Context, req healReq) bool {
+	if found, err := h.has(ctx, req.parentID); err != nil || found {
+		return found
+	}
+	var f connectors.MessageFetcher
+	if h.fetcher != nil && parentHealPlatforms[req.platform] {
+		f = h.fetcher(req.platform)
+	}
+	if f == nil {
+		return false
+	}
+	h.mu.Lock()
+	if h.tried[req.parentID] {
+		h.mu.Unlock()
+		return false
+	}
+	if len(h.tried) >= parentHealTriedMax {
+		h.tried = map[string]bool{}
+	}
+	h.tried[req.parentID] = true
+	// Space reads: claim the next slot, then wait for it outside the lock.
+	slot := h.now()
+	if next := h.last.Add(h.gap); !h.last.IsZero() && next.After(slot) {
+		slot = next
+	}
+	h.last = slot
+	h.mu.Unlock()
+	if wait := slot.Sub(h.now()); wait > 0 && !sleepCtx(ctx, wait) {
+		return false
+	}
+	return h.heal(ctx, f, req)
+}
+
+func (h *parentHealer) heal(ctx context.Context, f connectors.MessageFetcher, req healReq) bool {
 	fctx, cancel := context.WithTimeout(ctx, parentHealTimeout)
 	defer cancel()
 	msgs, err := f.FetchMessages(fctx, req.chatID, []string{req.parentID})
 	if err != nil {
 		h.log.Warn("parent heal: read failed", "parent", req.parentID, "chat", req.chatID, "err", err)
-		return
+		return false
 	}
+	ok := false
 	for _, m := range msgs {
 		if m.ID != req.parentID {
 			continue
@@ -156,9 +173,14 @@ func (h *parentHealer) heal(ctx context.Context, f connectors.MessageFetcher, re
 			}
 		}
 		m.Source = event.SourceBackfill
-		h.ingest(ctx, m)
+		if err := h.ingest(ctx, m); err != nil {
+			h.log.Warn("parent heal: store failed", "parent", req.parentID, "err", err)
+			continue
+		}
+		ok = true
 		h.log.Info("parent heal: stored a missing reply parent", "parent", req.parentID, "chat", req.chatID)
 	}
+	return ok
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

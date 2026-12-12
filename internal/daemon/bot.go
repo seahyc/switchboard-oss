@@ -51,7 +51,9 @@ func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, lim
 	_, idErr := bm.BotIdentity(ctx)
 	from := store.BotFrom{Senders: d.botSenders(platform), Groups: d.botGroupWindow > 0, Requests: d.requestsOn()}
 	if view, account, botID, ok := d.botViewAccount(platform); ok {
-		return d.botInboxView(ctx, platform, view, account, botID, after, limit, from) // botview.go
+		res, err := d.botInboxView(ctx, platform, view, account, botID, after, limit, from) // botview.go
+		res.Items = d.withParents(ctx, res.Items)
+		return res, err
 	}
 	if after >= botViewBase {
 		// A view cursor: never read it against the old table, which it is far past.
@@ -64,7 +66,7 @@ func (d *Daemon) BotInbox(ctx context.Context, platform string, after int64, lim
 	if err != nil {
 		return api.BotInboxResult{}, err
 	}
-	return api.BotInboxResult{Items: entries, LastSeq: last}, nil
+	return api.BotInboxResult{Items: d.withParents(ctx, entries), LastSeq: last}, nil
 }
 
 // BotSend implements api.Backend: sends as the platform's bot and records the
