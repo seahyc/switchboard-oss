@@ -30,21 +30,22 @@ func mention(key, openID, name string) *larkim.MentionEvent {
 func TestBotInboxItemTakesDirectMessagesAndGroupMentionsOnly(t *testing.T) {
 	text := func(s string) string { b, _ := json.Marshal(map[string]string{"text": s}); return string(b) }
 	cases := []struct {
-		name string
-		ev   *larkim.P2MessageReceiveV1
-		bot  string
-		ok   bool
-		text string
+		name   string
+		ev     *larkim.P2MessageReceiveV1
+		bot    string
+		ok     bool
+		text   string
+		reason string
 	}{
-		{"direct message", received("p2p", "user", text("hello there")), testBot, true, "hello there"},
-		{"direct message without the bot's id", received("p2p", "user", text("hi")), "", true, "hi"},
+		{"direct message", received("p2p", "user", text("hello there")), testBot, true, "hello there", "dm"},
+		{"direct message without the bot's id", received("p2p", "user", text("hi")), "", true, "hi", "dm"},
 		{"group mention", received("group", "user", text("@_user_1 please check @_user_2"),
-			mention("@_user_1", testBot, "Assistant"), mention("@_user_2", "ou_ann", "Ann")), testBot, true, "please check @Ann"},
-		{"topic group mention", received("topic_group", "user", text("@_user_1 go"), mention("@_user_1", testBot, "Assistant")), testBot, true, "go"},
-		{"group without mention", received("group", "user", text("@_user_1 hi"), mention("@_user_1", "ou_ann", "Ann")), testBot, false, ""},
-		{"group @all", received("group", "user", text("@_all standup now"), &larkim.MentionEvent{Key: strp("@_all"), Id: &larkim.UserId{OpenId: strp(""), UserId: strp("all")}, Name: strp("All")}), testBot, false, ""},
-		{"group when the bot is unknown", received("group", "user", text("@_user_1 hi"), mention("@_user_1", testBot, "Assistant")), "", false, ""},
-		{"another app", received("p2p", "app", text("hi")), testBot, false, ""},
+			mention("@_user_1", testBot, "Assistant"), mention("@_user_2", "ou_ann", "Ann")), testBot, true, "please check @Ann", "mention"},
+		{"topic group mention", received("topic_group", "user", text("@_user_1 go"), mention("@_user_1", testBot, "Assistant")), testBot, true, "go", "mention"},
+		{"group without mention", received("group", "user", text("@_user_1 hi"), mention("@_user_1", "ou_ann", "Ann")), testBot, false, "", ""},
+		{"group @all", received("group", "user", text("@_all standup now"), &larkim.MentionEvent{Key: strp("@_all"), Id: &larkim.UserId{OpenId: strp(""), UserId: strp("all")}, Name: strp("All")}), testBot, false, "", ""},
+		{"group when the bot is unknown", received("group", "user", text("@_user_1 hi"), mention("@_user_1", testBot, "Assistant")), "", false, "", ""},
+		{"another app", received("p2p", "app", text("hi")), testBot, false, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,6 +58,9 @@ func TestBotInboxItemTakesDirectMessagesAndGroupMentionsOnly(t *testing.T) {
 			}
 			if item.Text != tc.text {
 				t.Fatalf("text=%q want %q", item.Text, tc.text)
+			}
+			if item.Reason != tc.reason || item.ReasonID != "" || item.Via != "" {
+				t.Fatalf("reason=%q reason_id=%q via=%q want %q", item.Reason, item.ReasonID, item.Via, tc.reason)
 			}
 			if item.ID != "lark:om_1" || item.ChatID != "lark:oc_1" || item.SenderID != "ou_person" ||
 				item.RootID != "lark:om_root" || item.ThreadID != "omt_1" || item.TS != "2025-12-11T09:00:00Z" {
@@ -121,15 +125,28 @@ func TestBotInboxItemTakesGroupRepliesInTheBotsThread(t *testing.T) {
 		return ev
 	}
 	var asked []string
-	botThread := func(ids []string) bool { asked = ids; return ids[0] == "om_bot_answer" }
+	botThread := func(ids []string) (string, bool) {
+		asked = ids
+		return ids[0], ids[0] == "om_bot_answer"
+	}
 	item, ok := botInboxItemIn(reply(), testBot, "Assistant", botThread)
-	if !ok || item.Text != "and the second one?" || item.ParentID != "lark:om_bot_answer" || item.Via != "thread" {
+	if !ok || item.Text != "and the second one?" || item.ParentID != "lark:om_bot_answer" || item.Via != "thread" ||
+		item.Reason != "thread_reply" || item.ReasonID != "lark:om_bot_answer" {
 		t.Fatalf("reply in the bot's thread: ok=%v item=%+v", ok, item)
 	}
 	if len(asked) != 2 || asked[0] != "om_bot_answer" || asked[1] != "om_root" {
 		t.Fatalf("asked about %v, want the parent then the root", asked)
 	}
-	if _, ok := botInboxItemIn(reply(), testBot, "Assistant", func([]string) bool { return false }); ok {
+	rootOnly := func(ids []string) (string, bool) { return "om_root", true }
+	if item, ok := botInboxItemIn(reply(), testBot, "Assistant", rootOnly); !ok || item.Reason != "thread_root" || item.ReasonID != "lark:om_root" {
+		t.Fatalf("a reply in a thread the app started: ok=%v item=%+v", ok, item)
+	}
+	inTopic := received("group", "user", text("posted in the topic"))
+	inTopic.Event.Message.ParentId = strp("om_root")
+	if item, ok := botInboxItemIn(inTopic, testBot, "Assistant", rootOnly); !ok || item.Reason != "thread_root" {
+		t.Fatalf("a reply to the root is a thread_root item: ok=%v item=%+v", ok, item)
+	}
+	if _, ok := botInboxItemIn(reply(), testBot, "Assistant", func([]string) (string, bool) { return "", false }); ok {
 		t.Fatal("a reply in someone else's thread must not reach the bot")
 	}
 	if _, ok := botInboxItemIn(reply(), "", "Assistant", botThread); ok {
@@ -143,7 +160,7 @@ func TestBotInboxItemTakesGroupRepliesInTheBotsThread(t *testing.T) {
 	}
 	plain := received("group", "user", text("hello"))
 	plain.Event.Message.RootId = nil
-	if _, ok := botInboxItemIn(plain, testBot, "Assistant", func([]string) bool { t.Fatal("no thread: no lookup"); return true }); ok {
+	if _, ok := botInboxItemIn(plain, testBot, "Assistant", func([]string) (string, bool) { t.Fatal("no thread: no lookup"); return "", true }); ok {
 		t.Fatal("a plain group message without mention must not reach the bot")
 	}
 }

@@ -122,7 +122,13 @@ The file is created (mode `600`) when it is missing. Give the agent this credent
 
 Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
 id (a Lark `open_id`) and the text, with other people's mentions shown as `@Name` and the bot's own mention removed.
-Switchboard files every addressed message.
+Switchboard files every addressed message. `reason` says why it is there: `dm`, `mention`, `thread_reply` (a group
+reply, without a mention, to a message the app sent or that mentions the bot) or `thread_root` (a group message,
+without a mention, in a thread whose first message is one of those); `reason_id` names that message. Only `dm` and
+`mention` say the message is for the bot: people in a thread the app started may be talking to each other, and other
+programs may send with the same app. So a thread item also carries `thread`, the thread's earlier messages from the
+archive (its first message and the latest 30 before this one, each with sender, `from_app` and text), for the agent to
+judge whether the message is meant for it. `via: "thread"` marks the same items, as before.
 
 To let the bot serve only some people, list them in a private file (mode `600`), one `<platform>:<user id>` per line
 (`lark:ou_…`), and pass `-bot-allow-file` (or `SWITCHBOARD_BOT_ALLOW_FILE`). Then:

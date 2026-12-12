@@ -26,7 +26,7 @@ func (c *Connector) BotInboxItemFromArchive(ctx context.Context, m event.Message
 		// As on arrival: without the bot's id only direct messages address it.
 		bot = connectors.BotIdentity{}
 	}
-	inThread := func(ids []string) bool { return c.botInThread(ctx, bot.ID, ids) }
+	inThread := func(ids []string) (string, bool) { return c.botInThread(ctx, bot.ID, ids) }
 	item, ok := botInboxItemIn(ev, bot.ID, bot.Name, inThread)
 	if !ok {
 		return connectors.BotInboxItem{}, false

@@ -55,6 +55,22 @@ type BotInboxItem struct {
 	// replies in a thread the bot is part of; empty otherwise. Such a message
 	// continues a conversation, so it is never a request from someone new.
 	Via string `json:"via,omitempty"`
+	// Reason says why the message is in the inbox: ReasonDM (a direct chat
+	// with the bot), ReasonMention (it mentions the bot), ReasonThreadReply (a
+	// group reply, without a mention, to a message the bot's app sent or that
+	// mentions the bot) or ReasonThreadRoot (a group message, without a
+	// mention, in a thread whose first message is one of those). Only a
+	// mention or a direct chat says the message is for the bot; a thread
+	// reason says only that it may be.
+	Reason string `json:"reason,omitempty"`
+	// ReasonID is, for a thread reason, the message that made it one: the
+	// parent or the thread's root.
+	ReasonID string `json:"reason_id,omitempty"`
+	// Thread is, for a thread reason, the thread's earlier messages from the
+	// archive, oldest first: its first message, then at most BotThreadMax of
+	// the latest before this one. It lets the reader judge who the message is
+	// meant for. Absent when the archive has none.
+	Thread []BotThreadMessage `json:"thread,omitempty"`
 	// Parent is the message this one replies to, from the archive (read from
 	// the platform when the archive lacked it), so the agent sees what is
 	// being replied to. Absent when it could not be found.
@@ -74,6 +90,35 @@ type BotInboxParent struct {
 	Truncated bool   `json:"truncated,omitempty"`
 	TS        string `json:"ts,omitempty"`
 }
+
+// Reasons a message is in the bot inbox (BotInboxItem.Reason).
+const (
+	ReasonDM          = "dm"
+	ReasonMention     = "mention"
+	ReasonThreadReply = "thread_reply"
+	ReasonThreadRoot  = "thread_root"
+)
+
+// BotThreadMessage is an earlier message of a bot inbox message's thread.
+type BotThreadMessage struct {
+	ID         string `json:"id"`
+	SenderID   string `json:"sender_id,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	// FromApp is set when an app (a bot, such as this bot's own app), not a
+	// person, sent it. One app may be used by more than one program.
+	FromApp bool `json:"from_app,omitempty"`
+	// Text is the stored text, mentions as "@Name", cut at BotThreadTextMax.
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated,omitempty"`
+	TS        string `json:"ts,omitempty"`
+}
+
+// BotThreadMax bounds the messages of BotInboxItem.Thread besides the first;
+// BotThreadTextMax bounds the text of each, in bytes.
+const (
+	BotThreadMax     = 30
+	BotThreadTextMax = 2000
+)
 
 // BotParentTextMax bounds BotInboxParent.Text, in bytes.
 const BotParentTextMax = 48000
