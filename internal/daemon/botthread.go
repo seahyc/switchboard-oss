@@ -85,6 +85,7 @@ func (d *Daemon) botThread(ctx context.Context, item connectors.BotInboxItem, na
 	if root != nil {
 		kept = append([]event.Message{*root}, kept...)
 	}
+	botID := d.botUserID(ctx, item.Platform)
 	out := make([]connectors.BotThreadMessage, 0, len(kept))
 	for _, m := range kept {
 		text, cut := cutText(m.Text, connectors.BotThreadTextMax)
@@ -92,7 +93,7 @@ func (d *Daemon) botThread(ctx context.Context, item connectors.BotInboxItem, na
 			ID:         m.ID,
 			SenderID:   m.Sender.PlatformUserID,
 			SenderName: d.threadSenderName(ctx, m, names),
-			FromApp:    sentByApp(m),
+			FromApp:    sentByApp(m, botID),
 			Text:       text,
 			Truncated:  cut,
 		}
@@ -105,15 +106,33 @@ func (d *Daemon) botThread(ctx context.Context, item connectors.BotInboxItem, na
 }
 
 // sentByApp: a Lark app's (bot's) messages carry the app id ("cli_…") as their
-// sender.
-func sentByApp(m event.Message) bool {
-	return m.Platform == event.PlatformLark && strings.HasPrefix(m.Sender.PlatformUserID, "cli_")
+// sender when listed from Lark, and the bot's own user id when Switchboard
+// archived its own bot send.
+func sentByApp(m event.Message, botID string) bool {
+	if m.Platform != event.PlatformLark {
+		return false
+	}
+	id := m.Sender.PlatformUserID
+	return strings.HasPrefix(id, "cli_") || (botID != "" && id == botID)
+}
+
+// botUserID is the platform bot's own user id, or "" when unknown.
+func (d *Daemon) botUserID(ctx context.Context, platform string) string {
+	bm, err := d.botOf(platform)
+	if err != nil {
+		return ""
+	}
+	id, err := bm.BotIdentity(ctx)
+	if err != nil {
+		return ""
+	}
+	return id.ID
 }
 
 // threadSenderName is the stored sender name, or the Lark directory's, looked
 // up once per sender in one inbox read.
 func (d *Daemon) threadSenderName(ctx context.Context, m event.Message, names map[string]string) string {
-	if m.Sender.DisplayName != "" || m.Sender.PlatformUserID == "" || m.Platform != event.PlatformLark || sentByApp(m) {
+	if m.Sender.DisplayName != "" || m.Sender.PlatformUserID == "" || m.Platform != event.PlatformLark || sentByApp(m, "") {
 		return m.Sender.DisplayName
 	}
 	id := m.Sender.PlatformUserID
