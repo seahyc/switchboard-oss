@@ -103,7 +103,7 @@ func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV
 		// messages still are.
 		c.log.Warn("lark bot identity unknown; group mentions are not recognised", "err", err)
 	}
-	inThread := func(ids []string) bool { return c.botInThread(ctx, bot.ID, ids) }
+	inThread := func(ids []string) (string, bool) { return c.botInThread(ctx, bot.ID, ids) }
 	if item, ok := botInboxItemIn(ev, bot.ID, bot.Name, inThread); ok {
 		useForwardedText(&item, archivedText)
 		c.nameBotInboxItem(ctx, &item)
@@ -121,12 +121,13 @@ func useForwardedText(item *connectors.BotInboxItem, text string) {
 // botThreadCacheMax bounds the remembered answers of botInThread.
 const botThreadCacheMax = 2000
 
-// botInThread reports whether any of the given messages (a reply's parent and
-// its thread's root) was sent by this app's bot or mentions it: a reply there
-// continues a conversation with the bot, so it addresses the bot without a new
-// @mention. Looked up as the bot (a member of the chat) and cached; a failed
-// lookup counts as no, so the reply waits for a mention as before.
-func (c *Connector) botInThread(ctx context.Context, botID string, ids []string) bool {
+// botInThread reports the first of the given messages (a reply's parent and
+// its thread's root) that was sent by this app's bot or mentions it: a reply
+// there may continue a conversation with the bot, so it reaches the bot inbox
+// without a new @mention, marked with a thread reason for the reader to judge.
+// Looked up as the bot (a member of the chat) and cached; a failed lookup
+// counts as no, so the reply waits for a mention as before.
+func (c *Connector) botInThread(ctx context.Context, botID string, ids []string) (string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, botNameTimeout)
 	defer cancel()
 	for _, id := range ids {
@@ -150,10 +151,10 @@ func (c *Connector) botInThread(ctx context.Context, botID string, ids []string)
 			c.mu.Unlock()
 		}
 		if known {
-			return true
+			return id, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // messageAddressesBot: the message was sent by the app (its bot) or mentions
@@ -227,9 +228,11 @@ func botInboxItem(ev *larkim.P2MessageReceiveV1, botID, botName string) (connect
 }
 
 // botInboxItemIn is botInboxItem where a group reply without a mention also
-// addresses the bot when inThread says its parent or thread root belongs to a
-// conversation with the bot (sent by it, or mentioning it).
-func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThread func(ids []string) bool) (connectors.BotInboxItem, bool) {
+// reaches the inbox when inThread names its parent or thread root as part of a
+// conversation with the bot (sent by its app, or mentioning it). Its reason
+// is ReasonThreadReply for the parent, ReasonThreadRoot for the root (also
+// when the parent is the root: a reply posted in the thread).
+func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThread func(ids []string) (string, bool)) (connectors.BotInboxItem, bool) {
 	if ev == nil || ev.Event == nil || ev.Event.Message == nil || ev.Event.Sender == nil {
 		return connectors.BotInboxItem{}, false
 	}
@@ -239,11 +242,14 @@ func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThre
 	}
 	msg := ev.Event.Message
 	chatType := chatTypeFor(deref(msg.ChatType))
-	mentioned, via := false, ""
+	mentioned, via, reason, reasonID := false, "", connectors.ReasonDM, ""
 	for _, m := range msg.Mentions {
 		if m != nil && m.Id != nil && botID != "" && deref(m.Id.OpenId) == botID {
 			mentioned = true
 		}
+	}
+	if chatType != event.ChatDM && mentioned {
+		reason = connectors.ReasonMention
 	}
 	if chatType != event.ChatDM && !mentioned {
 		var ids []string
@@ -252,10 +258,17 @@ func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThre
 				ids = append(ids, id)
 			}
 		}
-		if botID == "" || len(ids) == 0 || inThread == nil || !inThread(ids) {
+		if botID == "" || len(ids) == 0 || inThread == nil {
 			return connectors.BotInboxItem{}, false
 		}
-		via = "thread"
+		found, ok := inThread(ids)
+		if !ok {
+			return connectors.BotInboxItem{}, false
+		}
+		via, reasonID, reason = "thread", canonMsgID(found), connectors.ReasonThreadReply
+		if found == deref(msg.RootId) {
+			reason = connectors.ReasonThreadRoot
+		}
 	}
 	msgType := deref(msg.MessageType)
 	parsed := parseContent(msgType, deref(msg.Content))
@@ -270,6 +283,8 @@ func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThre
 		Text:     readableText(parsed.Text, msg.Mentions, botID, botName),
 		TS:       parseMillis(deref(msg.CreateTime)).Format(time.RFC3339),
 		Via:      via,
+		Reason:   reason,
+		ReasonID: reasonID,
 	}
 	if root := deref(msg.RootId); root != "" {
 		item.RootID = canonMsgID(root)
