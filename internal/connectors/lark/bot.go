@@ -88,7 +88,9 @@ func parseBotInfo(body []byte) (connectors.BotIdentity, error) {
 }
 
 // toBotInbox passes a live message to the bot inbox when it addresses the bot.
-func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV1) {
+// archivedText is the message's stored text, which replaces the item's text
+// for a merge_forward (whose own content is only a placeholder).
+func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV1, archivedText string) {
 	c.mu.Lock()
 	sink := c.botInbox
 	c.mu.Unlock()
@@ -103,8 +105,16 @@ func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV
 	}
 	inThread := func(ids []string) bool { return c.botInThread(ctx, bot.ID, ids) }
 	if item, ok := botInboxItemIn(ev, bot.ID, bot.Name, inThread); ok {
+		useForwardedText(&item, archivedText)
 		c.nameBotInboxItem(ctx, &item)
 		sink(ctx, item)
+	}
+}
+
+// useForwardedText puts a merge_forward's rendered transcript in its inbox item.
+func useForwardedText(item *connectors.BotInboxItem, text string) {
+	if item.MsgType == msgTypeMergeForward && strings.TrimSpace(text) != "" {
+		item.Text = text
 	}
 }
 

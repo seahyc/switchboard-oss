@@ -21,7 +21,7 @@ type parsedContent struct {
 // interactive, share_chat, share_user, system, location, todo, calendar ...
 func kindForMsgType(msgType string) string {
 	switch msgType {
-	case "text", "post":
+	case "text", "post", msgTypeMergeForward:
 		return event.KindText
 	case "image", "file", "audio", "media", "video":
 		return event.KindMedia
@@ -142,6 +142,11 @@ func parseContent(msgType, content string) parsedContent {
 		}
 		_ = json.Unmarshal([]byte(content), &c)
 		return parsedContent{Text: "[shared user " + c.UserID + "]"}
+
+	case msgTypeMergeForward:
+		// The content is only Lark's placeholder; the connector reads the
+		// forwarded messages and replaces this (mergeforward.go).
+		return parsedContent{Text: mergeForwardPlaceholder}
 
 	default:
 		return parsedContent{}

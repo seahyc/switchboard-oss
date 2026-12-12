@@ -31,6 +31,7 @@ func (c *Connector) BotInboxItemFromArchive(ctx context.Context, m event.Message
 	if !ok {
 		return connectors.BotInboxItem{}, false
 	}
+	useForwardedText(&item, m.Text)
 	c.nameBotInboxItem(ctx, &item)
 	return item, true
 }

@@ -51,6 +51,8 @@ import (
 // Daemon owns the running system.
 type Daemon struct {
 	watch *watch.Service // nil unless Config.Watch
+	// heal reads missing reply parents from the platform (parentheal.go).
+	heal  *parentHealer
 	store *store.Store
 	pipe  *pipeline.Pipeline
 	hub   *api.Hub
@@ -314,6 +316,8 @@ func New(cfg Config) (*Daemon, error) {
 		sinks = append(sinks, pipeline.WithSink(honchoHS))
 		logger.Info("honcho user-model ingestion ENABLED (narrow: WA DMs + inner-tier)")
 	}
+	heal := newParentHealer(logger)
+	sinks = append(sinks, pipeline.WithSink(heal))
 	pipe := pipeline.New(st, sinks...)
 	go func() {
 		// Learn the user's ids from their past messages and repair mentions_self
@@ -345,6 +349,19 @@ func New(cfg Config) (*Daemon, error) {
 		matchEnabled:   cfg.EnableMatcher,
 		matchInterval:  cfg.MatchInterval,
 		version:        cfg.Version,
+		heal:           heal,
+	}
+	heal.has = func(ctx context.Context, id string) (bool, error) {
+		_, found, err := st.MessageByID(ctx, id)
+		return found, err
+	}
+	heal.fetcher = func(platform string) connectors.MessageFetcher {
+		f, _ := d.connectors[platform].(connectors.MessageFetcher)
+		return f
+	}
+	heal.ingest = func(ctx context.Context, m event.Message) error {
+		_, err := d.pipe.Ingest(ctx, m)
+		return err
 	}
 	if cfg.Extract != nil && mediaMgr != nil {
 		ec := *cfg.Extract
@@ -1970,6 +1987,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 		defer close(pipeDone)
 		_ = d.pipe.Run(ctx, d.events)
 	}()
+	go d.heal.run(ctx)
 
 	// Drive auth (writing QR PNGs to disk as needed) then start each connector's
 	// live stream into the shared channel. connWG tracks the connector goroutines so
