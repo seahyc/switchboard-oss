@@ -35,7 +35,7 @@ connection), then publish a version:
 | `drive.file.edit_v1` | `edited` | who edited |
 | `drive.file.title_updated_v1` | `title_changed` | the new title |
 | `drive.file.permission_member_added_v1` | `member_added` | who was added |
-| `drive.notice.comment_add_v1` | `comment` | the comment's text, its quote, whether it mentions the bot |
+| `drive.notice.comment_add_v1` | `comment` | the comment's text, its quote, whether it mentions the bot; on a Base record, its `table_id`, `record_id` and a record link |
 
 A file is a chat `larkdocs:<file token>` (chat type `doc`); the account is
 `larkdocs:<app id>`. Changes the bot itself makes are `is_self`.

@@ -54,8 +54,8 @@ func (f *fakeLark) Call(_ context.Context, method, path string, query map[string
 		return json.RawMessage(`{"items":[{"table_id":"` + table + `","name":"Work items"}]}`), nil
 	case strings.Contains(path, "/records/"):
 		return json.RawMessage(`{"record":{"fields":{"Title":"Staging database runs on its own","Status":"Verification","Why":[{"type":"text","text":"staging read production"}],"Last verified":1797240000000}}}`), nil
-	case strings.Contains(path, "/comments/"):
-		return json.RawMessage(`{"quote":"record","reply_list":{"replies":[{"reply_id":"r1","content":{"elements":[{"type":"person","person":{"user_id":"ou_bot"}},{"type":"text_run","text_run":{"text":" please verify this"}}]}}]}}`), nil
+	case strings.HasSuffix(path, "/comments/batch_query"):
+		return json.RawMessage(`{"items":[{"comment_id":"c1","quote":"record","reply_list":{"replies":[{"reply_id":"r1","content":{"elements":[{"type":"person","person":{"user_id":"ou_bot"}},{"type":"text_run","text_run":{"text":" please verify this"}}]},"extra":{"notify_extra":{"record":"recItem1","table":"` + table + `","view":"vewX"}}}]}}]}`), nil
 	case path == "/open-apis/wiki/v2/spaces/get_node":
 		return json.RawMessage(`{"node":{"obj_token":"` + base + `","obj_type":"bitable"}}`), nil
 	}
@@ -217,6 +217,11 @@ func TestCommentMentionFollowsTheFile(t *testing.T) {
 	msgs := drain(t, c)
 	if len(msgs) != 1 || msgs[0].Kind != event.KindText || !strings.Contains(msgs[0].Text, "@Team Assistant please verify this") {
 		t.Fatalf("comment: %+v", msgs)
+	}
+	var raw Raw
+	_ = json.Unmarshal(msgs[0].Raw, &raw)
+	if raw.RecordID != "recItem1" || raw.TableID != table || !strings.Contains(raw.URL, "record=recItem1") {
+		t.Fatalf("comment anchor: %+v", raw)
 	}
 	msgs = drain(t, c) // the follow it asked for
 	if len(msgs) != 1 || c.Follows()[base].Status != "on" {
