@@ -37,6 +37,10 @@ connection), then publish a version:
 | `drive.file.permission_member_added_v1` | `member_added` | who was added |
 | `drive.notice.comment_add_v1` | `comment` | the comment's text, its quote, whether it mentions the bot; on a Base record, its `table_id`, `record_id` and a record link |
 
+People in a comment's text, and the operator of every event, are named, not
+shown as open_ids; a mention of the bot reads as the app's name (`bot/v3/info`),
+since contacts do not know apps.
+
 A file is a chat `larkdocs:<file token>` (chat type `doc`); the account is
 `larkdocs:<app id>`. Changes the bot itself makes are `is_self`.
 

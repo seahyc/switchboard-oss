@@ -436,6 +436,10 @@ func main() {
 						id, _ := lk.BotIdentity(ctx)
 						return id.ID
 					},
+					BotName: func(ctx context.Context) string {
+						id, _ := lk.BotIdentity(ctx)
+						return id.Name
+					},
 					Name: func(ctx context.Context, openID string) string {
 						ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 						defer cancel()
