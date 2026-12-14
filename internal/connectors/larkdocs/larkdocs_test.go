@@ -3,6 +3,7 @@ package larkdocs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -242,5 +243,22 @@ func TestStateSurvivesRestart(t *testing.T) {
 	c2, err := New(cfg)
 	if err != nil || c2.Follows()[base].Status != "on" {
 		t.Fatalf("restart: %v %+v", err, c2.Follows())
+	}
+}
+
+func TestUnstoredEventsAreSentAgain(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	c.Event(EventRecordChanged, recordEvent("ev9"))
+	out := make(chan event.Message, 10)
+	go func() {
+		m := <-out
+		m.Stored(errors.New("disk full"))
+	}()
+	if err := c.Tick(context.Background(), out); err == nil {
+		t.Fatal("want the storing error")
+	}
+	msgs := drain(t, c)
+	if len(msgs) != 1 || msgs[0].ID != "larkdocs:ev9:"+rec {
+		t.Fatalf("retry: %+v", msgs)
 	}
 }

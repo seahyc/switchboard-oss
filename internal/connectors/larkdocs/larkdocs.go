@@ -156,6 +156,7 @@ type Connector struct {
 	queue     []queued
 	follows   []followReq
 	tables    map[string]tableInfo // "<base>/<table>"
+	unstored  []event.Message      // messages that failed to store, tried again next tick (StoreRetry)
 	retry     connectors.StoreRetry
 	connected bool
 	lastErr   error
@@ -337,7 +338,10 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 	}
 	c.mu.Unlock()
 
-	var msgs []event.Message
+	c.mu.Lock()
+	msgs := c.unstored
+	c.unstored = nil
+	c.mu.Unlock()
 	if len(reqs) > maxFollowsPerTick {
 		c.mu.Lock()
 		c.follows = append(c.follows, reqs[maxFollowsPerTick:]...)
@@ -358,7 +362,15 @@ func (c *Connector) Tick(ctx context.Context, out chan<- event.Message) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	return c.retry.Settle(c.log, "larkdocs", fmt.Sprintf("tick@%d", now.UnixNano()), connectors.EmitStored(ctx, out, msgs))
+	// Lark does not send these events again, so messages that failed to store are kept and sent again next tick,
+	// until StoreRetry gives them up (a constraint error would otherwise hold them forever).
+	err := c.retry.Settle(c.log, "larkdocs", msgs[0].ID, connectors.EmitStored(ctx, out, msgs))
+	if err != nil {
+		c.mu.Lock()
+		c.unstored = append(msgs, c.unstored...)
+		c.mu.Unlock()
+	}
+	return err
 }
 
 // follow subscribes to one file's events and returns the event that says so,
