@@ -201,3 +201,53 @@ func TestScopedLiveStreamFilters(t *testing.T) {
 	}
 	t.Fatal("no event received")
 }
+
+func TestNamedReaderReadsAsTheReadCredential(t *testing.T) {
+	no := false
+	all := store.Scope{Accounts: []string{"*"}}
+	f := newFeedServer(t, Policy{AdminToken: "admin", ReadToken: "reader", Subscribers: []Subscriber{
+		{Name: "bot-read", TokenSHA256: hashOf("bot-read-token"), Owner: true, Watch: &no, Reader: true, Scope: all},
+	}})
+	code, body := f.do(http.MethodGet, "/capabilities", "bot-read-token", "")
+	if code != 200 || !strings.Contains(body, `"role":"read"`) || !strings.Contains(body, `"subscriber":"bot-read"`) {
+		t.Fatalf("capabilities = %d %s", code, body)
+	}
+	// Every read answers as it does for the read credential, query-sql included.
+	for _, req := range [][2]string{{http.MethodGet, "/chats"}, {http.MethodGet, "/coverage"}, {http.MethodGet, "/people/core_network"},
+		{http.MethodGet, "/search?q=plan"}, {http.MethodPost, "/query-sql"}} {
+		want, _ := f.do(req[0], req[1], "reader", `{"sql":"select 1"}`)
+		if got, _ := f.do(req[0], req[1], "bot-read-token", `{"sql":"select 1"}`); got != want || got == http.StatusForbidden || got == http.StatusUnauthorized {
+			t.Errorf("%s %s = %d, read credential %d", req[0], req[1], got, want)
+		}
+	}
+	// It never acts, and the bot endpoints are not its.
+	for _, path := range []string{"/send", "/react", "/backfill", "/bot/send", "/accounts/lark:bot/send", "/watch/watchers"} {
+		if code, _ := f.do(http.MethodPost, path, "bot-read-token", `{}`); code != http.StatusForbidden {
+			t.Errorf("POST %s = %d, want 403", path, code)
+		}
+	}
+	for _, path := range []string{"/bot/inbox?after=0", "/auth/status"} {
+		if code, _ := f.do(http.MethodGet, path, "bot-read-token", ""); code != http.StatusForbidden {
+			t.Errorf("GET %s = %d, want 403", path, code)
+		}
+	}
+}
+
+func TestParseReaderSubscribers(t *testing.T) {
+	h := hashOf("r")
+	good := `{"subscribers":[{"name":"bot-read","owner":true,"reader":true,"watch":false,"token_sha256":"` + h + `","scope":{"accounts":["*"]}}]}`
+	if subs, err := ParseSubscribers([]byte(good)); err != nil || !subs[0].Reader {
+		t.Fatalf("good = %+v %v", subs, err)
+	}
+	for name, bad := range map[string]string{
+		"not the owner's": `{"subscribers":[{"name":"r","reader":true,"watch":false,"token_sha256":"` + h + `","scope":{"accounts":["*"]}}]}`,
+		"narrow scope":    `{"subscribers":[{"name":"r","owner":true,"reader":true,"watch":false,"token_sha256":"` + h + `","scope":{"accounts":["gmail:*"]}}]}`,
+		"excludes":        `{"subscribers":[{"name":"r","owner":true,"reader":true,"watch":false,"token_sha256":"` + h + `","scope":{"accounts":["*"],"exclude_chats":["x:y"]}}]}`,
+		"watches":         `{"subscribers":[{"name":"r","owner":true,"reader":true,"token_sha256":"` + h + `","scope":{"accounts":["*"]}}]}`,
+		"sends":           `{"subscribers":[{"name":"r","owner":true,"reader":true,"watch":false,"send_as":["lark:ou_1"],"token_sha256":"` + h + `","scope":{"accounts":["*"]}}]}`,
+	} {
+		if _, err := ParseSubscribers([]byte(bad)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

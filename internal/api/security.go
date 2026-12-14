@@ -150,8 +150,11 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		admin := tokenEqual(credential, policy.AdminToken)
 		botCred := !admin && tokenEqual(credential, policy.BotToken)
 		reader := admin || tokenEqual(credential, policy.ReadToken)
+		readerName := RoleRead // a named reader (Subscriber.Reader) reads as the read credential, under its own name
 		if !(reader || botCred) && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			if sub, ok := matchSubscriber(credential, policy.Subscribers); ok {
+			if sub, ok := matchSubscriber(credential, policy.Subscribers); ok && sub.Reader {
+				reader, readerName = true, sub.Name
+			} else if ok {
 				h := next
 				if !policy.ShowSensitiveToReaders {
 					h = redacted(next) // a subscriber is a reader too
@@ -166,12 +169,20 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/capabilities" {
 			caps := Capabilities{Role: RoleRead}
+			if readerName != RoleRead {
+				caps.Subscriber = readerName
+			}
 			if admin {
 				caps = Capabilities{Role: RoleAdmin, Outbound: policy.AllowOutbound}
 			} else if botCred {
 				caps = Capabilities{Role: RoleBot}
 			}
 			writeJSON(w, caps)
+			return
+		}
+		if bot, _ := botPath(r); bot && readerName != RoleRead {
+			// The bot endpoints are the bot's; a named reader is a client's view of the archive.
+			http.Error(w, "a named reader reaches only the archive's read endpoints", http.StatusForbidden)
 			return
 		}
 		if bot, acts := botPath(r); bot || botCred {
@@ -194,11 +205,15 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		name := RoleRead
+		name := readerName
 		if admin {
 			name = RoleAdmin
 		}
-		r = r.WithContext(withPrincipal(r.Context(), principal{Name: name}))
+		ctx := withPrincipal(r.Context(), principal{Name: name})
+		if !admin && name != RoleRead {
+			ctx = withSendAs(ctx, []string{}) // a named reader sends as nothing
+		}
+		r = r.WithContext(ctx)
 		if outbound && policy.Outbound != nil {
 			recipient, err := outboundRecipient(r)
 			if err != nil {

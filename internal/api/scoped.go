@@ -50,6 +50,14 @@ type Subscriber struct {
 	// credential may read (owner_only.audiences): a spouse's lane reading the
 	// owner's personal mailbox, say. Each must be defined in the file.
 	Audiences []string `json:"audiences,omitempty"`
+	// Reader makes this a named read credential: it reads exactly what the
+	// read credential reads (every read endpoint, query-sql included, with the
+	// same redaction), but under its own name, so each reader can be given
+	// out, audited and revoked on its own. It replaces handing the one shared
+	// read credential to several clients. Only an owner credential whose
+	// scope is every account may be a reader; it may not send, use watchers,
+	// spend a budget or carry audiences.
+	Reader bool `json:"reader,omitempty"`
 }
 
 // watchAllowed reports whether the subscriber may use watchers and models.
@@ -125,6 +133,17 @@ func ParseSubscribersFile(b []byte) (SubscribersFile, error) {
 		names[s.Name], hashes[f.Subscribers[i].TokenSHA256] = true, true
 		if err := s.Scope.Validate(); err != nil {
 			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
+		}
+		if s.Reader {
+			sc := s.Scope
+			all := len(sc.Accounts) == 1 && sc.Accounts[0] == "*" && len(sc.Platforms) == 0 && len(sc.Chats) == 0 &&
+				len(sc.ExcludeChats) == 0 && len(sc.ExcludeAccounts) == 0 && len(sc.ExcludeDMAccounts) == 0
+			switch {
+			case !s.Owner || !all:
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: a reader reads everything: it must be the owner's, with scope accounts [\"*\"] and nothing else", i, s.Name)
+			case len(s.SendAs) > 0 || len(s.Audiences) > 0 || s.Budget != nil || len(s.ContextFiles) > 0 || s.watchAllowed():
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: a reader only reads: no send_as, audiences, budget or context_files, and watch false", i, s.Name)
+			}
 		}
 		if s.Owner && len(s.Audiences) > 0 {
 			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: audiences is for credentials that are not the owner's", i, s.Name)
