@@ -95,6 +95,9 @@ type Config struct {
 	StatePath string // default ~/.switchboard/larkdocs-state.json
 	// BotOpenID returns the bot's open_id (changes it makes are its own).
 	BotOpenID func(context.Context) string
+	// BotName returns the bot's own name (the app's name), so a mention of the
+	// bot reads as its name rather than its open_id. Optional.
+	BotName func(context.Context) string
 	// Name returns a person's name for an open_id ("" when unknown).
 	Name func(context.Context, string) string
 	// WebHost is the tenant's web host for links, e.g. "example.larksuite.com"

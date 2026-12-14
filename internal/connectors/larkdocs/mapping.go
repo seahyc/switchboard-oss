@@ -165,9 +165,7 @@ func (c *Connector) toMessages(ctx context.Context, q queued) []event.Message {
 	f := c.fileInfo(ctx, ev.FileToken, ev.FileType)
 	base := Raw{EventType: typ, FileToken: ev.FileToken, FileType: ev.FileType, Title: f.Title, URL: f.URL,
 		Operator: ev.OperatorID.OpenID, Event: append(json.RawMessage(nil), inner...)}
-	if base.Operator != "" && c.cfg.Name != nil {
-		base.OperatorName = c.cfg.Name(ctx, base.Operator)
-	}
+	base.OperatorName = c.name(ctx, base.Operator)
 	id := event.PlatformLarkDocs + ":" + env.Header.EventID
 	switch typ {
 	case EventRecordChanged:
@@ -210,10 +208,8 @@ func (c *Connector) toMessages(ctx context.Context, q queued) []event.Message {
 		for _, u := range ev.UserList {
 			base.Members = append(base.Members, u.OpenID)
 			n := u.OpenID
-			if c.cfg.Name != nil {
-				if nm := c.cfg.Name(ctx, u.OpenID); nm != "" {
-					n = nm
-				}
+			if nm := c.name(ctx, u.OpenID); nm != "" {
+				n = nm
 			}
 			names = append(names, n)
 		}
@@ -351,9 +347,7 @@ func (c *Connector) message(id string, at time.Time, r Raw, head string, lines [
 
 func (c *Connector) followMessage(ctx context.Context, token string, f Follow, via string, at time.Time) event.Message {
 	r := Raw{Type: "follow", FileToken: token, FileType: f.Type, Title: f.Title, URL: f.URL, Follow: f.Status, Via: f.Via, Error: f.Error, Operator: f.By}
-	if r.Operator != "" && c.cfg.Name != nil {
-		r.OperatorName = c.cfg.Name(ctx, r.Operator)
-	}
+	r.OperatorName = c.name(ctx, r.Operator)
 	what := c.where(r)
 	var head string
 	switch f.Status {
@@ -480,10 +474,8 @@ func (c *Connector) commentText(ctx context.Context, token, typ, commentID, repl
 			b.WriteString(e.DocsLink.URL)
 		case e.Person != nil:
 			n := e.Person.UserID
-			if c.cfg.Name != nil {
-				if nm := c.cfg.Name(ctx, n); nm != "" {
-					n = nm
-				}
+			if nm := c.name(ctx, n); nm != "" {
+				n = nm
 			}
 			b.WriteString("@" + n)
 		}
@@ -494,6 +486,23 @@ func (c *Connector) commentText(ctx context.Context, token, typ, commentID, repl
 		out.table = ""
 	}
 	return out
+}
+
+// name is the display name for an open_id: the bot's own name for the bot
+// (contacts do not know apps), else the person's name; "" when unknown.
+func (c *Connector) name(ctx context.Context, openID string) string {
+	if openID == "" {
+		return ""
+	}
+	if c.cfg.BotOpenID != nil && c.cfg.BotName != nil && openID == c.cfg.BotOpenID(ctx) {
+		if n := c.cfg.BotName(ctx); n != "" {
+			return n
+		}
+	}
+	if c.cfg.Name != nil {
+		return c.cfg.Name(ctx, openID)
+	}
+	return ""
 }
 
 func (c *Connector) who(r Raw) string {
@@ -559,7 +568,18 @@ func fieldValue(s string, f fieldInfo) string {
 	}
 	var v json.RawMessage
 	if json.Unmarshal([]byte(s), &v) != nil {
-		return s
+		// Not JSON: Lark sends a single select as the bare option id ("optAbC123").
+		// A multi select comes as comma-separated ids.
+		ids := strings.Split(s, ",")
+		names := make([]string, 0, len(ids))
+		for _, id := range ids {
+			n, ok := f.options[strings.TrimSpace(id)]
+			if !ok {
+				return s
+			}
+			names = append(names, n)
+		}
+		return strings.Join(names, ", ")
 	}
 	return flatten(v, f.options)
 }

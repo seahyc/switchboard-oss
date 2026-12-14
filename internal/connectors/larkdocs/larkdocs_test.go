@@ -76,9 +76,11 @@ func (f *fakeLark) count(suffix string, asUser bool) int {
 
 func newConn(t *testing.T, api Caller) *Connector {
 	t.Helper()
-	names := map[string]string{"ou_ann": "Ann Lee", "ou_bot": "Team Assistant"}
+	// Contacts know people, not the app's bot: its name comes from BotName (bot/v3/info), as in the daemon.
+	names := map[string]string{"ou_ann": "Ann Lee"}
 	c, err := New(Config{API: api, AppID: "cli_app", StatePath: filepath.Join(t.TempDir(), "s.json"),
 		BotOpenID: func(context.Context) string { return "ou_bot" },
+		BotName:   func(context.Context) string { return "Team Assistant" },
 		Name:      func(_ context.Context, id string) string { return names[id] },
 		Now:       func() time.Time { return time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC) }})
 	if err != nil {
@@ -145,7 +147,9 @@ func TestFollowFallsBackToUserThenSaysWhenRefused(t *testing.T) {
 	}
 }
 
-func recordEvent(eventID string) []byte {
+func recordEvent(eventID string) []byte { return recordEventValues(eventID, `"optA"`, `"optB"`) }
+
+func recordEventValues(eventID, before, after string) []byte {
 	ev := map[string]any{
 		"schema": "2.0",
 		"header": map[string]any{"event_id": eventID, "event_type": EventRecordChanged, "create_time": "1797241000000"},
@@ -154,8 +158,8 @@ func recordEvent(eventID string) []byte {
 			"operator_id": map[string]any{"open_id": "ou_ann"},
 			"action_list": []any{map[string]any{
 				"record_id": rec, "action": "record_edited",
-				"before_value": []any{map[string]any{"field_id": "fldStatus", "field_value": `"optA"`}},
-				"after_value":  []any{map[string]any{"field_id": "fldStatus", "field_value": `"optB"`}},
+				"before_value": []any{map[string]any{"field_id": "fldStatus", "field_value": before}},
+				"after_value":  []any{map[string]any{"field_id": "fldStatus", "field_value": after}},
 			}},
 		},
 	}
@@ -195,6 +199,28 @@ func TestRecordChangedNamesFieldsAndOptions(t *testing.T) {
 	}
 }
 
+// Live Lark events carry a single select as the bare option id, not JSON (14 Dec 2026: "Status: optlWZZuq1 →
+// optduIcXk8" reached the archive, so a watcher on .to == "Verification" never fired).
+func TestRecordChangedNamesBareOptionIDs(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	c.Event(EventRecordChanged, recordEventValues("ev9", "optA", "optB"))
+	msgs := drain(t, c)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Text, "Status: In progress → Verification") {
+		t.Fatalf("messages: %+v", msgs)
+	}
+	var raw Raw
+	_ = json.Unmarshal(msgs[0].Raw, &raw)
+	if len(raw.Changes) != 1 || raw.Changes[0].From != "In progress" || raw.Changes[0].To != "Verification" {
+		t.Fatalf("changes: %+v", raw.Changes)
+	}
+	if got := fieldValue("optA,optB", fieldInfo{options: map[string]string{"optA": "A", "optB": "B"}}); got != "A, B" {
+		t.Fatalf("multi select: %q", got)
+	}
+	if got := fieldValue("plain words", fieldInfo{options: map[string]string{"optA": "A"}}); got != "plain words" {
+		t.Fatalf("plain text: %q", got)
+	}
+}
+
 func TestBotsOwnEditIsSelf(t *testing.T) {
 	c := newConn(t, &fakeLark{})
 	body := strings.Replace(string(recordEvent("ev2")), "ou_ann", "ou_bot", 1)
@@ -215,7 +241,8 @@ func TestCommentMentionFollowsTheFile(t *testing.T) {
 	})
 	c.Event(EventCommentNotice, body)
 	msgs := drain(t, c)
-	if len(msgs) != 1 || msgs[0].Kind != event.KindText || !strings.Contains(msgs[0].Text, "@Team Assistant please verify this") {
+	if len(msgs) != 1 || msgs[0].Kind != event.KindText || !strings.Contains(msgs[0].Text, "@Team Assistant please verify this") ||
+		strings.Contains(msgs[0].Text, "ou_bot") {
 		t.Fatalf("comment: %+v", msgs)
 	}
 	var raw Raw
