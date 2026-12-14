@@ -10,6 +10,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -29,6 +31,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/granola"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
+	"github.com/seahyc/switchboard-oss/internal/connectors/larkdocs"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larkmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/larktask"
 	"github.com/seahyc/switchboard-oss/internal/connectors/meta"
@@ -106,6 +109,8 @@ func main() {
 		larkTaskLists    = flag.String("larktask-tasklists", "", "comma-separated Lark tasklist guids whose tasks are archived (Lark Tasks connector; shares the Lark connector's user session)")
 		larkTaskMine     = flag.Bool("larktask-my-tasks", false, "archive the Lark user's own open tasks, including ones colleagues assign (Lark Tasks connector)")
 		larkTaskAgent    = flag.Bool("larktask-agent", false, "the Lark app's bot is a task agent: archive the tasks assigned to the app, and Lark's task agent events for them from the app's connection (Lark Tasks connector; the bot works on them with POST /bot/task)")
+		larkDocsOn       = flag.Bool("lark-docs", false, "archive what happens in the Lark documents and Bases the Lark app's bot follows (record changes, edits, comments that mention it); the bot follows a file when it is shared with it or sent its link (Lark documents connector; enable the drive events in the app's console)")
+		larkDocsState    = flag.String("lark-docs-state", "", "Lark documents state file, the files followed (default: ~/.switchboard/larkdocs-state.json)")
 		larkTaskState    = flag.String("larktask-state", "", "Lark Tasks state file (default: ~/.switchboard/larktask-state.json)")
 		larkTaskPoll     = flag.Duration("larktask-poll-interval", larktask.DefaultPollInterval, "how often Lark Tasks are asked what changed (one call; at least 5s)")
 		larkTaskComments = flag.Duration("larktask-comment-interval", 0, "how often each open task's comments are listed (default: the poll interval)")
@@ -421,6 +426,34 @@ func main() {
 					logger.Info("registered connector", "platform", "larkmail")
 				}
 			}
+			if *larkDocsOn {
+				lk := lk
+				ld, err := larkdocs.New(larkdocs.Config{
+					API:       larkDocsCaller{lk},
+					AppID:     lk.AppID(),
+					StatePath: *larkDocsState,
+					BotOpenID: func(ctx context.Context) string {
+						id, _ := lk.BotIdentity(ctx)
+						return id.ID
+					},
+					Name: func(ctx context.Context, openID string) string {
+						ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+						defer cancel()
+						if p, ok, err := lk.Enricher().EnrichOne(ctx, openID); err == nil && ok {
+							return p.DisplayName
+						}
+						return ""
+					},
+					Logger: logger,
+				})
+				if err != nil {
+					logger.Error("lark documents connector init failed — skipping", "err", err)
+				} else {
+					d.Register(ld)
+					lk.SetDocEvents(larkdocs.EventTypes, ld.Event, func(text, sender string) { ld.FollowLinks(text, sender) })
+					logger.Info("registered connector", "platform", "larkdocs", "following", len(ld.Follows()))
+				}
+			}
 			if *larkTaskLists != "" || *larkTaskMine || *larkTaskAgent {
 				var agentApps []string
 				if *larkTaskAgent {
@@ -700,4 +733,17 @@ func watchConfig(on bool, keyFile, model string, cost float64, contextDir string
 		return nil
 	}
 	return &daemon.WatchConfig{JevKeyFile: keyFile, JevModel: model, CostPerCall: cost, ContextDir: contextDir}
+}
+
+// larkDocsCaller makes the Lark documents connector's calls through the Lark
+// connector, as the app or as its user.
+type larkDocsCaller struct{ lk *lark.Connector }
+
+func (l larkDocsCaller) Call(ctx context.Context, method, path string, query map[string]string, body any, asUser bool) (json.RawMessage, error) {
+	data, err := l.lk.DocsCall(ctx, method, path, query, body, asUser)
+	var ref *lark.RefusedError
+	if errors.As(err, &ref) {
+		return nil, &larkdocs.Refused{Code: ref.Code, Msg: ref.Msg}
+	}
+	return data, err
 }
