@@ -182,6 +182,20 @@ user's own accounts.
 {"name": "chris", "token_sha256": "…", "scope": {"accounts": ["lark:*"]}, "send_as": ["lark:ou_…"]}
 ```
 
+### Named readers
+
+Handing the one read credential to several clients means none of them can be
+revoked or told apart. A subscriber marked `"reader": true` is a named read
+credential instead: it reads exactly what the read credential reads (every
+read endpoint, `/query-sql` included, with the same redaction), under its own
+name. Only an owner credential whose scope is every account may be a reader,
+and it only reads: no `send_as`, `audiences`, `budget` or `context_files`, and
+`"watch": false`. The bot endpoints are 403 for it.
+
+```json
+{"name": "assistant-read", "owner": true, "reader": true, "watch": false, "token_sha256": "…", "scope": {"accounts": ["*"]}}
+```
+
 Every other endpoint answers 403 for a subscriber, including the core network,
 SQL, coverage, administration, sends as the user and the bot endpoints. It stays 403 until
 that endpoint applies a scope. `/query-sql` stays administrator and read
