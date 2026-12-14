@@ -568,7 +568,18 @@ func fieldValue(s string, f fieldInfo) string {
 	}
 	var v json.RawMessage
 	if json.Unmarshal([]byte(s), &v) != nil {
-		return s
+		// Not JSON: Lark sends a single select as the bare option id ("optAbC123").
+		// A multi select comes as comma-separated ids.
+		ids := strings.Split(s, ",")
+		names := make([]string, 0, len(ids))
+		for _, id := range ids {
+			n, ok := f.options[strings.TrimSpace(id)]
+			if !ok {
+				return s
+			}
+			names = append(names, n)
+		}
+		return strings.Join(names, ", ")
 	}
 	return flatten(v, f.options)
 }

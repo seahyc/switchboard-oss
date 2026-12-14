@@ -147,7 +147,9 @@ func TestFollowFallsBackToUserThenSaysWhenRefused(t *testing.T) {
 	}
 }
 
-func recordEvent(eventID string) []byte {
+func recordEvent(eventID string) []byte { return recordEventValues(eventID, `"optA"`, `"optB"`) }
+
+func recordEventValues(eventID, before, after string) []byte {
 	ev := map[string]any{
 		"schema": "2.0",
 		"header": map[string]any{"event_id": eventID, "event_type": EventRecordChanged, "create_time": "1797241000000"},
@@ -156,8 +158,8 @@ func recordEvent(eventID string) []byte {
 			"operator_id": map[string]any{"open_id": "ou_ann"},
 			"action_list": []any{map[string]any{
 				"record_id": rec, "action": "record_edited",
-				"before_value": []any{map[string]any{"field_id": "fldStatus", "field_value": `"optA"`}},
-				"after_value":  []any{map[string]any{"field_id": "fldStatus", "field_value": `"optB"`}},
+				"before_value": []any{map[string]any{"field_id": "fldStatus", "field_value": before}},
+				"after_value":  []any{map[string]any{"field_id": "fldStatus", "field_value": after}},
 			}},
 		},
 	}
@@ -194,6 +196,28 @@ func TestRecordChangedNamesFieldsAndOptions(t *testing.T) {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("raw lacks %s: %s", want, b)
 		}
+	}
+}
+
+// Live Lark events carry a single select as the bare option id, not JSON (14 Dec 2026: "Status: optlWZZuq1 →
+// optduIcXk8" reached the archive, so a watcher on .to == "Verification" never fired).
+func TestRecordChangedNamesBareOptionIDs(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	c.Event(EventRecordChanged, recordEventValues("ev9", "optA", "optB"))
+	msgs := drain(t, c)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Text, "Status: In progress → Verification") {
+		t.Fatalf("messages: %+v", msgs)
+	}
+	var raw Raw
+	_ = json.Unmarshal(msgs[0].Raw, &raw)
+	if len(raw.Changes) != 1 || raw.Changes[0].From != "In progress" || raw.Changes[0].To != "Verification" {
+		t.Fatalf("changes: %+v", raw.Changes)
+	}
+	if got := fieldValue("optA,optB", fieldInfo{options: map[string]string{"optA": "A", "optB": "B"}}); got != "A, B" {
+		t.Fatalf("multi select: %q", got)
+	}
+	if got := fieldValue("plain words", fieldInfo{options: map[string]string{"optA": "A"}}); got != "plain words" {
+		t.Fatalf("plain text: %q", got)
 	}
 }
 
