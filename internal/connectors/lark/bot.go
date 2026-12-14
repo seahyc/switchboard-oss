@@ -108,6 +108,7 @@ func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV
 		useForwardedText(&item, archivedText)
 		c.nameBotInboxItem(ctx, &item)
 		sink(ctx, item)
+		c.followDocLinks(item.Text, item.SenderID)
 	}
 }
 

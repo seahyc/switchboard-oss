@@ -32,6 +32,9 @@ const (
 	// PlatformGranola is Granola meeting notes: a meeting is a chat, its summary and its
 	// transcript's speaker turns the messages in it.
 	PlatformGranola = "granola"
+	// PlatformLarkDocs is the Lark documents and Bases the Lark app's bot follows: a
+	// file is a chat, its record changes, edits and comments the messages in it.
+	PlatformLarkDocs = "larkdocs"
 )
 
 // Chat types.
@@ -54,6 +57,8 @@ const (
 	ChatContext = "context"
 	// ChatMeeting is a recorded meeting (Granola): its notes and transcript.
 	ChatMeeting = "meeting"
+	// ChatDoc is a document or Base (Lark documents): what happens in it.
+	ChatDoc = "doc"
 )
 
 // Message kinds.

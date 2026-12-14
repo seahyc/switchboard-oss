@@ -1,0 +1,246 @@
+package larkdocs
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/store"
+	"github.com/seahyc/switchboard-oss/internal/watch"
+)
+
+const (
+	base  = "BasTokenExample0000000000a"
+	table = "tblExample000001"
+	rec   = "recExample000001"
+)
+
+type call struct {
+	method, path string
+	query        map[string]string
+	asUser       bool
+}
+
+type fakeLark struct {
+	mu       sync.Mutex
+	calls    []call
+	appRefus bool // the app may not subscribe (it cannot manage the file)
+}
+
+func (f *fakeLark) Call(_ context.Context, method, path string, query map[string]string, _ any, asUser bool) (json.RawMessage, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, call{method, path, query, asUser})
+	f.mu.Unlock()
+	switch {
+	case strings.HasSuffix(path, "/subscribe"):
+		if f.appRefus && !asUser {
+			return nil, &Refused{Code: codeSubscribeForbidden, Msg: "forbidden"}
+		}
+		return json.RawMessage(`{}`), nil
+	case path == "/open-apis/drive/v1/metas/batch_query":
+		return json.RawMessage(`{"metas":[{"title":"Work tracker","url":"https://example.larksuite.com/base/` + base + `"}]}`), nil
+	case strings.HasSuffix(path, "/fields"):
+		return json.RawMessage(`{"items":[
+			{"field_id":"fldTitle","field_name":"Title","type":1},
+			{"field_id":"fldStatus","field_name":"Status","type":3,"property":{"options":[{"id":"optA","name":"In progress"},{"id":"optB","name":"Verification"}]}},
+			{"field_id":"fldWhy","field_name":"Why","type":1}]}`), nil
+	case strings.HasSuffix(path, "/tables"):
+		return json.RawMessage(`{"items":[{"table_id":"` + table + `","name":"Work items"}]}`), nil
+	case strings.Contains(path, "/records/"):
+		return json.RawMessage(`{"record":{"fields":{"Title":"Staging database runs on its own","Status":"Verification","Why":[{"type":"text","text":"staging read production"}],"Last verified":1797240000000}}}`), nil
+	case strings.Contains(path, "/comments/"):
+		return json.RawMessage(`{"quote":"record","reply_list":{"replies":[{"reply_id":"r1","content":{"elements":[{"type":"person","person":{"user_id":"ou_bot"}},{"type":"text_run","text_run":{"text":" please verify this"}}]}}]}}`), nil
+	case path == "/open-apis/wiki/v2/spaces/get_node":
+		return json.RawMessage(`{"node":{"obj_token":"` + base + `","obj_type":"bitable"}}`), nil
+	}
+	return json.RawMessage(`{}`), nil
+}
+
+func (f *fakeLark) count(suffix string, asUser bool) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.HasSuffix(c.path, suffix) && c.asUser == asUser {
+			n++
+		}
+	}
+	return n
+}
+
+func newConn(t *testing.T, api Caller) *Connector {
+	t.Helper()
+	names := map[string]string{"ou_ann": "Ann Lee", "ou_bot": "Team Assistant"}
+	c, err := New(Config{API: api, AppID: "cli_app", StatePath: filepath.Join(t.TempDir(), "s.json"),
+		BotOpenID: func(context.Context) string { return "ou_bot" },
+		Name:      func(_ context.Context, id string) string { return names[id] },
+		Now:       func() time.Time { return time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func drain(t *testing.T, c *Connector) []event.Message {
+	t.Helper()
+	out := make(chan event.Message, 100)
+	done := make(chan []event.Message)
+	go func() {
+		var got []event.Message
+		for m := range out {
+			if m.Stored != nil {
+				m.Stored(nil)
+			}
+			got = append(got, m)
+		}
+		done <- got
+	}()
+	if err := c.Tick(context.Background(), out); err != nil {
+		t.Fatal(err)
+	}
+	close(out)
+	return <-done
+}
+
+func TestLinks(t *testing.T) {
+	got, host := Links(`<p>https://example.larksuite.com/base/` + base + `?from=auth_notice&hash=x</p> and https://example.larksuite.com/docx/AbCdEfGhIjKlMnOpQrStUv and again https://example.larksuite.com/base/` + base)
+	if host != "example.larksuite.com" || len(got) != 2 || got[0] != [2]string{"bitable", base} || got[1][0] != "docx" {
+		t.Fatalf("links: %v %s", got, host)
+	}
+}
+
+func TestShareNoticeFollowsAsApp(t *testing.T) {
+	api := &fakeLark{}
+	c := newConn(t, api)
+	if n := c.FollowLinks("https://example.larksuite.com/base/"+base+"?from=auth_notice", "ou_ann"); n != 1 {
+		t.Fatalf("follow requests = %d", n)
+	}
+	msgs := drain(t, c)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Text, `Now following Base "Work tracker"`) || !strings.Contains(msgs[0].Text, "shared by Ann Lee") {
+		t.Fatalf("follow event: %+v", msgs)
+	}
+	f := c.Follows()[base]
+	if f.Status != "on" || f.Via != "app" || api.count("/subscribe", true) != 0 {
+		t.Fatalf("follow state: %+v", f)
+	}
+	// Already followed: a second share notice changes nothing.
+	if n := c.FollowLinks("https://example.larksuite.com/base/"+base, "ou_ann"); n != 0 {
+		t.Fatalf("refollow = %d", n)
+	}
+}
+
+func TestFollowFallsBackToUserThenSaysWhenRefused(t *testing.T) {
+	api := &fakeLark{appRefus: true}
+	c := newConn(t, api)
+	c.FollowLinks("https://example.larksuite.com/base/"+base, "ou_ann")
+	drain(t, c)
+	if f := c.Follows()[base]; f.Status != "on" || f.Via != "user" {
+		t.Fatalf("user fallback: %+v", f)
+	}
+}
+
+func recordEvent(eventID string) []byte {
+	ev := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{"event_id": eventID, "event_type": EventRecordChanged, "create_time": "1797241000000"},
+		"event": map[string]any{
+			"file_token": base, "file_type": "bitable", "table_id": table,
+			"operator_id": map[string]any{"open_id": "ou_ann"},
+			"action_list": []any{map[string]any{
+				"record_id": rec, "action": "record_edited",
+				"before_value": []any{map[string]any{"field_id": "fldStatus", "field_value": `"optA"`}},
+				"after_value":  []any{map[string]any{"field_id": "fldStatus", "field_value": `"optB"`}},
+			}},
+		},
+	}
+	b, _ := json.Marshal(ev)
+	return b
+}
+
+func TestRecordChangedNamesFieldsAndOptions(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	c.Event(EventRecordChanged, recordEvent("ev1"))
+	msgs := drain(t, c)
+	if len(msgs) != 1 {
+		t.Fatalf("messages: %d", len(msgs))
+	}
+	m := msgs[0]
+	if m.ID != "larkdocs:ev1:"+rec || m.ChatID != "larkdocs:"+base || m.ChatType != event.ChatDoc || m.Platform != event.PlatformLarkDocs {
+		t.Fatalf("ids: %+v", m)
+	}
+	if !strings.Contains(m.Text, `Ann Lee edited "Staging database runs on its own" in Base "Work tracker" (table "Work items")`) ||
+		!strings.Contains(m.Text, "Status: In progress → Verification") || !strings.Contains(m.Text, "record="+rec) {
+		t.Fatalf("text: %s", m.Text)
+	}
+	if m.Sender.IsSelf || m.Sender.DisplayName != "Ann Lee" {
+		t.Fatalf("sender: %+v", m.Sender)
+	}
+	// The watcher's view: kind record_changed, the current fields and the change.
+	v := watch.ViewOf(store.FeedEntry{Event: m, AccountID: m.AccountID, ChatID: m.ChatID}, time.Now())
+	if v["source"] != "larkdocs" || v["kind"] != "record_changed" || v["subject"] != "Work tracker" {
+		t.Fatalf("view: %v", v)
+	}
+	raw := v["raw"].(map[string]any)
+	b, _ := json.Marshal(raw)
+	for _, want := range []string{`"Status":"Verification"`, `"Why":"staging read production"`, `"to":"Verification"`, `"Last verified":"2026-12-14T09:20:00Z"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("raw lacks %s: %s", want, b)
+		}
+	}
+}
+
+func TestBotsOwnEditIsSelf(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	body := strings.Replace(string(recordEvent("ev2")), "ou_ann", "ou_bot", 1)
+	c.Event(EventRecordChanged, []byte(body))
+	msgs := drain(t, c)
+	if len(msgs) != 1 || !msgs[0].Sender.IsSelf {
+		t.Fatalf("own edit: %+v", msgs)
+	}
+}
+
+func TestCommentMentionFollowsTheFile(t *testing.T) {
+	api := &fakeLark{}
+	c := newConn(t, api)
+	body, _ := json.Marshal(map[string]any{
+		"header": map[string]any{"event_id": "ev3", "event_type": EventCommentNotice},
+		"event": map[string]any{"comment_id": "c1", "reply_id": "r1", "is_mentioned": true,
+			"notice_meta": map[string]any{"file_token": base, "file_type": "bitable", "from_user_id": map[string]any{"open_id": "ou_ann"}, "notice_type": "add_comment"}},
+	})
+	c.Event(EventCommentNotice, body)
+	msgs := drain(t, c)
+	if len(msgs) != 1 || msgs[0].Kind != event.KindText || !strings.Contains(msgs[0].Text, "@Team Assistant please verify this") {
+		t.Fatalf("comment: %+v", msgs)
+	}
+	msgs = drain(t, c) // the follow it asked for
+	if len(msgs) != 1 || c.Follows()[base].Status != "on" {
+		t.Fatalf("comment follow: %+v %+v", msgs, c.Follows())
+	}
+}
+
+func TestWikiLinkResolvesToItsBase(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	c.FollowLinks("https://example.larksuite.com/wiki/WikiTokenAbcdefghijklmn", "ou_ann")
+	drain(t, c)
+	if f := c.Follows()[base]; f.Status != "on" || f.Type != "bitable" {
+		t.Fatalf("wiki follow: %+v", c.Follows())
+	}
+}
+
+func TestStateSurvivesRestart(t *testing.T) {
+	api := &fakeLark{}
+	dir := t.TempDir()
+	cfg := Config{API: api, AppID: "cli_app", StatePath: filepath.Join(dir, "s.json")}
+	c, _ := New(cfg)
+	c.FollowLinks("https://example.larksuite.com/base/"+base, "ou_ann")
+	drain(t, c)
+	c2, err := New(cfg)
+	if err != nil || c2.Follows()[base].Status != "on" {
+		t.Fatalf("restart: %v %+v", err, c2.Follows())
+	}
+}

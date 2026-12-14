@@ -92,6 +92,10 @@ type Connector struct {
 	botFailedAt time.Time
 	// agentTasks receives Lark's task agent events for tasks assigned to the app (agenttask.go).
 	agentTasks func(AgentTaskEvent)
+	// docEvents receives drive events of the files the bot follows, and docLinks
+	// the text of messages addressed to the bot (docevents.go).
+	docEvents map[string]func([]byte)
+	docLinks  func(text, senderID string)
 	// mergeForwards caches rendered merge_forward transcripts by raw message id
 	// (mergeforward.go); getMessage replaces the GET message call in tests.
 	mergeForwards map[string]string
@@ -196,7 +200,9 @@ func (c *Connector) Connect(ctx context.Context, out chan<- event.Message) error
 // eventDispatcher wires the SDK event handlers to canonical-event emission.
 func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Message) *dispatcher.EventDispatcher {
 	self := c.tokens.selfOpenID()
-	return dispatcher.NewEventDispatcher("", "").
+	d := dispatcher.NewEventDispatcher("", "")
+	c.registerDocEvents(d)
+	return d.
 		OnP2MessageReceiveV1(func(_ context.Context, ev *larkim.P2MessageReceiveV1) error {
 			if m, ok := mapMessageEvent(ev, self, c.now().UTC()); ok {
 				c.sightAsBot(ctx, &m)

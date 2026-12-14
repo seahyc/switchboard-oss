@@ -117,6 +117,24 @@ func ViewOf(e store.FeedEntry, now time.Time) map[string]any {
 			subject, _ = r["task_summary"].(string)
 			link, _ = r["task_url"].(string)
 		}
+	case event.PlatformLarkDocs:
+		// kind: record_changed, field_changed, edited, title_changed,
+		// member_added, comment, follow (internal/connectors/larkdocs).
+		var r map[string]any
+		if json.Unmarshal(m.Raw, &r) == nil {
+			if t, _ := r["type"].(string); t != "" {
+				kind = t
+			}
+			for _, k := range []string{"file_token", "file_type", "table_id", "table_name", "record_id", "action",
+				"changes", "fields", "comment_id", "reply_id", "mentioned", "quote", "members", "follow", "via",
+				"error", "operator", "operator_name"} {
+				if v, ok := r[k]; ok {
+					raw[k] = v
+				}
+			}
+			subject, _ = r["title"].(string)
+			link, _ = r["url"].(string)
+		}
 	default:
 		if len(m.Raw) > 0 && len(m.Raw) <= 2048 {
 			var r any

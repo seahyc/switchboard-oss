@@ -81,12 +81,16 @@ A watcher is declarative JSON:
 - `source` is the platform, except Drive, whose source is `drive`.
 - `kind`: `message` for mail and chat text; Drive `comment`, or the file
   activity `shared_with_me`, `modified`, `removed`; Lark Tasks `task` or
-  `task_comment`; otherwise the event's own kind (`media`, `reaction`, `edit`,
+  `task_comment`; Lark documents (docs/LARKDOCS.md) `record_changed`,
+  `field_changed`, `edited`, `title_changed`, `member_added`, `comment`,
+  `follow`; otherwise the event's own kind (`media`, `reaction`, `edit`,
   `delete`, `system`, …).
 - `subject`: a mail's subject, a Drive file's name, a task's summary.
 - `raw` keeps the fields rules use: mail `to`, `cc`, `labels`, `threadId`;
   Drive `fileId`, `mimeType`, `byMe`, `author_verified`; Lark Tasks `change`,
-  `changes`, `fields`, `task_guid`.
+  `changes`, `fields`, `task_guid`; Lark documents `file_token`, `table_id`,
+  `record_id`, `action`, `changes` (`[{field, from, to}]`), `fields` (the
+  record's current fields by name), `comment_id`, `mentioned`, `follow`.
 - `mail` (Gmail and Lark Mail only) is what the mail is, from its headers, the
   mailbox's own labels and its sender, never its body (`internal/mailclass`):
   `{"kind", "bulk", "automated", "list", "important", "labels", "reasons",
