@@ -222,8 +222,16 @@ func (c *Connector) toMessages(ctx context.Context, q queued) []event.Message {
 		return []event.Message{c.message(id, at, base, fmt.Sprintf("%s added %s to %s", c.who(base), strings.Join(names, ", "), c.where(base)), nil)}
 	case EventCommentNotice:
 		base.Type, base.CommentID, base.ReplyID, base.Mentioned = "comment", ev.CommentID, ev.ReplyID, ev.IsMentioned
-		text, quote := c.commentText(ctx, ev.FileToken, ev.FileType, ev.CommentID, ev.ReplyID)
+		cm := c.commentText(ctx, ev.FileToken, ev.FileType, ev.CommentID, ev.ReplyID)
+		text, quote := cm.text, cm.quote
 		base.Quote = clip(quote, maxValue)
+		if cm.record != "" {
+			// A comment on a Base record: point at the record, like a record change does.
+			base.TableID, base.RecordID = cm.table, cm.record
+			if base.URL != "" {
+				base.URL = withRecord(base.URL, cm.table, cm.record)
+			}
+		}
 		// A comment that mentions the bot is the bot being asked: follow the file.
 		c.mu.Lock()
 		if fl := c.state.Follows[ev.FileToken]; fl == nil || fl.Status != "on" {
@@ -407,39 +415,55 @@ func (c *Connector) forgetTitle(token string) {
 	c.mu.Unlock()
 }
 
-// commentText is a comment reply's text and the comment's quoted text.
-func (c *Connector) commentText(ctx context.Context, token, typ, commentID, replyID string) (string, string) {
+// comment is a comment reply's text, the comment's quoted text, and the Base record it is on (if any).
+type comment struct{ text, quote, table, record string }
+
+// commentText reads one comment. comments/batch_query serves every file type; GET comments/<id> answers "not exist"
+// for Bases.
+func (c *Connector) commentText(ctx context.Context, token, typ, commentID, replyID string) comment {
 	if commentID == "" {
-		return "", ""
+		return comment{}
 	}
-	data, err := c.cfg.API.Call(ctx, "GET", "/open-apis/drive/v1/files/"+token+"/comments/"+commentID, map[string]string{"file_type": typ, "user_id_type": "open_id"}, nil, false)
+	data, err := c.cfg.API.Call(ctx, "POST", "/open-apis/drive/v1/files/"+token+"/comments/batch_query",
+		map[string]string{"file_type": typ, "user_id_type": "open_id"}, map[string]any{"comment_ids": []string{commentID}}, false)
 	if err != nil {
-		return "", ""
+		return comment{}
 	}
-	var r struct {
-		Quote     string `json:"quote"`
-		ReplyList struct {
-			Replies []struct {
-				ReplyID string `json:"reply_id"`
-				Content struct {
-					Elements []struct {
-						Type     string                 `json:"type"`
-						TextRun  *struct{ Text string } `json:"text_run"`
-						DocsLink *struct{ URL string }  `json:"docs_link"`
-						Person   *struct {
-							UserID string `json:"user_id"`
-						} `json:"person"`
-					} `json:"elements"`
-				} `json:"content"`
-			} `json:"replies"`
-		} `json:"reply_list"`
+	type reply struct {
+		ReplyID string `json:"reply_id"`
+		Content struct {
+			Elements []struct {
+				Type     string                 `json:"type"`
+				TextRun  *struct{ Text string } `json:"text_run"`
+				DocsLink *struct{ URL string }  `json:"docs_link"`
+				Person   *struct {
+					UserID string `json:"user_id"`
+				} `json:"person"`
+			} `json:"elements"`
+		} `json:"content"`
+		Extra struct {
+			NotifyExtra struct {
+				Record string `json:"record"`
+				Table  string `json:"table"`
+			} `json:"notify_extra"`
+		} `json:"extra"`
 	}
-	if json.Unmarshal(data, &r) != nil {
-		return "", ""
+	var resp struct {
+		Items []struct {
+			CommentID string `json:"comment_id"`
+			Quote     string `json:"quote"`
+			ReplyList struct {
+				Replies []reply `json:"replies"`
+			} `json:"reply_list"`
+		} `json:"items"`
 	}
+	if json.Unmarshal(data, &resp) != nil || len(resp.Items) == 0 {
+		return comment{}
+	}
+	r := resp.Items[0]
 	reps := r.ReplyList.Replies
 	if len(reps) == 0 {
-		return "", r.Quote
+		return comment{quote: r.Quote}
 	}
 	rep := reps[len(reps)-1]
 	for _, x := range reps {
@@ -464,7 +488,12 @@ func (c *Connector) commentText(ctx context.Context, token, typ, commentID, repl
 			b.WriteString("@" + n)
 		}
 	}
-	return clip(strings.TrimSpace(b.String()), 3000), r.Quote
+	out := comment{text: clip(strings.TrimSpace(b.String()), 3000), quote: r.Quote,
+		table: rep.Extra.NotifyExtra.Table, record: rep.Extra.NotifyExtra.Record}
+	if out.record == "" {
+		out.table = ""
+	}
+	return out
 }
 
 func (c *Connector) who(r Raw) string {
