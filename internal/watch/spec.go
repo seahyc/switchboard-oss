@@ -63,6 +63,12 @@ type Watcher struct {
 	Jev *InlineJev `json:"jev,omitempty"`
 	// Lane runs wakes in a lane of their own (the bot's conversation key).
 	Lane string `json:"lane,omitempty"`
+	// Role names one of the subscriber's own roles (its standing workers) that a
+	// wake is for: the subscriber starts a task for that role with the event as
+	// its brief. RoleModel optionally names the model that task runs on. Both are
+	// the subscriber's; switchboard only checks their shape and passes them on.
+	Role      string `json:"role,omitempty"`
+	RoleModel string `json:"role_model,omitempty"`
 	// WakeOld lets this watcher wake on events older than DefaultMaxWakeAge.
 	WakeOld bool `json:"wake_old,omitempty"`
 }
@@ -187,6 +193,12 @@ func ParseWatcher(b []byte, models map[string]bool) (Watcher, error) {
 	}
 	if w.Lane != "" && !store.ValidWatchName(w.Lane) {
 		return w, errors.New("lane: 1-64 letters, digits, '.', '_' or '-'")
+	}
+	if w.Role != "" && !store.ValidWatchName(w.Role) {
+		return w, errors.New("role: 1-64 letters, digits, '.', '_' or '-'")
+	}
+	if w.RoleModel != "" && (w.Role == "" || !store.ValidWatchName(w.RoleModel)) {
+		return w, errors.New("role_model: a model name (1-64 letters, digits, '.', '_' or '-'), with role")
 	}
 	return w, nil
 }

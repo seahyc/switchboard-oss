@@ -390,6 +390,10 @@ func (s *Store) migrate() error {
 	if err := s.addMissingColumns("messages", map[string]string{"raw_z": "BLOB"}); err != nil {
 		return err
 	}
+	// A watcher's role (watch/spec.go): carried on its outcomes like its lane.
+	if err := s.addMissingColumns("watch_outcomes", map[string]string{"role": "TEXT NOT NULL DEFAULT ''", "role_model": "TEXT NOT NULL DEFAULT ''"}); err != nil {
+		return err
+	}
 	return nil
 }
 

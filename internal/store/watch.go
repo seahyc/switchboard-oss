@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS watch_outcomes (
     p               REAL,
     summary         TEXT NOT NULL DEFAULT '',
     lane            TEXT NOT NULL DEFAULT '',
+    role            TEXT NOT NULL DEFAULT '',
+    role_model      TEXT NOT NULL DEFAULT '',
     view            TEXT NOT NULL DEFAULT '',
     cost_usd        REAL NOT NULL DEFAULT 0,
     latency_ms      INTEGER NOT NULL DEFAULT 0,
@@ -343,6 +345,8 @@ type Outcome struct {
 	P              *float64        `json:"p,omitempty"`
 	Summary        string          `json:"summary,omitempty"`
 	Lane           string          `json:"lane,omitempty"`
+	Role           string          `json:"role,omitempty"`
+	RoleModel      string          `json:"role_model,omitempty"`
 	View           json.RawMessage `json:"event,omitempty"`
 	CostUSD        float64         `json:"cost_usd,omitempty"`
 	LatencyMS      int64           `json:"latency_ms,omitempty"`
@@ -364,9 +368,9 @@ func (s *Store) RecordOutcome(ctx context.Context, o Outcome) (id int64, inserte
 	if len(o.View) > 0 {
 		view = string(o.View)
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO watch_outcomes(subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, view, cost_usd, latency_ms, at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		o.Subscriber, o.Source, o.Seq, o.EventID, o.AccountID, o.ChatID, o.Watcher, o.WatcherVersion, o.Model, o.ModelVersion, o.Outcome, o.Reason, p, o.Summary, o.Lane, view, o.CostUSD, o.LatencyMS, o.At)
+	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO watch_outcomes(subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, role, role_model, view, cost_usd, latency_ms, at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		o.Subscriber, o.Source, o.Seq, o.EventID, o.AccountID, o.ChatID, o.Watcher, o.WatcherVersion, o.Model, o.ModelVersion, o.Outcome, o.Reason, p, o.Summary, o.Lane, o.Role, o.RoleModel, view, o.CostUSD, o.LatencyMS, o.At)
 	if err != nil {
 		return 0, false, err
 	}
@@ -400,7 +404,7 @@ func (s *Store) Outcomes(ctx context.Context, q OutcomeQuery) ([]Outcome, error)
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100
 	}
-	sqlq := `SELECT id, subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, view, cost_usd, latency_ms, feedback, at FROM watch_outcomes WHERE id > ?`
+	sqlq := `SELECT id, subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, role, role_model, view, cost_usd, latency_ms, feedback, at FROM watch_outcomes WHERE id > ?`
 	args := []any{q.After}
 	if q.Subscriber != "" {
 		sqlq += ` AND subscriber = ?`
@@ -450,7 +454,7 @@ func (s *Store) Outcomes(ctx context.Context, q OutcomeQuery) ([]Outcome, error)
 		var o Outcome
 		var p sql.NullFloat64
 		var view string
-		if err := rows.Scan(&o.ID, &o.Subscriber, &o.Source, &o.Seq, &o.EventID, &o.AccountID, &o.ChatID, &o.Watcher, &o.WatcherVersion, &o.Model, &o.ModelVersion, &o.Outcome, &o.Reason, &p, &o.Summary, &o.Lane, &view, &o.CostUSD, &o.LatencyMS, &o.Feedback, &o.At); err != nil {
+		if err := rows.Scan(&o.ID, &o.Subscriber, &o.Source, &o.Seq, &o.EventID, &o.AccountID, &o.ChatID, &o.Watcher, &o.WatcherVersion, &o.Model, &o.ModelVersion, &o.Outcome, &o.Reason, &p, &o.Summary, &o.Lane, &o.Role, &o.RoleModel, &view, &o.CostUSD, &o.LatencyMS, &o.Feedback, &o.At); err != nil {
 			return nil, err
 		}
 		if p.Valid {
