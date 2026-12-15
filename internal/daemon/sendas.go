@@ -135,8 +135,31 @@ func (d *Daemon) botServes(t sendTarget) []string {
 	return d.botSenders(t.inst.Name())
 }
 
-// mayWriteAs checks a chat against the account's recipient rules.
-func (d *Daemon) mayWriteAs(ctx context.Context, t sendTarget, chatID string) error {
+// mayWriteAs checks a send (or a file) against the account's recipient rules.
+// A bot may also write a reply to a request its owner approved that is still
+// open (POST /accounts/<account>/request), in the request's chat.
+func (d *Daemon) mayWriteAs(ctx context.Context, t sendTarget, chatID, replyTo string) error {
+	if t.bot {
+		if err := d.replyInChatAs(ctx, t, chatID, replyTo); err != nil {
+			return err
+		}
+	}
+	err := d.mayWriteChatAs(ctx, t, chatID)
+	if err == nil || !t.bot || !errors.Is(err, connectors.ErrBotNotAllowed) || !d.requestsOnFor(t) || replyTo == "" {
+		return err
+	}
+	open, oerr := d.store.BotRequestOpen(ctx, replyTo, chatID, time.Now())
+	if oerr != nil {
+		return oerr
+	}
+	if !open {
+		return fmt.Errorf("%w; nor is it a reply to an approved request that is still open", err)
+	}
+	return nil
+}
+
+// mayWriteChatAs checks a chat against the account's recipient rules.
+func (d *Daemon) mayWriteChatAs(ctx context.Context, t sendTarget, chatID string) error {
 	if platformOf(chatID) != t.inst.Name() {
 		return fmt.Errorf("%w: %s is not a %s chat", connectors.ErrBotNotAllowed, chatID, t.inst.Name())
 	}
@@ -172,7 +195,8 @@ func (d *Daemon) mayWriteAs(ctx context.Context, t sendTarget, chatID string) er
 	return fmt.Errorf("%w: nobody %s serves wrote to it in %s recently", connectors.ErrBotNotAllowed, t.account, chatID)
 }
 
-// mayTouchAs checks a message to edit or react to: its chat must pass.
+// mayTouchAs checks a message to edit or react to: its chat must pass, or for
+// a bot hold an approved request that is still open.
 func (d *Daemon) mayTouchAs(ctx context.Context, t sendTarget, msgID string) (string, error) {
 	chatID, _, ok, err := d.store.MessageRef(ctx, msgID)
 	if err != nil {
@@ -181,7 +205,18 @@ func (d *Daemon) mayTouchAs(ctx context.Context, t sendTarget, msgID string) (st
 	if !ok {
 		return "", fmt.Errorf("%w: message %s is unknown", connectors.ErrBotNotAllowed, msgID)
 	}
-	return chatID, d.mayWriteAs(ctx, t, chatID)
+	err = d.mayWriteChatAs(ctx, t, chatID)
+	if err == nil || !t.bot || !errors.Is(err, connectors.ErrBotNotAllowed) || !d.requestsOnFor(t) {
+		return chatID, err
+	}
+	open, oerr := d.store.BotRequestChatOpen(ctx, chatID, time.Now())
+	if oerr != nil {
+		return chatID, oerr
+	}
+	if !open {
+		return chatID, err
+	}
+	return chatID, nil
 }
 
 // SendAs implements api.SendAsBackend.
@@ -190,7 +225,15 @@ func (d *Daemon) SendAs(ctx context.Context, account string, req connectors.BotS
 	if err != nil {
 		return connectors.BotSent{}, err
 	}
-	if err := d.mayWriteAs(ctx, t, req.ChatID); err != nil {
+	if req.AckFor != "" {
+		if !t.bot {
+			return connectors.BotSent{}, fmt.Errorf("%w: ack_for is for a bot account", connectors.ErrBotNotAllowed)
+		}
+		err = d.mayAckAs(ctx, t, req)
+	} else {
+		err = d.mayWriteAs(ctx, t, req.ChatID, req.ReplyTo)
+	}
+	if err != nil {
 		return connectors.BotSent{}, err
 	}
 	if err := d.take(t); err != nil {
@@ -207,6 +250,9 @@ func (d *Daemon) SendAs(ctx context.Context, account string, req connectors.BotS
 	sent, err := bm.BotSend(ctx, req)
 	if err != nil {
 		return connectors.BotSent{}, err
+	}
+	if req.AckFor != "" {
+		d.recordAck(ctx, req)
 	}
 	d.recordBotSent(ctx, bm, account, sent.SentID, req.ChatID, req.ReplyTo, event.Message{Kind: botKind(req), Text: req.Text})
 	return sent, nil
@@ -265,7 +311,7 @@ func (d *Daemon) SendFileAs(ctx context.Context, account string, req connectors.
 	if !t.bot || !ok || bm == nil {
 		return connectors.BotSent{}, fmt.Errorf("%w: %s cannot send files", connectors.ErrNoBot, account)
 	}
-	if err := d.mayWriteAs(ctx, t, req.ChatID); err != nil {
+	if err := d.mayWriteAs(ctx, t, req.ChatID, req.ReplyTo); err != nil {
 		return connectors.BotSent{}, err
 	}
 	if err := d.take(t); err != nil {

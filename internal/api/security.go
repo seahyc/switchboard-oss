@@ -56,6 +56,11 @@ type Capabilities struct {
 	// Audiences: the parts of the owner-only marking this credential may
 	// read anyway (owner_only.audiences), by name only.
 	Audiences []string `json:"audiences,omitempty"`
+	// SendAs, WakeTo and WakeTarget: the accounts this credential acts as and
+	// its wake rights, so a runtime learns its own account and target.
+	SendAs     []string `json:"send_as,omitempty"`
+	WakeTo     []string `json:"wake_to,omitempty"`
+	WakeTarget string   `json:"wake_target,omitempty"`
 }
 
 const (
@@ -156,8 +161,11 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 				reader, readerName = true, sub.Name
 			} else if ok {
 				h := next
-				if !policy.ShowSensitiveToReaders {
-					h = redacted(next) // a subscriber is a reader too
+				if _, _, asAccount := sendAsPath(r); !policy.ShowSensitiveToReaders && !asAccount && !wakePath(r) {
+					// A subscriber is a reader too. Not redacted: what a bot account
+					// receives (its inbox, read as that account) and the wakes handed
+					// to a runtime, which must reach it as they were written.
+					h = redacted(next)
 				}
 				serveScoped(w, r, h, sub)
 				return

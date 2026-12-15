@@ -171,15 +171,30 @@ that is not marked `"owner": true` loses them, whatever its `accounts` say:
 | `GET /media/{id}`, `GET /media/{id}/meta` | 404 unless the attachment's message is in scope |
 | `GET /accounts` | only its accounts |
 
-A subscriber whose entry has `send_as` may also send as those accounts:
-`POST /accounts/<account>/send|edit|react|file` (bodies as `/bot/send`,
-`/bot/edit`, `/bot/react`, `/bot/file`; no `ack_for`). The daemon allows only an
+A subscriber whose entry has `send_as` may also act as those accounts:
+`POST /accounts/<account>/send|edit|react|file`, and for a bot account
+`GET /accounts/<account>/inbox|identity` and `POST /accounts/<account>/request|task`
+(bodies as in [SELF_HOSTING.md](SELF_HOSTING.md#a-bot-account)). The daemon allows only an
 account a bot may send as, a bot account or one that is not the user's, with
 that account's allow list and caps (see [ACCOUNTS.md](ACCOUNTS.md)). Never the
-user's own accounts.
+user's own accounts. What a bot account receives (its inbox) is not redacted:
+it is the bot's own mail.
 
 ```json
 {"name": "chris", "token_sha256": "…", "scope": {"accounts": ["lark:*"]}, "send_as": ["lark:ou_…"]}
+```
+
+### Wakes
+
+`wake_to` names the agents a credential may hand work to, and `wake_target`
+makes a credential an agent's runtime, the one that reads that agent's wakes
+(see [WAKES.md](WAKES.md)). A credential that only acts (`send_as`, `wake_to`,
+`wake_target`) may leave `scope.accounts` empty: it then reads nothing, and
+every read endpoint answers 403.
+
+```json
+{"name": "assistant-runtime", "token_sha256": "…", "scope": {"accounts": []}, "send_as": ["lark:ou_…"], "wake_target": "assistant"},
+{"name": "task-center", "token_sha256": "…", "scope": {"accounts": []}, "wake_to": ["assistant"]}
 ```
 
 ### Named readers
@@ -189,7 +204,7 @@ revoked or told apart. A subscriber marked `"reader": true` is a named read
 credential instead: it reads exactly what the read credential reads (every
 read endpoint, `/query-sql` included, with the same redaction), under its own
 name. Only an owner credential whose scope is every account may be a reader,
-and it only reads: no `send_as`, `audiences`, `budget` or `context_files`, and
+and it only reads: no `send_as`, `wake_to`, `wake_target`, `audiences`, `budget` or `context_files`, and
 `"watch": false`. The bot endpoints are 403 for it.
 
 ```json

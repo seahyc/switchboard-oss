@@ -55,6 +55,9 @@ type Store struct {
 	// feedCh is closed at the next feed write (FeedChanged).
 	feedMu sync.Mutex
 	feedCh chan struct{}
+	// wakeCh is closed at the next wake posted (WakesChanged).
+	wakeMu sync.Mutex
+	wakeCh chan struct{}
 	// outcomeCh is closed at the next recorded watch outcome (OutcomesChanged).
 	outcomeCh chan struct{}
 	// chatTypes caches chats.chat_type for scopes that hide DMs (BindScope).
@@ -345,6 +348,9 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.db.Exec(feedSchema); err != nil {
 		return fmt.Errorf("migrate feed: %w", err)
+	}
+	if _, err := s.db.Exec(wakeSchema); err != nil {
+		return fmt.Errorf("migrate wakes: %w", err)
 	}
 	if _, err := s.db.Exec(mediaTextSchema); err != nil {
 		return fmt.Errorf("migrate media text: %w", err)

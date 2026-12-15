@@ -471,10 +471,11 @@ func (s *Store) FeedCursors(ctx context.Context, subscriber string) ([]FeedCurso
 	if err := s.roDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM event_feed`).Scan(&head); err != nil {
 		return nil, err
 	}
-	q := `SELECT subscriber, name, seq, updated_at FROM feed_cursors`
+	// A wake target's cursor (wakes.go) counts wakes, not feed rows: not listed here.
+	q := `SELECT subscriber, name, seq, updated_at FROM feed_cursors WHERE subscriber NOT LIKE 'wake:%'`
 	var args []any
 	if subscriber != "" {
-		q += ` WHERE subscriber = ?`
+		q += ` AND subscriber = ?`
 		args = append(args, subscriber)
 	}
 	rows, err := s.roDB.QueryContext(ctx, q+` ORDER BY subscriber, name`, args...)

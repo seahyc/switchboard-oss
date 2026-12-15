@@ -58,6 +58,19 @@ type Subscriber struct {
 	// scope is every account may be a reader; it may not send, use watchers,
 	// spend a budget or carry audiences.
 	Reader bool `json:"reader,omitempty"`
+	// WakeTo names the targets this credential may hand work to (POST
+	// /wakes/<target>, wakes.go): an agent's runtime, by its wake_target.
+	WakeTo []string `json:"wake_to,omitempty"`
+	// WakeTarget makes this credential the runtime of an agent: it reads and
+	// acknowledges the wakes posted for this target (GET /wakes). At most one
+	// credential per target.
+	WakeTarget string `json:"wake_target,omitempty"`
+}
+
+// actsOnly reports whether the subscriber exists only to act (send as an
+// account, hand out or take wakes), so it may have no scope: it reads nothing.
+func (s *Subscriber) actsOnly() bool {
+	return len(s.SendAs) > 0 || len(s.WakeTo) > 0 || s.WakeTarget != ""
 }
 
 // watchAllowed reports whether the subscriber may use watchers and models.
@@ -117,7 +130,7 @@ func ParseSubscribersFile(b []byte) (SubscribersFile, error) {
 	if _, _, err := watch.CompileClasses(f.OwnerOnly.Classes); err != nil {
 		return SubscribersFile{}, fmt.Errorf("subscribers: owner_only: %w", err)
 	}
-	names, hashes := map[string]bool{}, map[string]bool{}
+	names, hashes, targets := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for i, s := range f.Subscribers {
 		if !validName(s.Name) || reservedNames[s.Name] {
 			return SubscribersFile{}, fmt.Errorf("subscribers[%d]: name %q: 1-64 letters, digits, '.', '_' or '-', and not a role name", i, s.Name)
@@ -131,8 +144,21 @@ func ParseSubscribersFile(b []byte) (SubscribersFile, error) {
 			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: duplicate name or credential", i, s.Name)
 		}
 		names[s.Name], hashes[f.Subscribers[i].TokenSHA256] = true, true
-		if err := s.Scope.Validate(); err != nil {
+		if len(s.Scope.Accounts) == 0 && s.actsOnly() {
+			// No scope: it reads nothing (an empty accounts list matches no account).
+		} else if err := s.Scope.Validate(); err != nil {
 			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: %w", i, s.Name, err)
+		}
+		for _, t := range append(append([]string{}, s.WakeTo...), s.WakeTarget) {
+			if t != "" && !validName(t) {
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: wake target %q: 1-64 letters, digits, '.', '_' or '-'", i, s.Name, t)
+			}
+		}
+		if s.WakeTarget != "" {
+			if targets[s.WakeTarget] {
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: wake_target %q has another runtime already", i, s.Name, s.WakeTarget)
+			}
+			targets[s.WakeTarget] = true
 		}
 		if s.Reader {
 			sc := s.Scope
@@ -141,8 +167,8 @@ func ParseSubscribersFile(b []byte) (SubscribersFile, error) {
 			switch {
 			case !s.Owner || !all:
 				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: a reader reads everything: it must be the owner's, with scope accounts [\"*\"] and nothing else", i, s.Name)
-			case len(s.SendAs) > 0 || len(s.Audiences) > 0 || s.Budget != nil || len(s.ContextFiles) > 0 || s.watchAllowed():
-				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: a reader only reads: no send_as, audiences, budget or context_files, and watch false", i, s.Name)
+			case s.actsOnly() || len(s.Audiences) > 0 || s.Budget != nil || len(s.ContextFiles) > 0 || s.watchAllowed():
+				return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: a reader only reads: no send_as, wake_to, wake_target, audiences, budget or context_files, and watch false", i, s.Name)
 			}
 		}
 		if s.Owner && len(s.Audiences) > 0 {
@@ -239,7 +265,14 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 		scope := sub.Scope
 		scope.ExcludeAccounts, scope.ExcludeDMAccounts = nil, nil
 		writeJSON(w, Capabilities{Role: RoleScoped, Subscriber: sub.Name, Scope: &scope, OwnerOnlyHidden: !sub.Owner,
-			Audiences: sub.Audiences})
+			Audiences: sub.Audiences, SendAs: sub.SendAs, WakeTo: sub.WakeTo, WakeTarget: sub.WakeTarget})
+		return
+	}
+	if wakePath(r) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxWakeBody)
+		scope := sub.Scope
+		ctx := withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope, WakeTo: sub.WakeTo, WakeTarget: sub.WakeTarget, Wakes: true})
+		next.ServeHTTP(w, r.WithContext(ctx))
 		return
 	}
 	if account, action, ok := sendAsPath(r); ok {
@@ -255,6 +288,10 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 		scope := sub.Scope
 		ctx := withSendAs(withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope}), sub.SendAs)
 		next.ServeHTTP(w, r.WithContext(ctx))
+		return
+	}
+	if len(sub.Scope.Accounts) == 0 && sub.actsOnly() && scopedPath(r) {
+		http.Error(w, "this credential only acts (send_as, wakes): it reads nothing", http.StatusForbidden)
 		return
 	}
 	if !scopedPath(r) || (watchPath(r) && !sub.watchAllowed()) {

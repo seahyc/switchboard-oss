@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
 // Sending as an account (design §7). A bot sends as its own accounts, never as
@@ -21,12 +24,21 @@ import (
 //	POST /accounts/<account>/react  {chat_id?, message_id, emoji}
 //	POST /accounts/<account>/file   multipart: chat_id, reply_to?, in_thread?, key?, file
 //
+// and, for a bot account, what replaced the /bot/* endpoints:
+//
+//	GET  /accounts/<account>/inbox?after=<seq>&limit=<n>  messages people addressed to the bot
+//	GET  /accounts/<account>/identity                     the bot's id and name
+//	POST /accounts/<account>/request {message_id, decision, at?, sig?}   the owner's decision on a request
+//	POST /accounts/<account>/task    {task_guid, op, …}   a write on a task given to the bot
+//	POST /accounts/<account>/send    with ack_for: the one short acknowledgement of a request
+//
 // <account> is an account id as GET /accounts and the feed name it
 // ("lark:ou_…"). A subscriber credential may call these only for accounts its
 // send_as lists; the administrator credential for any. The daemon then allows
 // only an account a bot may send as (a bot account, or one that is not the
-// user's own) and applies that account's recipient allow list and caps. The
-// /bot/* endpoints stay as the alias for the Lark app's bot.
+// user's own) and applies that account's recipient allow list and caps. Who a
+// bot may write to is judged from the bot account's own sightings in the
+// archive (who wrote to it, where, how recently).
 
 // SendAsBackend is what the /accounts/<account>/… actions need.
 type SendAsBackend interface {
@@ -36,12 +48,30 @@ type SendAsBackend interface {
 	SendFileAs(ctx context.Context, account string, req connectors.BotFileRequest) (connectors.BotSent, error)
 }
 
-// sendAsActions are the actions under /accounts/<account>/.
-var sendAsActions = []string{"send", "edit", "react", "file"}
+// AccountBotBackend is what a bot account's inbox, identity, requests and
+// tasks need (GET /accounts/<account>/inbox|identity, POST …/request|task).
+type AccountBotBackend interface {
+	InboxAs(ctx context.Context, account string, after int64, limit int) (BotInboxResult, error)
+	IdentityAs(ctx context.Context, account string) (connectors.BotIdentity, error)
+	DecideAs(ctx context.Context, account, msgID, decision string, proof BotDecisionProof) (time.Time, error)
+	TaskAs(ctx context.Context, account string, req connectors.BotTaskRequest) (connectors.BotTaskResult, error)
+}
 
-// sendAsPath names the account and action of a send-as request.
+// sendAsActions are the POST actions under /accounts/<account>/.
+var sendAsActions = []string{"send", "edit", "react", "file", "request", "task"}
+
+// accountReads are the GET actions under /accounts/<account>/.
+var accountReads = []string{"inbox", "identity"}
+
+// sendAsPath names the account and action of a request that acts as, or
+// reads as, an account.
 func sendAsPath(r *http.Request) (account, action string, ok bool) {
-	if r.Method != http.MethodPost {
+	actions := sendAsActions
+	switch r.Method {
+	case http.MethodPost:
+	case http.MethodGet:
+		actions = accountReads
+	default:
 		return "", "", false
 	}
 	rest, found := strings.CutPrefix(r.URL.Path, "/accounts/")
@@ -53,7 +83,7 @@ func sendAsPath(r *http.Request) (account, action string, ok bool) {
 		return "", "", false
 	}
 	account, action = rest[:i], rest[i+1:]
-	if strings.Contains(account, "/") || !slices.Contains(sendAsActions, action) {
+	if strings.Contains(account, "/") || !slices.Contains(actions, action) {
 		return "", "", false
 	}
 	return account, action, true
@@ -78,6 +108,9 @@ func maySendAs(r *http.Request, account string) bool {
 func (s *Server) sendAsRoutes() {
 	for _, action := range sendAsActions {
 		s.mux.HandleFunc("POST /accounts/{account}/"+action, s.handleSendAs)
+	}
+	for _, action := range accountReads {
+		s.mux.HandleFunc("GET /accounts/{account}/"+action, s.handleSendAs)
 	}
 }
 
@@ -114,12 +147,10 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 		case body.InThread && body.ReplyTo == "":
 			writeErr(w, http.StatusBadRequest, errors.New("in_thread needs reply_to"))
 			return
-		case body.AckFor != "":
-			writeErr(w, http.StatusBadRequest, errors.New("ack_for is for /bot/send"))
-			return
 		}
 		sent, err := be.SendAs(ctx, account, connectors.BotSendRequest{
 			ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key,
+			AckFor: body.AckFor,
 		})
 		if err != nil {
 			writeErr(w, botStatus(err), err)
@@ -168,6 +199,90 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, sent)
+	case "inbox", "identity", "request", "task":
+		s.handleAccountBot(w, r, account, action)
+	}
+}
+
+// handleAccountBot serves a bot account's inbox, identity, requests and tasks.
+func (s *Server) handleAccountBot(w http.ResponseWriter, r *http.Request, account, action string) {
+	be, ok := s.be.(AccountBotBackend)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, errors.New("bot accounts are not supported by this daemon"))
+		return
+	}
+	ctx := r.Context()
+	switch action {
+	case "inbox":
+		q := r.URL.Query()
+		after := int64(-1)
+		if v := q.Get("after"); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("after: %w", err))
+				return
+			}
+			after = n
+		}
+		res, err := be.InboxAs(ctx, account, after, parseInt(q.Get("limit"), 50))
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, res)
+	case "identity":
+		id, err := be.IdentityAs(ctx, account)
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, id)
+	case "request":
+		var body BotRequestBody
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		decision := ""
+		switch body.Decision {
+		case "approve":
+			decision = store.BotRequestApproved
+		case "reject":
+			decision = store.BotRequestRejected
+		}
+		if strings.TrimSpace(body.MessageID) == "" || decision == "" {
+			writeErr(w, http.StatusBadRequest, errors.New(`message_id and decision ("approve" or "reject") required`))
+			return
+		}
+		until, err := be.DecideAs(ctx, account, body.MessageID, decision, BotDecisionProof{At: body.At, Sig: body.Sig})
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		res := BotRequestResult{OK: true}
+		if !until.IsZero() {
+			res.OpenUntil = until.UTC().Format(time.RFC3339)
+		}
+		writeJSON(w, res)
+	case "task":
+		var body connectors.BotTaskRequest
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if body.TaskGUID == "" || body.Op == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("task_guid and op required"))
+			return
+		}
+		res, err := be.TaskAs(ctx, account, body)
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, struct {
+			OK bool `json:"ok"`
+			connectors.BotTaskResult
+		}{true, res})
 	}
 }
 
