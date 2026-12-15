@@ -161,10 +161,11 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 				reader, readerName = true, sub.Name
 			} else if ok {
 				h := next
-				if _, _, asAccount := sendAsPath(r); !policy.ShowSensitiveToReaders && !asAccount && !wakePath(r) {
+				if _, _, asAccount := sendAsPath(r); !policy.ShowSensitiveToReaders && !asAccount && !wakePath(r) && !ownConfigPath(r) {
 					// A subscriber is a reader too. Not redacted: what a bot account
-					// receives (its inbox, read as that account) and the wakes handed
-					// to a runtime, which must reach it as they were written.
+					// receives (its inbox, read as that account), the wakes handed
+					// to a runtime, which must reach it as they were written, and its
+					// own watchers, models and context (ownConfigPath).
 					h = redacted(next)
 				}
 				serveScoped(w, r, h, sub)

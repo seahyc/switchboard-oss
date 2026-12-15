@@ -62,19 +62,19 @@ var ErrBudget = errors.New("budget spent")
 
 // Decision is what a watcher set decided about one event.
 type Decision struct {
-	Outcome         string
-	Watcher         string
-	WatcherVersion  int
-	Model           string
-	ModelVersion    int
-	P               *float64
-	Reason          string
-	Summary         string
-	Lane            string
-	Specialist      string
-	SpecialistModel string
-	CostUSD         float64
-	LatencyMS       int64
+	Outcome        string
+	Watcher        string
+	WatcherVersion int
+	Model          string
+	ModelVersion   int
+	P              *float64
+	Reason         string
+	Summary        string
+	Lane           string
+	Subagent       string
+	SubagentModel  string
+	CostUSD        float64
+	LatencyMS      int64
 	// Pending is set in a dry run that did not run a model: the outcome is the
 	// model's, not known.
 	Pending bool
@@ -302,7 +302,7 @@ func (s *Set) Decide(ctx context.Context, view map[string]any, o Options) (Decis
 	if d.Outcome != Drop && !d.Pending {
 		d.Summary = Summarize(view)
 		if w := s.byName(d.Watcher); w != nil {
-			d.Lane, d.Specialist, d.SpecialistModel = w.spec.Lane, w.spec.Specialist, w.spec.SpecialistModel
+			d.Lane, d.Subagent, d.SubagentModel = w.spec.Lane, w.spec.Subagent, w.spec.SubagentModel
 			if w.transform != nil {
 				v, err := runConfirmed(ctx, w.transform, view)
 				if s.strike(w, err, &disabled) {

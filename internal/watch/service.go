@@ -275,7 +275,7 @@ func (s *Service) record(ctx context.Context, sub, source string, e store.FeedEn
 	o := store.Outcome{
 		Subscriber: sub, Source: source, Seq: e.Seq, EventID: e.ID, AccountID: e.AccountID, ChatID: e.ChatID,
 		Watcher: d.Watcher, WatcherVersion: d.WatcherVersion, Model: d.Model, ModelVersion: d.ModelVersion,
-		Outcome: d.Outcome, Reason: d.Reason, P: d.P, Summary: d.Summary, Lane: d.Lane, Specialist: d.Specialist, SpecialistModel: d.SpecialistModel, CostUSD: d.CostUSD, LatencyMS: d.LatencyMS,
+		Outcome: d.Outcome, Reason: d.Reason, P: d.P, Summary: d.Summary, Lane: d.Lane, Subagent: d.Subagent, SubagentModel: d.SubagentModel, CostUSD: d.CostUSD, LatencyMS: d.LatencyMS,
 	}
 	if d.Outcome != Drop {
 		delete(view, "event") // the canonical event is one /message call away
