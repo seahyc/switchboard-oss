@@ -14,13 +14,13 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
-func requestDaemon(t *testing.T, req BotRequests) (*Daemon, *fakeBotConnector) {
+func requestDaemon(t *testing.T, req BotRequests) (*Daemon, *itemBotConnector) {
 	t.Helper()
 	d, err := New(Config{DBPath: ":memory:", BotAllow: []string{"lark:ou_me", "lark:ou_colleague"}, BotGroupWindow: 24 * time.Hour, BotRequests: req})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	fc := newItemBot()
 	d.Register(fc)
 	return d, fc
 }
@@ -36,15 +36,15 @@ func ack(id, chat string) connectors.BotSendRequest {
 func TestBotRequestsOffByDefault(t *testing.T) {
 	d, fc := requestDaemon(t, BotRequests{})
 	ctx := context.Background()
-	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_team", "ou_stranger"))
-	res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+	fileItem(t, d, fc, mention("lark:om_s1", "lark:oc_team", "ou_stranger"))
+	res, err := d.InboxAs(ctx, botAccount, fromStart, 10)
 	if err != nil || len(res.Items) != 0 {
 		t.Fatalf("without -bot-request-window a stranger's mention stays hidden: %+v err=%v", res, err)
 	}
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_team")); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_team")); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("no acknowledgement without requests: %v", err)
 	}
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("no decision without requests: %v", err)
 	}
 	if len(fc.sent) != 0 {
@@ -55,10 +55,10 @@ func TestBotRequestsOffByDefault(t *testing.T) {
 func TestBotRequestsInTheInbox(t *testing.T) {
 	d, fc := requestDaemon(t, BotRequests{Window: 2 * time.Hour})
 	ctx := context.Background()
-	fc.inbox(ctx, mention("lark:om_c1", "lark:oc_team", "ou_colleague"))
-	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_team", "ou_stranger"))
-	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_s2", Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM, SenderID: "ou_stranger", Text: "hi"})
-	res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+	fileItem(t, d, fc, mention("lark:om_c1", "lark:oc_team", "ou_colleague"))
+	fileItem(t, d, fc, mention("lark:om_s1", "lark:oc_team", "ou_stranger"))
+	fileItem(t, d, fc, connectors.BotInboxItem{ID: "lark:om_s2", Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM, SenderID: "ou_stranger", Text: "hi"})
+	res, err := d.InboxAs(ctx, botAccount, fromStart, 10)
 	if err != nil || len(res.Items) != 3 {
 		t.Fatalf("inbox: %+v err=%v", res, err)
 	}
@@ -77,7 +77,7 @@ func TestBotRequestsInTheInbox(t *testing.T) {
 		}
 	}
 	// The colleague is served as before.
-	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_team", Text: "answer", ReplyTo: "lark:om_c1", InThread: true}); err != nil {
+	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_team", Text: "answer", ReplyTo: "lark:om_c1", InThread: true}); err != nil {
 		t.Fatalf("colleague answered directly: %v", err)
 	}
 }
@@ -85,8 +85,8 @@ func TestBotRequestsInTheInbox(t *testing.T) {
 func TestBotRequestAcknowledgedOnce(t *testing.T) {
 	d, fc := requestDaemon(t, BotRequests{Window: 2 * time.Hour})
 	ctx := context.Background()
-	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
-	fc.inbox(ctx, mention("lark:om_c1", "lark:oc_team", "ou_colleague"))
+	fileItem(t, d, fc, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
+	fileItem(t, d, fc, mention("lark:om_c1", "lark:oc_team", "ou_colleague"))
 
 	bad := []connectors.BotSendRequest{
 		{ChatID: "lark:oc_other", Text: "hi", ReplyTo: "lark:om_other", AckFor: "lark:om_s1"},                  // not a reply to it
@@ -97,21 +97,21 @@ func TestBotRequestAcknowledgedOnce(t *testing.T) {
 		ack("lark:om_unknown", "lark:oc_other"), // nothing filed
 	}
 	for i, req := range bad {
-		if _, err := d.BotSend(ctx, req); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		if _, err := d.SendAs(ctx, botAccount, req); !errors.Is(err, connectors.ErrBotNotAllowed) {
 			t.Fatalf("bad ack %d: %v", i, err)
 		}
 	}
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); err != nil {
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_other")); err != nil {
 		t.Fatalf("first ack: %v", err)
 	}
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotRateLimited) {
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotRateLimited) {
 		t.Fatalf("second ack: %v", err)
 	}
 	// Before a decision nothing else reaches the chat.
-	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "the answer", ReplyTo: "lark:om_s1", InThread: true}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "the answer", ReplyTo: "lark:om_s1", InThread: true}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("answer before approval: %v", err)
 	}
-	if err := d.BotReact(ctx, "lark:om_s1", "Get"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if err := d.ReactAs(ctx, botAccount, "", "lark:om_s1", "Get"); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("react before approval: %v", err)
 	}
 	if len(fc.sent) != 1 {
@@ -127,7 +127,7 @@ func TestBotRequestAckCaps(t *testing.T) {
 		if id[0] == 'b' {
 			chat = "lark:oc_b"
 		}
-		fc.inbox(ctx, mention("lark:om_"+id, chat, "ou_s_"+id))
+		fileItem(t, d, fc, mention("lark:om_"+id, chat, "ou_s_"+id))
 	}
 	steps := []struct {
 		id, chat string
@@ -140,7 +140,7 @@ func TestBotRequestAckCaps(t *testing.T) {
 		{"b2", "lark:oc_b", false}, // per day
 	}
 	for _, s := range steps {
-		_, err := d.BotSend(ctx, ack("lark:om_"+s.id, s.chat))
+		_, err := d.SendAs(ctx, botAccount, ack("lark:om_"+s.id, s.chat))
 		if s.ok != (err == nil) || (!s.ok && !errors.Is(err, connectors.ErrBotRateLimited)) {
 			t.Fatalf("ack %s: %v", s.id, err)
 		}
@@ -150,22 +150,22 @@ func TestBotRequestAckCaps(t *testing.T) {
 func TestBotRequestApproved(t *testing.T) {
 	d, fc := requestDaemon(t, BotRequests{Window: 2 * time.Hour})
 	ctx := context.Background()
-	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
-	fc.inbox(ctx, mention("lark:om_s2", "lark:oc_other", "ou_stranger"))
-	until, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{})
+	fileItem(t, d, fc, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
+	fileItem(t, d, fc, mention("lark:om_s2", "lark:oc_other", "ou_stranger"))
+	until, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{})
 	if err != nil || time.Until(until) < time.Hour {
 		t.Fatalf("approve: until=%v err=%v", until, err)
 	}
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("a decision is made once: %v", err)
 	}
-	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "the answer", ReplyTo: "lark:om_s1", InThread: true}); err != nil {
+	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "the answer", ReplyTo: "lark:om_s1", InThread: true}); err != nil {
 		t.Fatalf("answer the approved request: %v", err)
 	}
-	if _, err := d.BotSendFile(ctx, connectors.BotFileRequest{ChatID: "lark:oc_other", ReplyTo: "lark:om_s1", InThread: true, Name: "a.csv", Data: []byte("a")}); err != nil {
+	if _, err := d.SendFileAs(ctx, botAccount, connectors.BotFileRequest{ChatID: "lark:oc_other", ReplyTo: "lark:om_s1", InThread: true, Name: "a.csv", Data: []byte("a")}); err != nil {
 		t.Fatalf("file to the approved request: %v", err)
 	}
-	if err := d.BotReact(ctx, "lark:om_s1", "Get"); err != nil {
+	if err := d.ReactAs(ctx, botAccount, "", "lark:om_s1", "Get"); err != nil {
 		t.Fatalf("react in its chat: %v", err)
 	}
 	// Only that request: not the chat at large, nor another request there.
@@ -174,11 +174,11 @@ func TestBotRequestApproved(t *testing.T) {
 		{ChatID: "lark:oc_other", Text: "x", ReplyTo: "lark:om_s2"},
 		{ChatID: "lark:oc_elsewhere", Text: "x", ReplyTo: "lark:om_s1"},
 	} {
-		if _, err := d.BotSend(ctx, req); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		if _, err := d.SendAs(ctx, botAccount, req); !errors.Is(err, connectors.ErrBotNotAllowed) {
 			t.Fatalf("send %+v: %v", req, err)
 		}
 	}
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("no ack after approval: %v", err)
 	}
 }
@@ -186,15 +186,15 @@ func TestBotRequestApproved(t *testing.T) {
 func TestBotRequestApprovalExpires(t *testing.T) {
 	d, fc := requestDaemon(t, BotRequests{Window: 2 * time.Hour})
 	ctx := context.Background()
-	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
+	fileItem(t, d, fc, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
 	past := time.Now().Add(-3 * time.Hour)
 	if err := d.store.DecideBotRequest(ctx, event.PlatformLark, "lark:om_s1", "lark:oc_other", store.BotRequestApproved, past, past.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "late", ReplyTo: "lark:om_s1"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "late", ReplyTo: "lark:om_s1"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("an approval past its window lets nothing through: %v", err)
 	}
-	if err := d.BotReact(ctx, "lark:om_s1", "Get"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if err := d.ReactAs(ctx, botAccount, "", "lark:om_s1", "Get"); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("react after the window: %v", err)
 	}
 }
@@ -202,23 +202,23 @@ func TestBotRequestApprovalExpires(t *testing.T) {
 func TestBotRequestRejectedClosesOnce(t *testing.T) {
 	d, fc := requestDaemon(t, BotRequests{Window: 2 * time.Hour})
 	ctx := context.Background()
-	fc.inbox(ctx, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); err != nil {
+	fileItem(t, d, fc, mention("lark:om_s1", "lark:oc_other", "ou_stranger"))
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_other")); err != nil {
 		t.Fatal(err)
 	}
-	if until, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); err != nil || !until.IsZero() {
+	if until, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); err != nil || !until.IsZero() {
 		t.Fatalf("reject: %v %v", until, err)
 	}
-	if _, err := d.BotSend(ctx, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "answer anyway", ReplyTo: "lark:om_s1"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_other", Text: "answer anyway", ReplyTo: "lark:om_s1"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("no answer after a rejection: %v", err)
 	}
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); err != nil {
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_other")); err != nil {
 		t.Fatalf("one closing note: %v", err)
 	}
-	if _, err := d.BotSend(ctx, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.SendAs(ctx, botAccount, ack("lark:om_s1", "lark:oc_other")); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("a second closing note: %v", err)
 	}
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if _, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("approve after reject: %v", err)
 	}
 	if len(fc.sent) != 2 {

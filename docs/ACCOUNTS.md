@@ -55,15 +55,15 @@ entry with its own `config_dir`.
 
 ### The bot inbox is a view of the bot's feed
 
-With the bot account on, `GET /bot/inbox` reads the bot account's feed and
-keeps what addresses the bot (a direct message, a group message that mentions
-it, a group reply in a thread with it), decided from the archived message by
-the same rules as on arrival, then applies `-bot-allow-file`,
-`-bot-group-window` and `-bot-request-window` as before. The response and
-`after=` are unchanged. A view item's `seq` is its feed seq plus 2^40, so a
-`seq` a reader kept from the older bot inbox table is recognised and moved to
-the first message it had not read. The table is still written for that and for
-the `/bot/*` allow checks, until it is removed.
+With the bot account on, `GET /accounts/<bot>/inbox` reads the bot account's
+feed and keeps what addresses the bot (a direct message, a group message that
+mentions it, a group reply in a thread with it), decided from the archived
+message by the same rules as on arrival, then applies `-bot-allow-file`,
+`-bot-group-window` and `-bot-request-window`. An item's `seq` is its feed seq
+plus 2^40, as the retired `GET /bot/inbox` gave it, so a reader's cursor
+carries over. A `seq` a reader kept from the older bot inbox table (now
+`bot_inbox_archive`, no longer written) is recognised and moved to the first
+message it had not read.
 
 ### People across apps
 
@@ -79,7 +79,8 @@ account of any app or an account that is not yours, through that account's own
 instance. A bot writes in a direct chat where someone it serves wrote to it in
 the last two weeks, or a group where one of them addressed it within
 `-bot-group-window`, judged from its own account's feed. What a bot sends is
-filed under its account. `/bot/*` stays as the alias for the first app's bot.
+filed under its account. The `/bot/*` endpoints and the bot credential that
+served the first app's bot were retired; these replaced them.
 
 ## Lark Mail
 

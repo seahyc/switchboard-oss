@@ -4,8 +4,9 @@ package lark
 // as the app, so every im.message.receive_v1 it gets was delivered to the bot: a
 // direct chat with the bot, or a group message the bot may see. Those that
 // address the bot (any direct message; a group message that mentions it, or
-// that replies in a thread the bot is part of) go to the bot inbox as well as
-// the archive, for an agent that answers as the bot.
+// that replies in a thread the bot is part of) make the bot account's inbox
+// (connectors.BotInboxView, read from the archive), for an agent that answers
+// as the bot.
 // BotSend and BotReact act with the app's tenant token, so they always appear as
 // the bot and never as the user whose token the rest of this connector holds.
 
@@ -29,13 +30,6 @@ import (
 // botInfoRetry is how long a failed bot-identity lookup is remembered before
 // the next message tries again.
 const botInfoRetry = time.Minute
-
-// SetBotInbox implements connectors.BotMessenger.
-func (c *Connector) SetBotInbox(fn func(context.Context, connectors.BotInboxItem)) {
-	c.mu.Lock()
-	c.botInbox = fn
-	c.mu.Unlock()
-}
 
 // BotIdentity implements connectors.BotMessenger: the bot's open_id and name,
 // fetched once from /bot/v3/info.
@@ -87,14 +81,17 @@ func parseBotInfo(body []byte) (connectors.BotIdentity, error) {
 	return connectors.BotIdentity{ID: r.Bot.OpenID, Name: r.Bot.AppName}, nil
 }
 
-// toBotInbox passes a live message to the bot inbox when it addresses the bot.
-// archivedText is the message's stored text, which replaces the item's text
-// for a merge_forward (whose own content is only a placeholder).
-func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV1, archivedText string) {
+// followAddressedDocLinks follows the Lark documents linked in a live message
+// that addresses the bot (the bot follows a file when it is sent its link;
+// docevents.go). It replaced the filing of that message in the retired bot
+// inbox table, which did the same. archivedText is the message's stored text,
+// which replaces the item's text for a merge_forward (whose own content is
+// only a placeholder).
+func (c *Connector) followAddressedDocLinks(ctx context.Context, ev *larkim.P2MessageReceiveV1, archivedText string) {
 	c.mu.Lock()
-	sink := c.botInbox
+	on := c.docLinks != nil
 	c.mu.Unlock()
-	if sink == nil {
+	if !on {
 		return
 	}
 	bot, err := c.BotIdentity(ctx)
@@ -106,8 +103,6 @@ func (c *Connector) toBotInbox(ctx context.Context, ev *larkim.P2MessageReceiveV
 	inThread := func(ids []string) (string, bool) { return c.botInThread(ctx, bot.ID, ids) }
 	if item, ok := botInboxItemIn(ev, bot.ID, bot.Name, inThread); ok {
 		useForwardedText(&item, archivedText)
-		c.nameBotInboxItem(ctx, &item)
-		sink(ctx, item)
 		c.followDocLinks(item.Text, item.SenderID)
 	}
 }

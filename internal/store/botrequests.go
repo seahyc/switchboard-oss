@@ -148,16 +148,3 @@ func (s *Store) BotRequestChatOpen(ctx context.Context, chatID string, now time.
 	}
 	return n > 0, nil
 }
-
-// BotInboxItemJSON returns the stored item of a bot inbox message.
-func (s *Store) BotInboxItemJSON(ctx context.Context, id string) ([]byte, bool, error) {
-	var item string
-	err := s.db.QueryRowContext(ctx, `SELECT item FROM bot_inbox WHERE event_id = ?`, id).Scan(&item)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("bot inbox item: %w", err)
-	}
-	return []byte(item), true, nil
-}

@@ -38,7 +38,7 @@ func TestSendAsNeedsSendAs(t *testing.T) {
 	}
 	defer st.Close()
 	be := &sendAsBackend{fakeBackend: &fakeBackend{st: st}}
-	h := SecureHandler(NewServer(be, NewHub()).Handler(), Policy{AdminToken: "admin", ReadToken: "reader", BotToken: "bot",
+	h := SecureHandler(NewServer(be, NewHub()).Handler(), Policy{AdminToken: "admin", ReadToken: "reader",
 		Subscribers: []Subscriber{
 			{Name: "chris", TokenSHA256: hashOf("chris"), Scope: store.Scope{Accounts: []string{"lark:*"}}, SendAs: []string{"lark:ou_bot"}},
 			{Name: "mamba", TokenSHA256: hashOf("mamba"), Scope: store.Scope{Accounts: []string{"telegram:*"}}},
@@ -66,7 +66,7 @@ func TestSendAsNeedsSendAs(t *testing.T) {
 		{"/accounts/lark:ou_me/send", "chris", 403},  // not in send_as
 		{"/accounts/lark:ou_bot/send", "mamba", 403}, // no send_as
 		{"/accounts/lark:ou_bot/send", "reader", 403},
-		{"/accounts/lark:ou_bot/send", "bot", 403}, // the bot credential keeps to /bot/*
+		{"/accounts/lark:ou_bot/send", "bot", 401}, // no bot credential any more
 		{"/accounts/lark:ou_bot/send", "admin", 200},
 		{"/accounts/lark:ou_bot/delete", "chris", 403},
 		{"/send", "chris", 403}, // a subscriber never sends as the user

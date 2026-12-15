@@ -286,7 +286,7 @@ func (s *Server) handleAccountBot(w http.ResponseWriter, r *http.Request, accoun
 	}
 }
 
-// botFileRequest reads a multipart file send (as POST /bot/file takes it).
+// botFileRequest reads a multipart file send.
 func botFileRequest(r *http.Request) (connectors.BotFileRequest, error) {
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		return connectors.BotFileRequest{}, fmt.Errorf("multipart form: %w", err)

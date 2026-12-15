@@ -16,7 +16,7 @@ func TestBotInboxShowsTheThreadOfAMessageWithoutAMention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	fc := newItemBot()
 	d.Register(fc)
 	ctx := context.Background()
 	base := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)
@@ -40,14 +40,14 @@ func TestBotInboxShowsTheThreadOfAMessageWithoutAMention(t *testing.T) {
 	put("om_new", "ou_a", "Alice Example", "can you two go ahead", "omt_1", "lark:om_root", time.Duration(last)*time.Second)
 	put("om_after", "ou_b", "Bob Example", "later", "omt_1", "lark:om_root", time.Duration(last+1)*time.Second)
 
-	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_new", Platform: event.PlatformLark, ChatID: "lark:oc_g", ChatType: event.ChatGroup,
+	fileItem(t, d, fc, connectors.BotInboxItem{ID: "lark:om_new", Platform: event.PlatformLark, ChatID: "lark:oc_g", ChatType: event.ChatGroup,
 		ThreadID: "omt_1", RootID: "lark:om_root", ParentID: "lark:om_root", SenderID: "ou_a", MsgType: "text",
 		Text: "can you two go ahead", TS: base.Add(time.Duration(last) * time.Second).Format(time.RFC3339),
 		Via: "thread", Reason: connectors.ReasonThreadRoot, ReasonID: "lark:om_root"})
-	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_m", Platform: event.PlatformLark, ChatID: "lark:oc_g", ChatType: event.ChatGroup,
+	fileItem(t, d, fc, connectors.BotInboxItem{ID: "lark:om_m", Platform: event.PlatformLark, ChatID: "lark:oc_g", ChatType: event.ChatGroup,
 		ThreadID: "omt_1", RootID: "lark:om_root", SenderID: "ou_a", MsgType: "text", Text: "hi", Reason: connectors.ReasonMention})
 
-	res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+	res, err := d.InboxAs(ctx, botAccount, fromStart, 10)
 	if err != nil || len(res.Items) != 2 {
 		t.Fatalf("inbox=%+v err=%v", res, err)
 	}

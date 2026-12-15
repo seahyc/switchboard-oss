@@ -98,24 +98,31 @@ func TestReadCredentialIsRedactedAdminIsNot(t *testing.T) {
 	}
 }
 
-func TestReaderOfTheBotInboxIsRedacted(t *testing.T) {
+// The read credential is refused a bot account's inbox (send_as); a runtime
+// whose send_as names the account reads it as it was written.
+func TestBotAccountInboxIsReadOnlyByItsRuntime(t *testing.T) {
 	body := `{"items":[{"text":"Your OTP is 482913"}],"last_seq":1}`
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !maySendAs(r, "lark:ou_bot") {
+			http.Error(w, "send_as", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(body))
 	})
-	get := func(token string) string {
+	subs := []Subscriber{{Name: "runtime", TokenSHA256: hashOf("runtime"), SendAs: []string{"lark:ou_bot"}}}
+	get := func(token string) (int, string) {
 		rec := httptest.NewRecorder()
-		r := httptest.NewRequest("GET", "http://127.0.0.1:8717/bot/inbox?platform=lark", nil)
+		r := httptest.NewRequest("GET", "http://127.0.0.1:8717/accounts/lark:ou_bot/inbox", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
-		SecureHandler(h, Policy{AdminToken: "admin", ReadToken: "reader", BotToken: "bot"}).ServeHTTP(rec, r)
-		return rec.Body.String()
+		SecureHandler(h, Policy{AdminToken: "admin", ReadToken: "reader", Subscribers: subs}).ServeHTTP(rec, r)
+		return rec.Code, rec.Body.String()
 	}
-	if got := get("reader"); strings.Contains(got, "482913") || !strings.Contains(got, redactedCode) {
-		t.Errorf("reader saw the bot inbox unredacted: %s", got)
+	if code, got := get("reader"); code != http.StatusForbidden || strings.Contains(got, "482913") {
+		t.Errorf("the reader read the bot's inbox: %d %s", code, got)
 	}
-	if got := get("bot"); got != body {
-		t.Errorf("the bot saw %s", got)
+	if code, got := get("runtime"); code != 200 || got != body {
+		t.Errorf("the runtime saw %d %s", code, got)
 	}
 }
 

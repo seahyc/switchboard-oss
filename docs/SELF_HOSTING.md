@@ -97,70 +97,54 @@ These limits bound mistakes. They do not replace asking the person before each s
 
 A connector can have a bot of its own, separate from your account: on Lark, the app whose credentials Switchboard
 uses has a bot. Messages people address to that bot (a direct chat with it, or a group message that @mentions it) are
-archived like any other and also filed in a bot inbox. An agent can read that inbox and reply as the bot, so people
-talk to the agent without anything being sent as you.
+archived like any other, as sightings of the bot's own account. An agent reads them from that account's inbox and
+replies as the bot, so people talk to the agent without anything being sent as you.
 
 ### A bot account
 
-With the accounts file listing the app's bot ([ACCOUNTS.md](ACCOUNTS.md)), an
-agent acts as the bot with a subscriber credential whose `send_as` names the
-bot account ([SUBSCRIBERS.md](SUBSCRIBERS.md)):
+List the app's bot in the accounts file ([ACCOUNTS.md](ACCOUNTS.md)) and give the agent a subscriber credential whose
+`send_as` names the bot account ([SUBSCRIBERS.md](SUBSCRIBERS.md)), with an empty scope if it should read nothing
+else. It can:
 
 | Call | What it does |
 |---|---|
-| `GET /accounts/<bot>/inbox?after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`: the bot account's feed, filtered to what addresses the bot. Start with `after=-1`. Same items and seqs as `GET /bot/inbox`'s view. |
+| `GET /accounts/<bot>/inbox?after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`: the bot account's feed, filtered to what addresses the bot. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. |
 | `GET /accounts/<bot>/identity` | The bot's id and name. |
-| `POST /accounts/<bot>/send` | As `/bot/send` below, `ack_for` included. |
-| `POST /accounts/<bot>/edit`, `/react`, `/file` | As `/bot/edit`, `/bot/react`, `/bot/file`. |
-| `POST /accounts/<bot>/request` | As `/bot/request`. |
-| `POST /accounts/<bot>/task` | As `/bot/task` (`platform` may be left out). |
+| `POST /accounts/<bot>/send` | `{chat_id, text, plain?, card?, reply_to?, in_thread?, key?, ack_for?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. With `card: true` the text goes as a card the bot can edit later, for a message that shows progress. `ack_for` is below. |
+| `POST /accounts/<bot>/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
+| `POST /accounts/<bot>/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
+| `POST /accounts/<bot>/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
+| `POST /accounts/<bot>/request` | `{message_id, decision, at?, sig?}`: the owner's decision (`approve` or `reject`) on a request from someone off the allow list (see below). |
+| `POST /accounts/<bot>/task` | `{task_guid, op, …}`: the bot's work on a task given to it (Lark task agents, see [LARKTASK.md](LARKTASK.md)): `comment` (`text`), `status` (`status` 1 to 4: not started, running, waiting for a person, done; `progress` a short line), `steps` (`steps`, the task's step log) or `report` (`state` running, blocked, completed, stopped or failed, for `execution_id`). Only a task assigned to this app and made by someone on the allow list. |
 
-Who the bot may write to is judged from the bot account's own sightings in the
-archive, with the same rules as below. The `/bot/*` endpoints and their bot
-credential are the older form of the same, for one Lark app.
-
-Start the daemon with a bot credential:
-
-```sh
-~/.local/bin/switchboardd -bot-token-file "$HOME/.switchboard/bot.token"
-```
-
-The file is created (mode `600`) when it is missing. Give the agent this credential and nothing else. It can:
-
-| Call | What it does |
-|---|---|
-| `GET /bot/inbox?platform=lark&after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. When the accounts file lists the app's bot, this is a view of the bot account's feed (see [ACCOUNTS.md](ACCOUNTS.md)); a `seq` kept from before moves over by itself. |
-| `GET /bot/identity?platform=lark` | The bot's id and name. |
-| `POST /bot/send` | `{chat_id, text, plain?, reply_to?, in_thread?, key?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. |
-| `POST /bot/send` with `card: true` | Sends `text` (Markdown) as a card the bot can edit later, for a message that shows progress. |
-| `POST /bot/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
-| `POST /bot/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
-| `POST /bot/request` | `{message_id, decision, at?, sig?}`: the owner's decision (`approve` or `reject`) on a request from someone off the allow list (see below). |
-| `POST /bot/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
-| `POST /bot/task` | `{platform, task_guid, op, …}`: the bot's work on a task given to it (Lark task agents, see [LARKTASK.md](LARKTASK.md)): `comment` (`text`), `status` (`status` 1 to 4: not started, running, waiting for a person, done; `progress` a short line), `steps` (`steps`, the task's step log) or `report` (`state` running, blocked, completed, stopped or failed, for `execution_id`). Only a task assigned to this app and made by someone on the allow list. |
+The `/bot/*` endpoints and the bot credential (`-bot-token-file`) that served one Lark app's bot were retired: the
+account endpoints above replaced them. The old flags are accepted and ignored, with a warning. The table the old
+endpoints read, `bot_inbox`, is kept as `bot_inbox_archive`, and a `seq` a reader kept from it still moves over to
+the account's inbox by itself.
 
 Each inbox entry has the message id, chat id and type (`dm` or `group`), the thread, root and parent ids, the sender's
 id (a Lark `open_id`) and the text, with other people's mentions shown as `@Name` and the bot's own mention removed.
-Switchboard files every addressed message. `reason` says why it is there: `dm`, `mention`, `thread_reply` (a group
-reply, without a mention, to a message the app sent or that mentions the bot) or `thread_root` (a group message,
-without a mention, in a thread whose first message is one of those); `reason_id` names that message. Only `dm` and
-`mention` say the message is for the bot: people in a thread the app started may be talking to each other, and other
-programs may send with the same app. So a thread item also carries `thread`, the thread's earlier messages from the
-archive (its first message and the latest 30 before this one, each with sender, `from_app` and text), for the agent to
-judge whether the message is meant for it. `via: "thread"` marks the same items, as before.
+`reason` says why it is there: `dm`, `mention`, `thread_reply` (a group reply, without a mention, to a message the app
+sent or that mentions the bot) or `thread_root` (a group message, without a mention, in a thread whose first message
+is one of those); `reason_id` names that message. Only `dm` and `mention` say the message is for the bot: people in a
+thread the app started may be talking to each other, and other programs may send with the same app. So a thread item
+also carries `thread`, the thread's earlier messages from the archive (its first message and the latest 30 before this
+one, each with sender, `from_app` and text), for the agent to judge whether the message is meant for it.
+`via: "thread"` marks the same items.
 
 To let the bot serve only some people, list them in a private file (mode `600`), one `<platform>:<user id>` per line
-(`lark:ou_…`), and pass `-bot-allow-file` (or `SWITCHBOARD_BOT_ALLOW_FILE`). Then:
+(`lark:ou_…`), and pass `-bot-allow-file` (or `SWITCHBOARD_BOT_ALLOW_FILE`). A bot account may also have its own list
+in the accounts file. Then:
 
-- `GET /bot/inbox` returns only their direct messages to the bot; group mentions and other people's messages stay
-  out of it (they are still archived).
-- `/bot/send` and `/bot/file` are refused (`403`) unless `chat_id` is a direct chat in which one of them wrote to the
-  bot in the last 14 days, and `/bot/edit` and `/bot/react` unless the message is in such a chat.
+- the inbox returns only their direct messages to the bot; group mentions and other people's messages stay out of it
+  (they are still archived).
+- `send` and `file` are refused (`403`) unless `chat_id` is a direct chat in which one of them wrote to the bot in the
+  last 14 days, and `edit` and `react` unless the message is in such a chat.
 
 To serve them in group chats too, add `-bot-group-window` (`24h`, say). Then:
 
-- `GET /bot/inbox` also returns their group messages that @mention the bot. Group messages from anyone else, and a
-  mention of everyone (@all), stay out of it.
+- the inbox also returns their group messages that @mention the bot. Group messages from anyone else, and a mention of
+  everyone (@all), stay out of it.
 - The bot may send, send files, edit and react in a group for that long after one of them mentioned it there (in a
   thread, by replying to the mention with `in_thread`). A group nobody on the list mentioned it in recently is
   refused like any other chat.
@@ -169,20 +153,20 @@ Without the window (the default) only direct chats are served.
 
 To take requests from everyone else for the bot's owner to approve, add `-bot-request-window` (`2h`, say). Then:
 
-- `GET /bot/inbox` also returns anyone else's direct messages to the bot and group messages that @mention it, with
+- the inbox also returns anyone else's direct messages to the bot and group messages that @mention it, with
   `"class": "needs_approval"` on the entry. A mention of everyone (@all) is not a mention of the bot and stays out.
   The item carries `sender_name` and, for a group, `chat_name` when Lark gives them.
-- Before the owner decides, `POST /bot/send` with `ack_for` set to the request's message id posts one short note
-  (500 bytes at most, not a card) in reply to it: `reply_to` must be that message. A second one is refused (`429`), and
-  so is one past `-bot-request-chat-acks` (default 3) requests acknowledged in that chat, or
-  `-bot-request-daily-acks` (default 20) in all chats, in the last 24 hours.
-- `POST /bot/request` `{message_id, decision}` records the owner's decision, once: `"approve"` lets the bot reply to that
-  request (`reply_to` it, in its thread with `in_thread`) and react and edit in its chat for the window, and answers
+- Before the owner decides, `send` with `ack_for` set to the request's message id posts one short note (500 bytes at
+  most, not a card) in reply to it: `reply_to` must be that message. A second one is refused (`429`), and so is one
+  past `-bot-request-chat-acks` (default 3) requests acknowledged in that chat, or `-bot-request-daily-acks`
+  (default 20) in all chats, in the last 24 hours.
+- `request` `{message_id, decision}` records the owner's decision, once: `"approve"` lets the bot reply to that request
+  (`reply_to` it, in its thread with `in_thread`) and react and edit in its chat for the window, and answers
   `open_until`; `"reject"` lets it post one closing note with `ack_for`. Nothing else reaches that chat.
 
-Switchboard does not ask the owner: the agent that reads the inbox does, and calls `/bot/request` with the answer. On
-its own that means anything holding the bot credential can approve a stranger. So that an approval is the owner's, set
-either or both of these:
+Switchboard does not ask the owner: the agent that reads the inbox does, and calls `request` with the answer. On its
+own that means anything holding the bot account's credential can approve a stranger. So that an approval is the
+owner's, set either or both of these:
 
 - `-bot-request-owner-chats` lists the owner's direct chats with the bot, as archived from the owner's own account
   (for example `telegram:user:<bot user id>`). An approval then counts only if the owner said so there: a message from
@@ -190,24 +174,23 @@ either or both of these:
   `reply only`, in reply to a message of the bot's that contains the request's message id. The agent posts its
   question to the owner with that id in it. When the owner's answer has not been archived yet, the call is refused
   (`403`), and the agent retries for a short while.
-- `-bot-request-signers` is a file of Ed25519 public keys (base64, one per line). `POST /bot/request` with `at` (RFC
-  3339) and `sig` (base64 Ed25519 over `switchboard bot request\n<message_id>\napprove\n<at>`) by one of them also
-  proves an approval, if `at` is no older than 30 minutes. Use it for an owner console that holds the private key
-  where the bot cannot reach it.
+- `-bot-request-signers` is a file of Ed25519 public keys (base64, one per line). `request` with `at` (RFC 3339) and
+  `sig` (base64 Ed25519 over `switchboard bot request\n<message_id>\napprove\n<at>`) by one of them also proves an
+  approval, if `at` is no older than 30 minutes. Use it for an owner console that holds the private key where the bot
+  cannot reach it.
 
-A rejection needs no proof. Keep the bot credential away from anything the request's author could steer anyway.
+A rejection needs no proof. Keep the bot account's credential away from anything the request's author could steer
+anyway.
 
 Without the file the bot can post in any chat it is in, and the inbox shows everyone; deciding whom the agent obeys is
-then the agent's job alone. Set it whenever the agent's sandbox could leak the bot credential.
+then the agent's job alone. Set it whenever the agent's sandbox could leak its credential.
 
-- The bot credential is refused everywhere else: it cannot read the archive, search, stream events or send as you.
-  The read token can read the bot inbox but cannot send as the bot.
+- A subscriber credential acts only as the accounts its `send_as` lists; the read token cannot act as a bot account.
 - Sending as the bot does not need `-allow-outbound`, and the outbound allow list does not apply (`-bot-allow-file`
-  does). `-bot-rate-per-min` (default 30) and `-bot-rate-per-day` (default 1000) cap it
-  separately from your own sends.
-- What the bot sends is archived as the bot's message, never as yours.
+  does). Each bot account has its own rate caps (the accounts file), separate from your own sends.
+- What the bot sends is archived as the bot account's message, never as yours.
 - On Lark the bot receives group messages only when it is mentioned, unless the app has the permission to read every
-  group message; either way only mentions reach the inbox.
+  group message; either way only what addresses the bot reaches the inbox.
 
 ## Settings and secrets
 

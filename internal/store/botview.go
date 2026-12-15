@@ -89,12 +89,15 @@ func (s *Store) SightingSeq(ctx context.Context, eventID, account string) (int64
 	return seq, true, nil
 }
 
-// BotInboxAfter lists the bot inbox's own entries after seq after (event id,
-// arrival), oldest first: what a reader with an old bot inbox cursor has not
-// read yet.
+// BotInboxAfter lists the archived bot inbox table's entries after seq after
+// (event id, arrival), oldest first: what a reader with a cursor kept from the
+// retired table had not read yet. None when there is no archive.
 func (s *Store) BotInboxAfter(ctx context.Context, platform string, after int64, limit int) ([]BotInboxRef, error) {
+	if ok, err := s.botInboxArchived(ctx); err != nil || !ok {
+		return nil, err
+	}
 	rows, err := s.roDB.QueryContext(ctx,
-		`SELECT event_id, received_at FROM bot_inbox WHERE platform = ? AND seq > ? ORDER BY seq LIMIT ?`, platform, after, limit)
+		`SELECT event_id, received_at FROM `+botInboxArchive+` WHERE platform = ? AND seq > ? ORDER BY seq LIMIT ?`, platform, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("bot inbox: after: %w", err)
 	}

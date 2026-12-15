@@ -62,7 +62,7 @@ func main() {
 		outboundAllow         = flag.String("outbound-allow-file", "", "private file listing the only recipients outbound actions may reach, one chat id or <platform>:* per line (default: every recipient)")
 		outboundPerMin        = flag.Int("outbound-rate-per-min", api.DefaultOutboundPerMinute, "cap on outbound actions per minute across all recipients (0 = no cap)")
 		outboundPerDay        = flag.Int("outbound-rate-per-day", api.DefaultOutboundPerDay, "cap on outbound actions per 24 hours across all recipients (0 = no cap)")
-		botTokenFile          = flag.String("bot-token-file", "", "private bot API credential file, generated when missing; empty disables it. The bot credential reads only the bot inbox and sends only as a connector's own bot (the Lark app's bot), never as the user")
+		_                     = flag.String("bot-token-file", "", "deprecated and ignored: the bot credential and /bot/* were retired; a runtime acts as its bot account (POST /accounts/<account>/send, GET …/inbox) with a subscriber credential whose send_as names it")
 		accountsFile          = flag.String("accounts-file", "", "private JSON file of further connected accounts, each its own connector instance (Gmail, Drive, Lark apps and their bots): {\"accounts\":[{\"id\",\"platform\",\"kind\",\"owner\",…}]}; see internal/accounts. The per-platform flags keep configuring the first (legacy) instance of each platform")
 		watchOn               = flag.Bool("watch", false, "run each subscriber's watchers (jq, versioned, dry-run replay) and decision models over its scoped feed; see docs/WATCHERS.md")
 		jevKeyFile            = flag.String("jev-key-file", "", "private file with TypeSafe's API key: the judge decision models ask (Jev). Held by the daemon, never given to a subscriber; empty: decisions that need a model go to the digest")
@@ -70,15 +70,15 @@ func main() {
 		jevCost               = flag.Float64("jev-cost-per-call", 0.002, "dollars one judge call counts against a subscriber's daily budget")
 		watchContextDir       = flag.String("watch-context-dir", "", "read-only directory decision models' context files are read from (a subscriber reads only the files its context_files allow)")
 		subscribersFile       = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
-		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot inbox shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
-		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /bot/send with ack_for), and after the owner's approval (POST /bot/request) reply to that request for this long (e.g. 2h; 0 = off)")
-		botRequestOwnerChats  = flag.String("bot-request-owner-chats", "", "with -bot-request-window, comma-separated chat ids (the owner's own direct chats with the bot, archived from the owner's account) where the owner approves requests: POST /bot/request approve then needs the owner's own \"approve\" there, replying to the bot's message that names the request id. Without this or -bot-request-signers the bot credential alone approves")
+		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot account's inbox (GET /accounts/<account>/inbox) shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
+		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot account's inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /accounts/<account>/send with ack_for), and after the owner's approval (POST /accounts/<account>/request) reply to that request for this long (e.g. 2h; 0 = off)")
+		botRequestOwnerChats  = flag.String("bot-request-owner-chats", "", "with -bot-request-window, comma-separated chat ids (the owner's own direct chats with the bot, archived from the owner's account) where the owner approves requests: POST /accounts/<account>/request approve then needs the owner's own \"approve\" there, replying to the bot's message that names the request id. Without this or -bot-request-signers the bot account's credential alone approves")
 		botRequestSigners     = flag.String("bot-request-signers", "", "with -bot-request-window, a file of Ed25519 public keys (base64, one per line) whose signature over \"switchboard bot request\\n<id>\\napprove\\n<at>\" also proves an approval (an owner console the bot cannot reach)")
 		botRequestAcksPerChat = flag.Int("bot-request-chat-acks", 3, "with -bot-request-window, the most requests acknowledged in one chat in 24 hours")
 		botRequestAcksPerDay  = flag.Int("bot-request-daily-acks", 20, "with -bot-request-window, the most requests acknowledged in all chats in 24 hours")
-		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
-		botPerMin             = flag.Int("bot-rate-per-min", 30, "cap on messages and reactions sent as a bot per minute (0 = no cap)")
-		botPerDay             = flag.Int("bot-rate-per-day", 1000, "cap on messages and reactions sent as a bot per 24 hours (0 = no cap)")
+		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot account's inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
+		_                     = flag.Int("bot-rate-per-min", 0, "deprecated and ignored: a bot account's sends are capped per account (the accounts file's rate limits)")
+		_                     = flag.Int("bot-rate-per-day", 0, "deprecated and ignored: a bot account's sends are capped per account (the accounts file's rate limits)")
 		slackTokenFile        = flag.String("slack-token-file", "", "private Slack user token file; set to enable polling")
 		slackChannels         = flag.String("slack-channels", "", "explicit comma-separated Slack channel ID allowlist")
 		slackInterval         = flag.Duration("slack-poll-interval", time.Minute, "Slack polling interval")
@@ -108,7 +108,7 @@ func main() {
 		larkMailAcct     = flag.String("larkmail-account", "", "your Lark Mail address, used in Lark Mail account and chat ids")
 		larkTaskLists    = flag.String("larktask-tasklists", "", "comma-separated Lark tasklist guids whose tasks are archived (Lark Tasks connector; shares the Lark connector's user session)")
 		larkTaskMine     = flag.Bool("larktask-my-tasks", false, "archive the Lark user's own open tasks, including ones colleagues assign (Lark Tasks connector)")
-		larkTaskAgent    = flag.Bool("larktask-agent", false, "the Lark app's bot is a task agent: archive the tasks assigned to the app, and Lark's task agent events for them from the app's connection (Lark Tasks connector; the bot works on them with POST /bot/task)")
+		larkTaskAgent    = flag.Bool("larktask-agent", false, "the Lark app's bot is a task agent: archive the tasks assigned to the app, and Lark's task agent events for them from the app's connection (Lark Tasks connector; the bot works on them with POST /accounts/<account>/task)")
 		larkDocsOn       = flag.Bool("lark-docs", false, "archive what happens in the Lark documents and Bases the Lark app's bot follows (record changes, edits, comments that mention it); the bot follows a file when it is shared with it or sent its link (Lark documents connector; enable the drive events in the app's console)")
 		larkDocsState    = flag.String("lark-docs-state", "", "Lark documents state file, the files followed (default: ~/.switchboard/larkdocs-state.json)")
 		larkTaskState    = flag.String("larktask-state", "", "Lark Tasks state file (default: ~/.switchboard/larktask-state.json)")
@@ -250,23 +250,12 @@ func main() {
 		logger.Error("read and admin credentials must differ")
 		os.Exit(1)
 	}
-	var botToken string
-	var botOutbound *api.OutboundGuard
-	if *botTokenFile != "" {
-		if botToken, err = api.LoadOrCreateToken(*botTokenFile); err != nil {
-			logger.Error("bot credential setup failed", "err", err)
-			os.Exit(1)
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "bot-token-file", "bot-rate-per-min", "bot-rate-per-day":
+			logger.Warn("flag is ignored: the bot credential and /bot/* were retired; a runtime acts as its bot account (/accounts/<account>/…) with a subscriber credential", "flag", "-"+f.Name)
 		}
-		if botToken == adminToken || botToken == readToken {
-			logger.Error("the bot credential must differ from the read and admin credentials")
-			os.Exit(1)
-		}
-		if botOutbound, err = api.NewOutboundGuard(api.OutboundConfig{PerMinute: *botPerMin, PerDay: *botPerDay}); err != nil {
-			logger.Error("bot limits", "err", err)
-			os.Exit(1)
-		}
-		logger.Info("bot credential enabled", "per_min", *botPerMin, "per_day", *botPerDay)
-	}
+	})
 	var subscribers []api.Subscriber
 	var dataClasses []store.DataClass
 	if *subscribersFile != "" {
@@ -277,9 +266,9 @@ func main() {
 		}
 		subscribers, dataClasses = sf.Subscribers, sf.OwnerOnly.Classes
 		for _, sub := range subscribers {
-			for _, other := range []string{adminToken, readToken, botToken} {
+			for _, other := range []string{adminToken, readToken} {
 				if sum := sha256.Sum256([]byte(other)); other != "" && strings.EqualFold(hex.EncodeToString(sum[:]), sub.TokenSHA256) {
-					logger.Error("a subscriber credential must differ from the admin, read and bot credentials", "subscriber", sub.Name)
+					logger.Error("a subscriber credential must differ from the admin and read credentials", "subscriber", sub.Name)
 					os.Exit(1)
 				}
 			}
@@ -301,10 +290,8 @@ func main() {
 			"request_window", botRequestWindow.String(), "request_chat_acks", *botRequestAcksPerChat, "request_daily_acks", *botRequestAcksPerDay,
 			"request_owner_chats", len(splitNonEmpty(*botRequestOwnerChats)), "request_signers", len(requestSigners))
 		if *botRequestWindow > 0 && *botRequestOwnerChats == "" && len(requestSigners) == 0 {
-			logger.Warn("the bot credential alone approves requests; set -bot-request-owner-chats or -bot-request-signers")
+			logger.Warn("the bot account's credential alone approves requests; set -bot-request-owner-chats or -bot-request-signers")
 		}
-	} else if botToken != "" {
-		logger.Warn("bots read and write every chat people opened with them; set -bot-allow-file to restrict them")
 	}
 	var outbound *api.OutboundGuard
 	if *allowOutbound {
@@ -346,7 +333,7 @@ func main() {
 		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
 		BotRequestProof:     daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
 		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),
-		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, BotToken: botToken, BotOutbound: botOutbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
+		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
 		SelfIDs:             splitNonEmpty(*selfIDs),
 		GBrain:              gb,
 		QRDir:               *qrDir,
