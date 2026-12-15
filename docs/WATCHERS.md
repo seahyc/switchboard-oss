@@ -63,16 +63,16 @@ A watcher is declarative JSON:
   "threshold"}`): below the threshold, evaluation goes on to the next watcher.
 - An event older than 48 hours (a backfill, a replay) never wakes: it goes to
   the digest, unless the watcher sets `wake_old`.
-- `lane`, `specialist` and `specialist_model` say what a wake is for, for the
+- `lane`, `subagent` and `subagent_model` say what a wake is for, for the
   subscriber to act on; switchboard only checks their shape and puts them on
   each outcome. `lane` runs the wake in a conversation of its own.
-  `specialist` names one of the subscriber's specialists (its standing
-  workers): the subscriber starts a task for that specialist with the event as
-  its brief, on `specialist_model` if given (a model name the subscriber knows,
+  `subagent` names one of the subscriber's subagents (its standing
+  workers): the subscriber starts a task for that subagent with the event as
+  its brief, on `subagent_model` if given (a model name the subscriber knows,
   e.g. `sonnet` or `opus`). Without them a wake goes to the subscriber's main
-  conversation. Until Dec 2026 these were `role` and `role_model`: a spec with
-  the old keys is still accepted for one release and stored with the new ones,
-  and a store that has them is migrated at start.
+  conversation. These keys were `role` and `role_model` until Dec 2026, then
+  briefly `specialist` and `specialist_model`. A spec with an old key is
+  refused with the new name; a store that has them is migrated at start.
 
 ### The event a watcher sees
 

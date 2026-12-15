@@ -63,19 +63,13 @@ type Watcher struct {
 	Jev *InlineJev `json:"jev,omitempty"`
 	// Lane runs wakes in a lane of their own (the bot's conversation key).
 	Lane string `json:"lane,omitempty"`
-	// Specialist names one of the subscriber's own specialists (its standing
+	// Subagent names one of the subscriber's own subagents (its standing
 	// workers) that a wake is for: the subscriber starts a task for that
-	// specialist with the event as its brief. SpecialistModel optionally names
+	// subagent with the event as its brief. SubagentModel optionally names
 	// the model that task runs on. Both are the subscriber's; switchboard only
 	// checks their shape and passes them on.
-	Specialist      string `json:"specialist,omitempty"`
-	SpecialistModel string `json:"specialist_model,omitempty"`
-	// LegacyRole and LegacyRoleModel are the keys specialist and
-	// specialist_model had until Dec 2026 (role, role_model). A spec that uses
-	// them still parses: ParseWatcher moves them to the new fields, so a spec
-	// is stored with the new keys only. Remove after one release.
-	LegacyRole      string `json:"role,omitempty"`
-	LegacyRoleModel string `json:"role_model,omitempty"`
+	Subagent      string `json:"subagent,omitempty"`
+	SubagentModel string `json:"subagent_model,omitempty"`
 	// WakeOld lets this watcher wake on events older than DefaultMaxWakeAge.
 	WakeOld bool `json:"wake_old,omitempty"`
 }
@@ -157,6 +151,9 @@ func decodeStrict(b []byte, v any) error {
 // live model names (a decide action must name one).
 func ParseWatcher(b []byte, models map[string]bool) (Watcher, error) {
 	var w Watcher
+	if err := renamedKeys(b); err != nil {
+		return w, err
+	}
 	if err := decodeStrict(b, &w); err != nil {
 		return w, fmt.Errorf("watcher: %w", err)
 	}
@@ -201,25 +198,30 @@ func ParseWatcher(b []byte, models map[string]bool) (Watcher, error) {
 	if w.Lane != "" && !store.ValidWatchName(w.Lane) {
 		return w, errors.New("lane: 1-64 letters, digits, '.', '_' or '-'")
 	}
-	if w.LegacyRole != "" {
-		if w.Specialist != "" && w.Specialist != w.LegacyRole {
-			return w, errors.New("role: the old name of specialist; give only specialist")
-		}
-		w.Specialist, w.LegacyRole = w.LegacyRole, ""
+	if w.Subagent != "" && !store.ValidWatchName(w.Subagent) {
+		return w, errors.New("subagent: 1-64 letters, digits, '.', '_' or '-'")
 	}
-	if w.LegacyRoleModel != "" {
-		if w.SpecialistModel != "" && w.SpecialistModel != w.LegacyRoleModel {
-			return w, errors.New("role_model: the old name of specialist_model; give only specialist_model")
-		}
-		w.SpecialistModel, w.LegacyRoleModel = w.LegacyRoleModel, ""
-	}
-	if w.Specialist != "" && !store.ValidWatchName(w.Specialist) {
-		return w, errors.New("specialist: 1-64 letters, digits, '.', '_' or '-'")
-	}
-	if w.SpecialistModel != "" && (w.Specialist == "" || !store.ValidWatchName(w.SpecialistModel)) {
-		return w, errors.New("specialist_model: a model name (1-64 letters, digits, '.', '_' or '-'), with specialist")
+	if w.SubagentModel != "" && (w.Subagent == "" || !store.ValidWatchName(w.SubagentModel)) {
+		return w, errors.New("subagent_model: a model name (1-64 letters, digits, '.', '_' or '-'), with subagent")
 	}
 	return w, nil
+}
+
+// renamedKeys refuses a spec that uses a key a subagent had under an earlier
+// name (role and role_model until Dec 2026, then specialist and
+// specialist_model), naming the key to use instead. Stored specs were
+// migrated at open (store.migrateWatcherSubagent).
+func renamedKeys(b []byte) error {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(b, &top) != nil {
+		return nil // decodeStrict reports it
+	}
+	for _, old := range []string{"role", "specialist", "role_model", "specialist_model"} {
+		if _, ok := top[old]; ok {
+			return fmt.Errorf("%s: renamed to %s", old, store.SubagentKeyRenames[old])
+		}
+	}
+	return nil
 }
 
 func checkQuestion(instructions string, c *Criteria, threshold float64) error {

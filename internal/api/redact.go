@@ -59,11 +59,42 @@ var (
 	cardCandidate = regexp.MustCompile(`\b(?:\d{4}[ -]?){3}\d{3,4}\b`)
 )
 
+// projectName is a number that names something ("Project 1965"), not a code.
+var projectName = regexp.MustCompile(`(?i)\bproject[ -]$`)
+
+// isName reports whether the digits at s[start:] are a project's name.
+func isName(s string, start int) bool {
+	from := max(0, start-len("project "))
+	return projectName.MatchString(s[from:start])
+}
+
+// ownConfigPath reports whether a scoped request reads or writes the caller's
+// own watchers and models, or its own context. Those are written by the
+// subscriber (or its owner), not message text, and a client reads them to
+// edit them: redacting them would write the redaction back, as happened to a
+// watcher whose "Project 1965" came back as "Project [redacted code]".
+// Outcomes, dry runs, audit rows and the DLQ carry events and stay redacted.
+func ownConfigPath(r *http.Request) bool {
+	p := r.URL.Path
+	if p == "/watchers" || p == "/models" || p == "/subscribers/me/context" {
+		return true
+	}
+	for _, k := range []string{"/watchers/", "/models/"} {
+		rest, ok := strings.CutPrefix(p, k)
+		if !ok {
+			continue
+		}
+		name, tail, _ := strings.Cut(rest, "/")
+		return name != "" && name != "dry-run" && (tail == "" || tail == "versions" || tail == "rollback")
+	}
+	return false
+}
+
 // RedactText applies the read-credential redaction to one text.
 func RedactText(s string) string {
 	s = secrets.ReplaceAllString(s, redactedSecret)
 	if otpContext.MatchString(s) {
-		s = otpDigits.ReplaceAllString(s, redactedCode)
+		s = replaceCodes(s)
 	} else {
 		s = replaceNearCodes(s)
 	}
@@ -71,8 +102,26 @@ func RedactText(s string) string {
 	return replaceCards(s)
 }
 
+// replaceCodes redacts every run of code-like digits that is not a
+// project's name.
+func replaceCodes(s string) string {
+	locs := otpDigits.FindAllStringIndex(s, -1)
+	var b strings.Builder
+	last := 0
+	for _, l := range locs {
+		if isName(s, l[0]) {
+			continue
+		}
+		b.WriteString(s[last:l[0]])
+		b.WriteString(redactedCode)
+		last = l[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
 // replaceNearCodes redacts digits with a code word within otpReach
-// characters of them.
+// characters of them, unless they are a project's name.
 func replaceNearCodes(s string) string {
 	words := otpNear.FindAllStringIndex(s, -1)
 	if words == nil {
@@ -83,6 +132,9 @@ func replaceNearCodes(s string) string {
 	last := 0
 	for _, l := range locs {
 		near := false
+		if isName(s, l[0]) {
+			continue
+		}
 		for _, w := range words {
 			if w[0] < l[1]+otpReach && w[1] > l[0]-otpReach {
 				near = true

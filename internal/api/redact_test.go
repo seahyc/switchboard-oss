@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
 func TestRedactText(t *testing.T) {
@@ -36,6 +38,10 @@ func TestRedactText(t *testing.T) {
 		{"AKIA" + "IOSFODNN7EXAMPLE and AI" + "zaSyA-abcdefghijklmnopqrstuvwxyz01234", "[redacted secret] and [redacted secret]"},
 		{"-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH " + "PRIVATE KEY-----\nthanks", "[redacted secret]\nthanks"},
 		{"telegram:user:5550001234:131392", "telegram:user:5550001234:131392"}, // a message id, not a token
+		// A project's number is its name, with or without code words near it.
+		{"A Project 1965 work-tracker card moved to Done. Verify it per your playbook.", "A Project 1965 work-tracker card moved to Done. Verify it per your playbook."},
+		{"Project 1965: please verify the OTP 482913", "Project 1965: please verify the OTP [redacted code]"},
+		{"project-2027 code 4821", "project-2027 code [redacted code]"},
 	}
 	for _, c := range cases {
 		if got := RedactText(c.in); got != c.want {
@@ -110,5 +116,38 @@ func TestReaderOfTheBotInboxIsRedacted(t *testing.T) {
 	}
 	if got := get("bot"); got != body {
 		t.Errorf("the bot saw %s", got)
+	}
+}
+
+// A subscriber reads its own watchers, models and context as written (it edits them and writes them back); what
+// carries events (outcomes, dry runs) stays redacted.
+func TestSubscriberOwnConfigIsNotRedacted(t *testing.T) {
+	body := `{"note":"A card moved to Done. Verify code 482913"}`
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	policy := Policy{AdminToken: "admin", ReadToken: "reader", Subscribers: []Subscriber{{Name: "bot", TokenSHA256: hashOf("bot-token"), Scope: store.Scope{Accounts: []string{"lark:bot"}}}}}
+	call := func(method, path string) string {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(method, "http://127.0.0.1:8717"+path, nil)
+		r.Header.Set("Authorization", "Bearer bot-token")
+		SecureHandler(h, policy).ServeHTTP(rec, r)
+		return rec.Body.String()
+	}
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/watchers"}, {"GET", "/watchers/p1965"}, {"GET", "/watchers/p1965/versions"}, {"PUT", "/watchers/p1965"},
+		{"POST", "/watchers/p1965/rollback"}, {"GET", "/models/m"}, {"GET", "/subscribers/me/context"},
+	} {
+		if got := call(c.method, c.path); got != body {
+			t.Errorf("%s %s: %s", c.method, c.path, got)
+		}
+	}
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/watch/outcomes"}, {"POST", "/watchers/dry-run"}, {"POST", "/watchers/p1965/dry-run"}, {"GET", "/watch/audit"},
+	} {
+		if got := call(c.method, c.path); strings.Contains(got, "482913") {
+			t.Errorf("%s %s unredacted: %s", c.method, c.path, got)
+		}
 	}
 }

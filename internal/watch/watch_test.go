@@ -471,27 +471,26 @@ func TestMailClassInView(t *testing.T) {
 	}
 }
 
-// A watcher's specialist (and its model) is the subscriber's: checked for shape, carried on each outcome like the lane.
-func TestSpecialistRidesOnOutcomes(t *testing.T) {
+// A watcher's subagent (and its model) is the subscriber's: checked for shape, carried on each outcome like the lane.
+func TestSubagentRidesOnOutcomes(t *testing.T) {
 	st := openStore(t)
 	ctx := context.Background()
 	svc := newService(t, st, map[string]Grant{"bot": scopeOf("gmail:bot")})
 	for _, bad := range []Watcher{
-		{Match: "true", Action: Wake, Specialist: "has space"},
-		{Match: "true", Action: Wake, SpecialistModel: "opus"},
-		{Match: "true", Action: Wake, Specialist: "checks", SpecialistModel: "a/b"},
-		{Match: "true", Action: Wake, Specialist: "checks", LegacyRole: "other"},
+		{Match: "true", Action: Wake, Subagent: "has space"},
+		{Match: "true", Action: Wake, SubagentModel: "opus"},
+		{Match: "true", Action: Wake, Subagent: "checks", SubagentModel: "a/b"},
 	} {
 		if _, err := svc.PutWatcher(ctx, "bot", "bot", "bad", spec(t, bad), "", -1); err == nil {
 			t.Fatalf("accepted %+v", bad)
 		}
 	}
-	w := Watcher{Match: "true", Action: Wake, Specialist: "release-checks", SpecialistModel: "opus", Lane: "checks"}
-	if _, err := svc.PutWatcher(ctx, "bot", "bot", "to-specialist", spec(t, w), "", -1); err != nil {
+	w := Watcher{Match: "true", Action: Wake, Subagent: "release-checks", SubagentModel: "opus", Lane: "checks"}
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "to-subagent", spec(t, w), "", -1); err != nil {
 		t.Fatal(err)
 	}
 	objs, err := st.WatchObjects(ctx, "bot", store.WatchKindWatcher, false)
-	if err != nil || len(objs) != 1 || !strings.Contains(string(objs[0].Spec), `"specialist":"release-checks"`) || !strings.Contains(string(objs[0].Spec), `"specialist_model":"opus"`) {
+	if err != nil || len(objs) != 1 || !strings.Contains(string(objs[0].Spec), `"subagent":"release-checks"`) || !strings.Contains(string(objs[0].Spec), `"subagent_model":"opus"`) {
 		t.Fatalf("stored: %+v %v", objs, err)
 	}
 	if _, err := svc.Step(ctx, "bot", 100); err != nil {
@@ -504,44 +503,34 @@ func TestSpecialistRidesOnOutcomes(t *testing.T) {
 		}
 	}
 	outs, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
-	if len(outs) != 1 || outs[0].Specialist != "release-checks" || outs[0].SpecialistModel != "opus" || outs[0].Lane != "checks" {
+	if len(outs) != 1 || outs[0].Subagent != "release-checks" || outs[0].SubagentModel != "opus" || outs[0].Lane != "checks" {
 		t.Fatalf("outcomes: %+v", outs)
 	}
 	b, _ := json.Marshal(outs[0])
-	if !strings.Contains(string(b), `"specialist":"release-checks","specialist_model":"opus"`) || strings.Contains(string(b), `"role`) {
+	if !strings.Contains(string(b), `"subagent":"release-checks","subagent_model":"opus"`) || strings.Contains(string(b), `"role`) {
 		t.Fatalf("json: %s", b)
 	}
 }
 
-// The keys before Dec 2026 (role, role_model) still parse for one release, and are stored as specialist and
-// specialist_model only.
-func TestLegacyRoleKeysStillWork(t *testing.T) {
+// The earlier names of the subagent keys (role and role_model until Dec 2026, then specialist and specialist_model)
+// are refused with the name to use, not silently dropped.
+func TestEarlierSubagentKeysAreRefused(t *testing.T) {
 	st := openStore(t)
 	ctx := context.Background()
 	svc := newService(t, st, map[string]Grant{"bot": scopeOf("gmail:bot")})
-	old := []byte(`{"match":"true","action":"wake","role":"release-checks","role_model":"opus"}`)
-	if _, err := svc.PutWatcher(ctx, "bot", "bot", "old-keys", old, "", -1); err != nil {
-		t.Fatal(err)
-	}
-	objs, _ := st.WatchObjects(ctx, "bot", store.WatchKindWatcher, false)
-	if len(objs) != 1 || strings.Contains(string(objs[0].Spec), `"role`) || !strings.Contains(string(objs[0].Spec), `"specialist":"release-checks","specialist_model":"opus"`) {
-		t.Fatalf("stored: %s", objs[0].Spec)
-	}
-	// A spec stored with the old keys (before the migration ran) is still read with them.
-	if _, err := st.PutWatchObject(ctx, "bot", store.WatchKindWatcher, "old-keys", old, false, "bot", "update", "", -1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.Step(ctx, "bot", 100); err != nil {
-		t.Fatal(err)
-	}
-	add(t, st, msg("gmail:bot", "r1", "gmail:bot:t1", "a@x", "a card moved", t0))
-	for i := 0; i < 3; i++ {
-		if _, err := svc.Step(ctx, "bot", 100); err != nil {
-			t.Fatal(err)
+	for old, want := range map[string]string{
+		`{"match":"true","action":"wake","role":"release-checks"}`:                                 "role: renamed to subagent",
+		`{"match":"true","action":"wake","subagent":"release-checks","role_model":"opus"}`:         "role_model: renamed to subagent_model",
+		`{"match":"true","action":"wake","specialist":"release-checks"}`:                           "specialist: renamed to subagent",
+		`{"match":"true","action":"wake","subagent":"release-checks","specialist_model":"opus"}`:   "specialist_model: renamed to subagent_model",
+		`{"match":"true","action":"wake","specialist":"release-checks","specialist_model":"opus"}`: "renamed to subagent",
+	} {
+		_, err := svc.PutWatcher(ctx, "bot", "bot", "old-keys", []byte(old), "", -1)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v, want %q", old, err, want)
 		}
 	}
-	outs, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
-	if len(outs) != 1 || outs[0].Specialist != "release-checks" || outs[0].SpecialistModel != "opus" {
-		t.Fatalf("outcomes: %+v", outs)
+	if objs, _ := st.WatchObjects(ctx, "bot", store.WatchKindWatcher, true); len(objs) != 0 {
+		t.Fatalf("stored: %+v", objs)
 	}
 }

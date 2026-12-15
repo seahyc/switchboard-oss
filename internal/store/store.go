@@ -396,18 +396,23 @@ func (s *Store) migrate() error {
 	if err := s.addMissingColumns("messages", map[string]string{"raw_z": "BLOB"}); err != nil {
 		return err
 	}
-	// A watcher's specialist (watch/spec.go): carried on its outcomes like its
-	// lane. The columns were called role and role_model until Dec 2026; a store
-	// that has them gets them renamed (a schema-only change), then any missing
-	// column is added.
-	if err := s.renameColumns("watch_outcomes", map[string]string{"role": "specialist", "role_model": "specialist_model"}); err != nil {
+	// A watcher's subagent (watch/spec.go): carried on its outcomes like its
+	// lane. The columns were called role and role_model until Dec 2026, then
+	// specialist and specialist_model; a store that has them gets them renamed
+	// (a schema-only change), then any missing column is added.
+	for _, old := range []map[string]string{
+		{"role": "specialist", "role_model": "specialist_model"},
+		{"specialist": "subagent", "specialist_model": "subagent_model"},
+	} {
+		if err := s.renameColumns("watch_outcomes", old); err != nil {
+			return err
+		}
+	}
+	if err := s.addMissingColumns("watch_outcomes", map[string]string{"subagent": "TEXT NOT NULL DEFAULT ''", "subagent_model": "TEXT NOT NULL DEFAULT ''"}); err != nil {
 		return err
 	}
-	if err := s.addMissingColumns("watch_outcomes", map[string]string{"specialist": "TEXT NOT NULL DEFAULT ''", "specialist_model": "TEXT NOT NULL DEFAULT ''"}); err != nil {
-		return err
-	}
-	if err := s.migrateWatcherSpecialist(); err != nil {
-		return fmt.Errorf("migrate watcher specialist: %w", err)
+	if err := s.migrateWatcherSubagent(); err != nil {
+		return fmt.Errorf("migrate watcher subagent: %w", err)
 	}
 	return nil
 }
