@@ -16,13 +16,13 @@ import (
 
 const ownerChat = "telegram:user:900"
 
-func proofDaemon(t *testing.T, proof BotRequestProof) (*Daemon, *fakeBotConnector) {
+func proofDaemon(t *testing.T, proof BotRequestProof) (*Daemon, *itemBotConnector) {
 	t.Helper()
 	d, err := New(Config{DBPath: ":memory:", BotAllow: []string{"lark:ou_me"}, BotRequests: BotRequests{Window: 2 * time.Hour}, BotRequestProof: proof})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc := &fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}
+	fc := newItemBot()
 	d.Register(fc)
 	return d, fc
 }
@@ -45,12 +45,12 @@ func TestApprovalWithoutProofIsRefused(t *testing.T) {
 	d, fc := proofDaemon(t, BotRequestProof{OwnerChats: []string{ownerChat}})
 	ctx := context.Background()
 	now := time.Now()
-	fc.inbox(ctx, dmRequest("lark:om_s1", now.Add(-time.Minute)))
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	fileItem(t, d, fc, dmRequest("lark:om_s1", now.Add(-time.Minute)))
+	if _, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("the bot alone approved a stranger: %v", err)
 	}
 	// A rejection needs no proof.
-	if _, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); err != nil {
+	if _, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestRejected, api.BotDecisionProof{}); err != nil {
 		t.Fatalf("reject: %v", err)
 	}
 }
@@ -78,14 +78,14 @@ func TestOwnerReplyProvesApproval(t *testing.T) {
 			d, fc := proofDaemon(t, BotRequestProof{OwnerChats: []string{ownerChat}})
 			ctx := context.Background()
 			now := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
-			fc.inbox(ctx, dmRequest("lark:om_s1", now))
+			fileItem(t, d, fc, dmRequest("lark:om_s1", now))
 			at := now.Add(time.Minute)
 			if c.before {
 				at = now.Add(-time.Minute)
 			}
 			tgMessage(t, d, c.chat+":1", c.chat, c.parentSelf, c.parentText, "", at)
 			tgMessage(t, d, c.chat+":2", c.chat, c.self, c.text, c.chat+":1", at.Add(time.Second))
-			_, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{})
+			_, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{})
 			if c.ok != (err == nil) {
 				t.Fatalf("ok=%v err=%v", c.ok, err)
 			}
@@ -130,8 +130,8 @@ func TestSignedApproval(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			d, fc := proofDaemon(t, BotRequestProof{Signers: []ed25519.PublicKey{pub}})
 			ctx := context.Background()
-			fc.inbox(ctx, dmRequest("lark:om_s1", now.Add(-time.Minute)))
-			_, err := d.BotDecide(ctx, "lark:om_s1", store.BotRequestApproved, c.p)
+			fileItem(t, d, fc, dmRequest("lark:om_s1", now.Add(-time.Minute)))
+			_, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, c.p)
 			if c.ok != (err == nil) {
 				t.Fatalf("ok=%v err=%v", c.ok, err)
 			}

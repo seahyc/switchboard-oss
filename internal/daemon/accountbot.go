@@ -41,9 +41,9 @@ func (d *Daemon) requestsOnFor(t sendTarget) bool {
 }
 
 // InboxAs implements api.AccountBotBackend: the messages people addressed to
-// the bot account, from its feed. Seqs are those of GET /bot/inbox's view
-// (botViewBase plus the feed seq), so a reader's cursor carries over; a reader
-// starts with after=-1 to learn last_seq.
+// the bot account, from its feed. Seqs are botViewBase plus the feed seq, as
+// the retired GET /bot/inbox gave them, so a reader's cursor carries over; a
+// reader starts with after=-1 to learn last_seq.
 func (d *Daemon) InboxAs(ctx context.Context, account string, after int64, limit int) (api.BotInboxResult, error) {
 	t, bm, err := d.botAccount(account)
 	if err != nil {
@@ -55,12 +55,11 @@ func (d *Daemon) InboxAs(ctx context.Context, account string, after int64, limit
 	if !ok {
 		return api.BotInboxResult{}, fmt.Errorf("%w: %s has no inbox", connectors.ErrNoBot, account)
 	}
-	if after >= 0 && after < botViewBase {
-		return api.BotInboxResult{}, fmt.Errorf("%w: after is a seq this inbox returned (last_seq), or -1 to start at the head", connectors.ErrBotNotAllowed)
-	}
+	// A cursor below botViewBase was kept from the retired bot_inbox table
+	// (GET /bot/inbox before its view): it moves to the feed (legacyBotCursor).
 	_, botID, _ := cutPlatform(account)
 	from := store.BotFrom{Senders: d.botServes(t), Groups: d.botGroupWindow > 0, Requests: d.requestsOnFor(t)}
-	res, err := d.botInboxView(ctx, "", view, account, botID, after, limit, from)
+	res, err := d.botInboxView(ctx, t.inst.Name(), view, account, botID, after, limit, from)
 	res.Items = d.withThreads(ctx, d.withParents(ctx, res.Items))
 	return res, err
 }

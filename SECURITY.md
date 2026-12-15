@@ -5,7 +5,7 @@ Switchboard handles private message content and account credentials. Keep the AP
 ## What the defaults protect
 
 - The API listens only on a loopback address and rejects requests that carry a browser `Origin` header or a non-loopback `Host`.
-- Every request except `/healthz` needs a bearer credential, compared in constant time. The read token can search and read the archive. Only the administrator token can log connectors in, change the people graph, start a backfill, send, fetch a group invite link, or browse Instagram and X live as your accounts. The bot token reaches only the `/bot/` endpoints.
+- Every request except `/healthz` needs a bearer credential, compared in constant time. The read token can search and read the archive. Only the administrator token can log connectors in, change the people graph, start a backfill, send, fetch a group invite link, or browse Instagram and X live as your accounts. A subscriber credential acts only as the accounts its `send_as` lists (a bot account, never yours); the bot token and its `/bot/` endpoints were retired.
 - `query-sql` runs on a separate SQLite connection opened read-only (`mode=ro`, `query_only`), after a check that allows a single `SELECT`/`WITH` statement without `ATTACH`, `PRAGMA` or `load_extension`. SQLite refuses extension loading.
 - Responses are sent with `Cache-Control: no-store`, `nosniff` and a CSP that blocks rendering; media is always a download, whatever type the sender declared.
 - An attachment whose declared size is over the per-file ceiling is not downloaded.

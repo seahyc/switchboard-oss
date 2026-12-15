@@ -13,7 +13,7 @@ import (
 
 // fetchingBotConnector is a bot connector that can read messages by id.
 type fetchingBotConnector struct {
-	fakeBotConnector
+	*itemBotConnector
 	ff *fakeFetcher
 }
 
@@ -34,17 +34,17 @@ func TestBotInboxShowsTheParentReadOnDemand(t *testing.T) {
 			Raw:    json.RawMessage(`{"message_id":"om_fwd","msg_type":"merge_forward"}`)},
 		"lark:om_elsewhere": {ID: "lark:om_elsewhere", Platform: event.PlatformLark, ChatID: "lark:oc_other", Text: "secret"},
 	}}
-	fc := &fetchingBotConnector{fakeBotConnector: fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}, ff: ff}
+	fc := &fetchingBotConnector{itemBotConnector: newItemBot(), ff: ff}
 	d.Register(fc)
 	d.heal.gap = 0
 	ctx := context.Background()
-	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_reply", Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM,
+	fileItem(t, d, fc.itemBotConnector, connectors.BotInboxItem{ID: "lark:om_reply", Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM,
 		ParentID: "lark:om_fwd", SenderID: "ou_owner", MsgType: "text", Text: "look into why that table went empty"})
-	fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:om_reply2", Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM,
+	fileItem(t, d, fc.itemBotConnector, connectors.BotInboxItem{ID: "lark:om_reply2", Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM,
 		ParentID: "lark:om_elsewhere", SenderID: "ou_owner", MsgType: "text", Text: "and this"})
 
 	for round := 0; round < 2; round++ {
-		res, err := d.BotInbox(ctx, event.PlatformLark, 0, 10)
+		res, err := d.InboxAs(ctx, botAccount, fromStart, 10)
 		if err != nil || len(res.Items) != 2 {
 			t.Fatalf("inbox=%+v err=%v", res, err)
 		}

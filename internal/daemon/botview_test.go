@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -64,7 +66,7 @@ func TestBotInboxIsAViewOfTheBotAccountsFeed(t *testing.T) {
 
 	// A reader that starts now learns the head and replays nothing.
 	ingestLark(t, d, "om_old", "lark:ou_bot", event.ChatDM, "ou_ann", "before")
-	start, err := d.BotInbox(ctx, event.PlatformLark, -1, 1)
+	start, err := d.InboxAs(ctx, botAccount, -1, 1)
 	if err != nil || len(start.Items) != 0 || start.LastSeq < botViewBase {
 		t.Fatalf("start = %+v, %v", start, err)
 	}
@@ -74,7 +76,7 @@ func TestBotInboxIsAViewOfTheBotAccountsFeed(t *testing.T) {
 	ingestLark(t, d, "om_user", "lark:ou_me", event.ChatDM, "ou_ann", "to the user")          // the user's account
 	ingestLark(t, d, "om_grp", "lark:ou_bot", event.ChatGroup, "ou_ann", "@bot hi", "ou_bot") // allowed group mention
 	ingestLark(t, d, "om_new", "lark:ou_bot", event.ChatDM, "ou_zed", "who are you")          // someone new: a request
-	res, err := d.BotInbox(ctx, event.PlatformLark, start.LastSeq, 10)
+	res, err := d.InboxAs(ctx, botAccount, start.LastSeq, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,39 +91,54 @@ func TestBotInboxIsAViewOfTheBotAccountsFeed(t *testing.T) {
 		}
 	}
 	// Reading on from the last item returns nothing new; limit pages.
-	if more, _ := d.BotInbox(ctx, event.PlatformLark, res.Items[2].Seq, 10); len(more.Items) != 0 || more.LastSeq != res.LastSeq {
+	if more, _ := d.InboxAs(ctx, botAccount, res.Items[2].Seq, 10); len(more.Items) != 0 || more.LastSeq != res.LastSeq {
 		t.Fatalf("after the last item: %+v", more)
 	}
-	if page, _ := d.BotInbox(ctx, event.PlatformLark, start.LastSeq, 1); len(page.Items) != 1 || page.Items[0].Seq != res.Items[0].Seq {
+	if page, _ := d.InboxAs(ctx, botAccount, start.LastSeq, 1); len(page.Items) != 1 || page.Items[0].Seq != res.Items[0].Seq {
 		t.Fatalf("page = %+v", page)
 	}
 }
 
-// A cursor kept from the old bot inbox table moves to the feed: the reader
-// gets what it had not read, and nothing it had.
+// A cursor kept from the retired bot inbox table moves to the feed: the table
+// is archived (bot_inbox_archive) and the reader gets what it had not read,
+// and nothing it had.
 func TestOldBotInboxCursorMovesToTheFeed(t *testing.T) {
-	d, err := New(Config{DBPath: ":memory:"})
+	path := filepath.Join(t.TempDir(), "switchboard.db")
+	old, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := old.Exec(`CREATE TABLE bot_inbox (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE,
+		received_at TEXT NOT NULL, item TEXT NOT NULL);
+		CREATE INDEX bot_inbox_platform_seq ON bot_inbox(platform, seq);`); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	for _, id := range []string{"om_1", "om_2", "om_3"} {
+		if _, err := old.Exec(`INSERT INTO bot_inbox(platform, event_id, received_at, item) VALUES ('lark', ?, ?, '{}')`, "lark:"+id, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = old.Close()
+
+	d, err := New(Config{DBPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.store.Close() })
 	fc := &viewBotConnector{fakeBotConnector{fakeConnector: fakeConnector{name: event.PlatformLark}}}
 	d.Register(fc)
 	ctx := context.Background()
-	file := func(id string) {
+	for _, id := range []string{"om_1", "om_2", "om_3"} {
 		ingestLark(t, d, id, "lark:ou_bot", event.ChatDM, "ou_ann", id)
-		fc.inbox(ctx, connectors.BotInboxItem{ID: "lark:" + id, Platform: event.PlatformLark, ChatID: "lark:oc_dm", ChatType: event.ChatDM})
 	}
-	file("om_1")
-	file("om_2")
-	// Read everything: an old cursor at the table's last entry is caught up.
-	old, _, _ := d.store.BotInbox(ctx, event.PlatformLark, 0, 10, store.BotFrom{})
-	last := old[len(old)-1].Seq
-	if res, err := d.BotInbox(ctx, event.PlatformLark, last, 10); err != nil || len(res.Items) != 0 {
+	// Read everything: an old cursor at the table's last entry (seq 3) is caught up.
+	if res, err := d.InboxAs(ctx, botAccount, 3, 10); err != nil || len(res.Items) != 0 {
 		t.Fatalf("caught-up old cursor replayed %+v, %v", res, err)
 	}
-	// Had read only the first: gets the second, and then the new one, in the view's seqs.
-	file("om_3")
-	res, err := d.BotInbox(ctx, event.PlatformLark, old[0].Seq, 10)
+	// Had read only the first: gets the second and third, in the view's seqs.
+	res, err := d.InboxAs(ctx, botAccount, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,9 +178,9 @@ func (l *lazyBotConnector) BotAccountIDs() []string {
 }
 
 // After a restart, before any message has made the connector look its bot up,
-// the inbox is still the view: a reader's view cursor keeps working, and while
-// the bot cannot be looked up a view cursor is never read against the old
-// table (whose seqs it is far past).
+// the bot account is found by asking the bot its identity: a reader's view
+// cursor keeps working, and while the bot cannot be looked up the read fails
+// rather than returning anything else.
 func TestBotInboxStaysAViewAfterARestart(t *testing.T) {
 	d, err := New(Config{DBPath: ":memory:"})
 	if err != nil {
@@ -175,18 +192,17 @@ func TestBotInboxStaysAViewAfterARestart(t *testing.T) {
 	ingestLark(t, d, "om_1", "lark:ou_bot", event.ChatDM, "ou_ann", "hello")
 
 	fc.down = true
-	res, err := d.BotInbox(ctx, event.PlatformLark, botViewBase+1, 10)
-	if err == nil && (len(res.Items) != 0 || res.LastSeq < botViewBase) {
+	if res, err := d.InboxAs(ctx, botAccount, botViewBase+1, 10); err == nil {
 		t.Fatalf("bot unknown: a view cursor got %+v", res)
 	}
 
 	fc.down = false
-	start, err := d.BotInbox(ctx, event.PlatformLark, -1, 10)
+	start, err := d.InboxAs(ctx, botAccount, -1, 10)
 	if err != nil || start.LastSeq < botViewBase {
 		t.Fatalf("after a restart the inbox left the view: %+v, %v", start, err)
 	}
 	ingestLark(t, d, "om_2", "lark:ou_bot", event.ChatDM, "ou_ann", "again")
-	res, err = d.BotInbox(ctx, event.PlatformLark, start.LastSeq, 10)
+	res, err := d.InboxAs(ctx, botAccount, start.LastSeq, 10)
 	if err != nil || len(res.Items) != 1 {
 		t.Fatalf("read on = %+v, %v", res, err)
 	}

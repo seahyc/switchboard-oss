@@ -340,8 +340,8 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(mediaSchema); err != nil {
 		return fmt.Errorf("migrate media: %w", err)
 	}
-	if _, err := s.db.Exec(botInboxSchema); err != nil {
-		return fmt.Errorf("migrate bot inbox: %w", err)
+	if err := s.archiveBotInbox(); err != nil {
+		return err
 	}
 	if _, err := s.db.Exec(botRequestSchema); err != nil {
 		return fmt.Errorf("migrate bot requests: %w", err)

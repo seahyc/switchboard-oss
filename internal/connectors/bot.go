@@ -21,7 +21,7 @@ var ErrBotRateLimited = errors.New("bot acknowledgement cap reached")
 // BotInboxItem is one message a platform delivered to the connector's bot
 // because it was addressed to the bot: a direct chat with the bot, a group
 // message that mentions it, or a group reply in a thread the bot is part of. It is what an agent that answers as the bot reads
-// from GET /bot/inbox. Ids carry the platform prefix ("lark:oc_…", "lark:om_…")
+// from its bot account's inbox (GET /accounts/<account>/inbox). Ids carry the platform prefix ("lark:oc_…", "lark:om_…")
 // except SenderID, which is the platform's own user id (a Lark open_id).
 type BotInboxItem struct {
 	// ID is the canonical message id, also the inbox's idempotency key.
@@ -191,8 +191,6 @@ type BotIdentity struct {
 // sends never appears to come from the user, and what it receives is only what
 // people addressed to it.
 type BotMessenger interface {
-	// SetBotInbox registers where addressed messages go. Called before Connect.
-	SetBotInbox(func(context.Context, BotInboxItem))
 	// BotSend sends a message as the bot.
 	BotSend(ctx context.Context, req BotSendRequest) (BotSent, error)
 	// BotEdit replaces the Markdown of a card the bot sent (BotSendRequest.Card).
@@ -205,7 +203,7 @@ type BotMessenger interface {
 
 // BotInboxView is a bot connector that can tell, from the archive, whether a
 // message its bot account saw addresses the bot, and give its inbox item:
-// GET /bot/inbox is then a view of the bot account's feed.
+// the bot account's inbox is a view of its feed.
 type BotInboxView interface {
 	BotInboxItemFromArchive(ctx context.Context, m event.Message) (BotInboxItem, bool)
 }

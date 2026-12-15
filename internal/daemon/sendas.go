@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,12 +26,9 @@ import (
 //     last two weeks, or a group where one of them addressed it within the
 //     group window, judged from the bot account's own feed. Its allow list is
 //     the accounts file's allow_file for it, else -bot-allow-file; with
-//     neither it serves everyone, like /bot/send.
+//     neither it serves everyone.
 //   - Any other account writes only in the chat ids its allow_file lists, and
 //     only in chats that are its own. Without an allow_file it sends nothing.
-//
-// The /bot/* endpoints keep their own rules (bot.go) as the alias for the
-// Lark app's bot.
 
 // SendAsPolicy is how one account may be sent as.
 type SendAsPolicy struct {
@@ -82,8 +78,35 @@ type sendTarget struct {
 var errNotSendable = errors.New("not an account a bot may send as")
 
 // sendTargetFor resolves account: the instance that reads as it, and whether
-// it is a bot. The user's own accounts are refused.
+// it is a bot. The user's own accounts are refused. A connector may name its
+// bot account only once it has looked its bot up (Lark does on the first live
+// message after a restart), so an account not found is looked for again after
+// asking each bot its identity (cached by the connector once known).
 func (d *Daemon) sendTargetFor(account string) (sendTarget, error) {
+	t, err := d.findSendTarget(account)
+	if err == nil || !errors.Is(err, errNotSendable) {
+		return t, err
+	}
+	d.sendAs.mu.Lock()
+	var bots []connectors.BotMessenger
+	for _, c := range d.instances {
+		if bm, ok := c.(connectors.BotMessenger); ok {
+			bots = append(bots, bm)
+		}
+	}
+	d.sendAs.mu.Unlock()
+	if len(bots) == 0 {
+		return t, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, bm := range bots {
+		_, _ = bm.BotIdentity(ctx)
+	}
+	return d.findSendTarget(account)
+}
+
+func (d *Daemon) findSendTarget(account string) (sendTarget, error) {
 	d.sendAs.mu.Lock()
 	defer d.sendAs.mu.Unlock()
 	for _, c := range d.instances {
@@ -339,14 +362,6 @@ func (d *Daemon) recordBotSent(ctx context.Context, bm connectors.BotMessenger, 
 	if _, err := d.pipe.Ingest(ctx, m); err != nil {
 		d.log.Warn("bot send: archive record failed", "id", sentID, "err", err)
 	}
-}
-
-// botAccountOf is the account a bot's sends are filed under: its bot account.
-func botAccountOf(platform string, bot connectors.BotIdentity) string {
-	if bot.ID == "" {
-		return ""
-	}
-	return platform + ":" + strings.TrimPrefix(bot.ID, platform+":")
 }
 
 var _ api.SendAsBackend = (*Daemon)(nil)

@@ -14,8 +14,8 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
-// Approval proof. Anything holding the bot credential can call POST
-// /bot/request, so "approve" from that credential alone is the bot vouching for
+// Approval proof. Anything holding the bot account's credential can call POST
+// /accounts/<account>/request, so "approve" from that credential alone is the bot vouching for
 // itself: a prompt-injected turn could approve a stranger. With BotRequestProof
 // set, an approval counts only with proof that the owner made it:
 //

@@ -61,7 +61,7 @@ to, and a task whose assignee is the app ("Owned by Agent") is work for its bot.
   or stopped from the task). Each is archived as a `larktask` event with `raw.type` `"agent"` and the event in
   `raw.agent`, and the task is read at once. Lark gives an event to one of an app's connections: if another program
   holds a connection for the same app, it takes some events, and the poll still sees the change.
-- The bot answers on the task as itself through `POST /bot/task`: comments, the agent status, the step log, and an
-  execution's state. A task not assigned to the app, or made by someone off the bot allow list, is refused.
+- The bot answers on the task as itself through `POST /accounts/<bot>/task` (a credential whose `send_as` names the
+  bot account): comments, the agent status, the step log, and an execution's state. A task not assigned to the app, or made by someone off the bot allow list, is refused.
 - Who sees these tasks is Lark's rule: the app owns the agent's list ("Owned by Agent"), the person who gave the task
   follows it, and anyone added to the task sees it.

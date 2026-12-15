@@ -25,7 +25,7 @@ func accountBotDaemon(t *testing.T) (*Daemon, *viewBotConnector) {
 }
 
 // The bot account's inbox is its feed filtered to what addresses the bot, with
-// the same seqs as the old /bot/inbox view, so a reader's cursor carries over.
+// seqs above botViewBase (as the retired /bot/inbox view gave them).
 func TestInboxAsTheBotAccount(t *testing.T) {
 	d, _ := accountBotDaemon(t)
 	ctx := context.Background()
@@ -33,10 +33,6 @@ func TestInboxAsTheBotAccount(t *testing.T) {
 	start, err := d.InboxAs(ctx, "lark:ou_bot", -1, 10)
 	if err != nil || len(start.Items) != 0 || start.LastSeq < botViewBase {
 		t.Fatalf("start = %+v, %v", start, err)
-	}
-	old, _ := d.BotInbox(ctx, event.PlatformLark, -1, 1)
-	if old.LastSeq != start.LastSeq {
-		t.Fatalf("seqs differ from /bot/inbox: %d vs %d", old.LastSeq, start.LastSeq)
 	}
 	ingestLark(t, d, "om_dm", "lark:ou_bot", event.ChatDM, "ou_ann", "hello")
 	ingestLark(t, d, "om_chat", "lark:ou_bot", event.ChatGroup, "ou_ann", "chatter")
@@ -49,9 +45,10 @@ func TestInboxAsTheBotAccount(t *testing.T) {
 	if len(got) != 2 || got[0] != "lark:om_dm/" || got[1] != "lark:om_new/"+store.ClassNeedsApproval {
 		t.Fatalf("items = %v", got)
 	}
-	// A cursor below the view's base is not this inbox's: refused, never read against an old table.
-	if _, err := d.InboxAs(ctx, "lark:ou_bot", 5, 10); !errors.Is(err, connectors.ErrBotNotAllowed) {
-		t.Fatalf("old cursor: %v", err)
+	// A cursor below the view's base, with no archived table to move it by,
+	// starts at the head: nothing is replayed.
+	if old, err := d.InboxAs(ctx, "lark:ou_bot", 5, 10); err != nil || len(old.Items) != 0 || old.LastSeq != res.LastSeq {
+		t.Fatalf("old cursor: %+v, %v", old, err)
 	}
 	// The user's own account has no inbox: it is never sent or read as.
 	if _, err := d.InboxAs(ctx, "lark:ou_me", -1, 10); err == nil {

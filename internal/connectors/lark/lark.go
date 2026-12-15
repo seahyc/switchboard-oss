@@ -81,9 +81,7 @@ type Connector struct {
 	// enricher is the memoized contact enricher (shared cache across the projector
 	// adapter and ChatMetadata so repeated open_ids are fetched once).
 	enricher *Enricher
-	// botInbox receives live messages addressed to the app's bot (bot.go); bot
-	// caches the bot's identity, botFailedAt when looking it up last failed.
-	botInbox func(context.Context, connectors.BotInboxItem)
+	// bot caches the bot's identity, botFailedAt when looking it up last failed (bot.go).
 	// botAccount files what arrives over the app's websocket (what the bot
 	// receives) under the bot's own account, lark:<bot open_id>, instead of the
 	// user's (accounts.go).
@@ -222,7 +220,7 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 					}
 				}
 				c.emit(ctx, out, m)
-				c.toBotInbox(ctx, ev, m.Text)
+				c.followAddressedDocLinks(ctx, ev, m.Text)
 			}
 			return nil
 		}).

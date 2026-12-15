@@ -109,7 +109,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /feed/cursors", s.handleDeleteFeedCursor)
 	s.mux.HandleFunc("GET /accounts", s.handleAccounts)
 	s.watchRoutes()
-	s.botRoutes()
 	s.sendAsRoutes()
 	s.wakeRoutes()
 }

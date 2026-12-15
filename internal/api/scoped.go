@@ -84,7 +84,8 @@ type SubscribersFile struct {
 	Subscribers []Subscriber    `json:"subscribers"`
 }
 
-var reservedNames = map[string]bool{RoleAdmin: true, RoleRead: true, RoleBot: true, RoleScoped: true, "local": true}
+// "bot" stays reserved: it named the retired bot credential's role.
+var reservedNames = map[string]bool{RoleAdmin: true, RoleRead: true, "bot": true, RoleScoped: true, "local": true}
 
 // LoadSubscribers reads and checks a private subscribers file.
 func LoadSubscribers(path string) ([]Subscriber, error) {

@@ -72,12 +72,12 @@ func TestScopedCredentialReachesOnlyScopedEndpoints(t *testing.T) {
 	if code != 200 || !strings.Contains(body, `"role":"scoped"`) || !strings.Contains(body, `"subscriber":"work"`) {
 		t.Fatalf("capabilities = %d %s", code, body)
 	}
-	for _, path := range []string{"/people/core_network", "/media/1/other", "/coverage", "/social/activity", "/bot/inbox?after=0", "/auth/status"} {
+	for _, path := range []string{"/people/core_network", "/media/1/other", "/coverage", "/social/activity", "/accounts/lark:bot/inbox", "/auth/status"} {
 		if code, _ := f.do(http.MethodGet, path, "work-token", ""); code != http.StatusForbidden {
 			t.Errorf("GET %s = %d, want 403", path, code)
 		}
 	}
-	for _, path := range []string{"/query-sql", "/send", "/bot/send", "/backfill", "/people/merge"} {
+	for _, path := range []string{"/query-sql", "/send", "/accounts/lark:bot/send", "/backfill", "/people/merge"} {
 		if code, _ := f.do(http.MethodPost, path, "work-token", `{}`); code != http.StatusForbidden {
 			t.Errorf("POST %s = %d, want 403", path, code)
 		}
@@ -220,16 +220,17 @@ func TestNamedReaderReadsAsTheReadCredential(t *testing.T) {
 			t.Errorf("%s %s = %d, read credential %d", req[0], req[1], got, want)
 		}
 	}
-	// It never acts, and the bot endpoints are not its.
-	for _, path := range []string{"/send", "/react", "/backfill", "/bot/send", "/accounts/lark:bot/send", "/watch/watchers"} {
+	// It never acts, and a bot account's endpoints are not its.
+	for _, path := range []string{"/send", "/react", "/backfill", "/accounts/lark:bot/send", "/watch/watchers"} {
 		if code, _ := f.do(http.MethodPost, path, "bot-read-token", `{}`); code != http.StatusForbidden {
 			t.Errorf("POST %s = %d, want 403", path, code)
 		}
 	}
-	for _, path := range []string{"/bot/inbox?after=0", "/auth/status"} {
-		if code, _ := f.do(http.MethodGet, path, "bot-read-token", ""); code != http.StatusForbidden {
-			t.Errorf("GET %s = %d, want 403", path, code)
-		}
+	if code, _ := f.do(http.MethodGet, "/auth/status", "bot-read-token", ""); code != http.StatusForbidden {
+		t.Errorf("GET /auth/status = %d, want 403", code)
+	}
+	if code, _ := f.do(http.MethodGet, "/accounts/lark:bot/inbox", "bot-read-token", ""); code == http.StatusOK {
+		t.Errorf("GET a bot account's inbox = %d", code)
 	}
 }
 
