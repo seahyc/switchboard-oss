@@ -71,6 +71,8 @@ type Decision struct {
 	Reason         string
 	Summary        string
 	Lane           string
+	Role           string
+	RoleModel      string
 	CostUSD        float64
 	LatencyMS      int64
 	// Pending is set in a dry run that did not run a model: the outcome is the
@@ -300,7 +302,7 @@ func (s *Set) Decide(ctx context.Context, view map[string]any, o Options) (Decis
 	if d.Outcome != Drop && !d.Pending {
 		d.Summary = Summarize(view)
 		if w := s.byName(d.Watcher); w != nil {
-			d.Lane = w.spec.Lane
+			d.Lane, d.Role, d.RoleModel = w.spec.Lane, w.spec.Role, w.spec.RoleModel
 			if w.transform != nil {
 				v, err := runConfirmed(ctx, w.transform, view)
 				if s.strike(w, err, &disabled) {

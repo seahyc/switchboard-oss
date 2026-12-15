@@ -63,6 +63,13 @@ A watcher is declarative JSON:
   "threshold"}`): below the threshold, evaluation goes on to the next watcher.
 - An event older than 48 hours (a backfill, a replay) never wakes: it goes to
   the digest, unless the watcher sets `wake_old`.
+- `lane`, `role` and `role_model` say what a wake is for, for the subscriber to
+  act on; switchboard only checks their shape and puts them on each outcome.
+  `lane` runs the wake in a conversation of its own. `role` names one of the
+  subscriber's standing workers: the subscriber starts a task for that role
+  with the event as its brief, on `role_model` if given (a model name the
+  subscriber knows, e.g. `sonnet` or `opus`). Without them a wake goes to the
+  subscriber's main conversation.
 
 ### The event a watcher sees
 
