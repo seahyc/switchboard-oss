@@ -44,12 +44,13 @@ since contacts do not know apps.
 A file is a chat `larkdocs:<file token>` (chat type `doc`); the account is
 `larkdocs:<app id>`. Changes the bot itself makes are `is_self`.
 
-A watcher for "a work item moved to Verification":
+A watcher for "a work item moved to Done" (a status change into Done, not any
+edit of a card already there):
 
 ```json
 {
   "source": "larkdocs",
-  "match": ".kind == \"record_changed\" and (.raw.changes // [] | any(.field == \"Status\" and .to == \"Verification\")) and (.actor.is_self | not)",
+  "match": ".kind == \"record_changed\" and (.raw.changes // [] | any(.field == \"Status\" and .to == \"Done\" and .from != \"Done\")) and (.actor.is_self | not)",
   "transform": "{subject, link, record: .raw.record_id, table: .raw.table_id, file: .raw.file_token, fields: .raw.fields, by: .actor.name}",
   "action": "wake"
 }
