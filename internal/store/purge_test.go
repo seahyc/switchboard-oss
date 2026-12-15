@@ -81,6 +81,8 @@ func TestPurgeChatRemovesLocalRowsAndKeepsSharedBlob(t *testing.T) {
 		{`SELECT COUNT(*) FROM cursors WHERE chat_id=?`, []any{chatID}, 0},
 		{`SELECT COUNT(*) FROM chats WHERE chat_id=?`, []any{chatID}, 0},
 		{`SELECT COUNT(*) FROM message_versions WHERE id=?`, []any{"whatsapp:purge-1"}, 0},
+		{`SELECT COUNT(*) FROM message_revisions WHERE id=?`, []any{"whatsapp:purge-1"}, 0},
+		{`SELECT COUNT(*) FROM message_revisions WHERE id=?`, []any{"whatsapp:keep-1"}, 1},
 		{`SELECT COUNT(*) FROM purged_chats WHERE chat_id=?`, []any{chatID}, 1},
 		{`SELECT COUNT(*) FROM messages WHERE chat_id=?`, []any{otherChat}, 1},
 		{`SELECT COUNT(*) FROM event_log WHERE chat_id=?`, []any{otherChat}, 1},

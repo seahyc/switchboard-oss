@@ -482,6 +482,9 @@ func applyTextRepair(ctx context.Context, tx *sql.Tx, dict uint32, p textRepairP
 			break
 		}
 	}
+	if err := recordCurrentRevision(ctx, tx, p.cand.id); err != nil {
+		return fmt.Errorf("text repair %s: preserve previous revision: %w", p.cand.id, err)
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE messages SET kind=?, text=?, mentions=?, mentions_self=MAX(mentions_self, ?), edited_ts=?, body=?, raw_z=?
 		WHERE id=? AND kind='media' AND deleted=0`,
 		m.Kind, m.Text, string(mentions), mentionsSelf, edited, string(body), rawZ, p.cand.id)
@@ -495,6 +498,16 @@ func applyTextRepair(ctx context.Context, tx *sql.Tx, dict uint32, p textRepairP
 		if err := reindexMessageText(ctx, tx, p.cand.id, p.cand.text != ""); err != nil {
 			return fmt.Errorf("text repair %s: %w", p.cand.id, err)
 		}
+	}
+	if m.EditedTS != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO message_versions(id,version_ts,deleted) VALUES(?,?,0)
+			ON CONFLICT(id) DO UPDATE SET version_ts=excluded.version_ts WHERE message_versions.version_ts < excluded.version_ts`,
+			p.cand.id, m.EditedTS.UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("text repair %s: advance edit watermark: %w", p.cand.id, err)
+		}
+	}
+	if err := recordRevision(ctx, tx, p.cand.id, revisionTime(m), 0, m); err != nil {
+		return fmt.Errorf("text repair %s: record restored revision: %w", p.cand.id, err)
 	}
 	return nil
 }

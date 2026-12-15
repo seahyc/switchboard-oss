@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -312,6 +313,13 @@ func TestRepairTelegramEdits_RestoresParentAndUpdatesReply(t *testing.T) {
 	}
 	if after := dump(t, s, dumpMessages, dumpVersions, dumpChats); after != fixed {
 		t.Fatal("second run changed the archive")
+	}
+
+	if got := revisionTexts(t, s, parent.ID); !reflect.DeepEqual(got, []string{"question", "answer", "question"}) {
+		t.Fatalf("parent revisions = %v", got)
+	}
+	if got := revisionTexts(t, s, reply.ID); !reflect.DeepEqual(got, []string{"thinking", "answer"}) {
+		t.Fatalf("reply revisions = %v", got)
 	}
 
 	// The parent can be edited for real afterwards, even with an edit time

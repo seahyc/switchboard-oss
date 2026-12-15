@@ -72,6 +72,13 @@ func (s *Store) PurgeChat(ctx context.Context, chatID string) (PurgeResult, erro
 			return PurgeResult{}, fmt.Errorf("purge chat: delete message versions: %w", err)
 		}
 	}
+	if exists, err := tableExists(ctx, tx, "message_revisions"); err != nil {
+		return PurgeResult{}, fmt.Errorf("purge chat: inspect message revisions: %w", err)
+	} else if exists && len(messageIDs) > 0 {
+		if err := deleteIDs(ctx, tx, "message_revisions", messageIDs); err != nil {
+			return PurgeResult{}, fmt.Errorf("purge chat: delete message revisions: %w", err)
+		}
+	}
 	if err := deleteCount(ctx, tx, &result.Messages, `DELETE FROM messages WHERE chat_id=?`, chatID); err != nil {
 		return PurgeResult{}, fmt.Errorf("purge chat: delete messages: %w", err)
 	}

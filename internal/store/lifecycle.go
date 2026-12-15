@@ -12,7 +12,7 @@ import (
 
 const lifecycleSchema = `CREATE TABLE IF NOT EXISTS message_versions (
  id TEXT PRIMARY KEY, version_ts TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
-);`
+);` + revisionsSchema
 
 // upgradesSender reports whether an edit names the sender of a message stored
 // without a verified one. A connector that learns who wrote a message only after
@@ -96,11 +96,8 @@ func (s *Store) projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Messag
 		projected.Reactions = nil
 		projected.Mentions = nil
 	}
+	changed := revisionTime(m)
 	if mutation {
-		changed := m.TS
-		if m.EditedTS != nil {
-			changed = *m.EditedTS
-		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO message_versions(id,version_ts,deleted) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET version_ts=excluded.version_ts,deleted=excluded.deleted`, target, changed.UTC().Format(time.RFC3339Nano), boolInt(projected.Deleted)); err != nil {
 			return err
 		}
@@ -137,5 +134,20 @@ func (s *Store) projectLifecycle(ctx context.Context, tx *sql.Tx, m event.Messag
    last_text=COALESCE((SELECT text FROM messages WHERE chat_id=? AND deleted=0 ORDER BY ts DESC LIMIT 1),'')
    WHERE chat_id=?`, projected.ChatID, projected.ChatID, projected.ChatID)
 	}
-	return err
+	seq, err := revisionEventSeq(ctx, tx, m.ID)
+	if err != nil {
+		return err
+	}
+	if mutation && originalExists {
+		originalSeq, err := revisionEventSeq(ctx, tx, target)
+		if err == sql.ErrNoRows {
+			originalSeq = 0
+		} else if err != nil {
+			return err
+		}
+		if err := recordRevision(ctx, tx, target, revisionTime(original), originalSeq, original); err != nil {
+			return err
+		}
+	}
+	return recordRevision(ctx, tx, target, changed, seq, projected)
 }
