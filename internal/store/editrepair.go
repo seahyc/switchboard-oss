@@ -566,6 +566,9 @@ func loadLoggedEvent(ctx context.Context, q querier, seq int64, into *event.Mess
 // applyEditRepair writes one plan inside tx, keeping full-text search and the
 // version row in step with the message row.
 func applyEditRepair(ctx context.Context, tx *sql.Tx, p editRepairPlan, selfIDs map[string]bool) error {
+	if err := recordCurrentRevision(ctx, tx, p.id); err != nil {
+		return fmt.Errorf("edit repair %s: preserve previous revision: %w", p.id, err)
+	}
 	switch {
 	case p.remove:
 		if p.curText != "" {
@@ -601,6 +604,22 @@ func applyEditRepair(ctx context.Context, tx *sql.Tx, p editRepairPlan, selfIDs 
 			if err := reindexMessageText(ctx, tx, p.id, p.curText != ""); err != nil {
 				return fmt.Errorf("edit repair %s: %w", p.id, err)
 			}
+		}
+	}
+	if p.remove || p.write {
+		var seq int64
+		if p.version != nil {
+			seq = p.version.seq
+		}
+		if p.remove {
+			removed := p.msg
+			removed.Deleted = true
+			removed.Text = ""
+			if err := recordRevision(ctx, tx, p.id, revisionTime(removed), seq, removed); err != nil {
+				return fmt.Errorf("edit repair %s: record deleted revision: %w", p.id, err)
+			}
+		} else if err := recordRevision(ctx, tx, p.id, revisionTime(p.msg), seq, p.msg); err != nil {
+			return fmt.Errorf("edit repair %s: record restored revision: %w", p.id, err)
 		}
 	}
 	if !p.fixVersion {

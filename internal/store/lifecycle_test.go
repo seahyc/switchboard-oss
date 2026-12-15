@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,72 @@ func TestMessageEditsReplaceSearchWithoutDuplicatingMessages(t *testing.T) {
 	msg, _, _ = s.MessageByID(ctx, original.ID)
 	if msg.Text != "newword" {
 		t.Fatalf("stale edit changed projection: %+v", msg)
+	}
+}
+
+func revisionTexts(t *testing.T, s *Store, id string) []string {
+	t.Helper()
+	rows, err := s.DB().Query(`SELECT body FROM message_revisions WHERE id=? ORDER BY revision`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		var m event.Message
+		if err := json.Unmarshal([]byte(body), &m); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, m.Text)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestLifecycleKeepsEveryAppliedRevision(t *testing.T) {
+	s := mustOpen(t)
+	ctx := context.Background()
+	base := time.Now().UTC().Truncate(time.Second)
+	original := mkMsg(event.PlatformTelegram, "REV:1", "telegram:rev", "version one", base)
+	second := original
+	second.Kind = event.KindEdit
+	second.Text = "version two"
+	secondTS := base.Add(time.Minute)
+	second.EditedTS = &secondTS
+	third := original
+	third.Kind = event.KindEdit
+	third.Text = "version three"
+	thirdTS := base.Add(2 * time.Minute)
+	third.EditedTS = &thirdTS
+	stale := original
+	stale.Kind = event.KindEdit
+	stale.Text = "stale version"
+	staleTS := secondTS.Add(30 * time.Second)
+	stale.EditedTS = &staleTS
+	for _, m := range []event.Message{original, second, third, stale} {
+		if _, err := s.Append(ctx, m, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"version one", "version two", "version three"}
+	if got := revisionTexts(t, s, original.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("revisions = %v, want %v", got, want)
+	}
+	if _, err := s.Append(ctx, third, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := revisionTexts(t, s, original.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("duplicate append changed revisions: %v", got)
+	}
+	current, _, err := s.MessageByID(ctx, original.ID)
+	if err != nil || current.Text != "version three" {
+		t.Fatalf("current text = %q, %v", current.Text, err)
 	}
 }
 

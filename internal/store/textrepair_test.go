@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -290,5 +291,52 @@ func TestRepairTelegramText_EditedPreviewKeepsItsPayload(t *testing.T) {
 	}
 	if after := rawOf(); after != before {
 		t.Fatalf("raw payload after repair = %q, want %q", after, before)
+	}
+}
+
+func TestRepairTelegramText_PreservesRevisionsAndAdvancesWatermark(t *testing.T) {
+	defer func(p time.Duration) { textRepairFetchPause = p }(textRepairFetchPause)
+	textRepairFetchPause = 0
+	s := mustOpen(t)
+	m := unreadable(repairChat, 50, repairT0)
+	appendAll(t, s, m)
+	restoredAt := repairT0.Add(5 * time.Minute)
+	restored := fetched(m, "restored formatted text")
+	restored.EditedTS = &restoredAt
+	tel := &fakeTelegram{msgs: map[string]event.Message{m.ID: restored}}
+	rep := textRepairRun(t, s, TextRepairOptions{Apply: true}, tel.fetch)
+	if rep.Changes != 1 {
+		t.Fatalf("apply report: %+v", rep)
+	}
+	want := []string{"", "restored formatted text"}
+	if got := revisionTexts(t, s, m.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("revisions = %v, want %v", got, want)
+	}
+	var watermark string
+	if err := s.DB().QueryRow(`SELECT version_ts FROM message_versions WHERE id=?`, m.ID).Scan(&watermark); err != nil {
+		t.Fatal(err)
+	}
+	if watermark != restoredAt.Format(time.RFC3339Nano) {
+		t.Fatalf("watermark = %q, want %q", watermark, restoredAt.Format(time.RFC3339Nano))
+	}
+	stale := m
+	stale.Kind = event.KindEdit
+	stale.Text = "stale overwrite"
+	staleAt := restoredAt.Add(-time.Second)
+	stale.EditedTS = &staleAt
+	if _, err := s.Append(context.Background(), stale, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustMessage(t, s, m.ID); got.Text != "restored formatted text" {
+		t.Fatalf("stale edit replaced restored text: %+v", got)
+	}
+	if got := revisionTexts(t, s, m.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stale edit changed revisions: %v", got)
+	}
+	if again := textRepairRun(t, s, TextRepairOptions{Apply: true}, tel.fetch); again.Changes != 0 {
+		t.Fatalf("second repair changed rows: %+v", again)
+	}
+	if got := revisionTexts(t, s, m.ID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("second repair changed revisions: %v", got)
 	}
 }
