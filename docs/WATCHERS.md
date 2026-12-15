@@ -127,6 +127,11 @@ A watcher is declarative JSON:
 | `POST /watchers/<name>/dry-run?since=7d` | body: a draft spec; replays the scoped feed through the live set with the draft in place |
 | `POST /watchers/dry-run?since=7d` | body: `{"watchers": {name: spec or {"deleted": true}}, "models": {…}, "replace": false}` |
 
+`ids=<id>,<id>,…` (at most 200) replays only those events instead of the
+feed since a time: no scan, so it is quick, and with `model_calls` the judge
+runs only for them (the per-minute budget applies). Ids not in the
+subscriber's scope come back in `missing`.
+
 A dry run records nothing. It returns counts per outcome and per watcher,
 samples, and the events it would decide differently from the live engine
 (`changed`). Models are not run unless `model_calls=N` (at most 50, counted

@@ -437,6 +437,36 @@ func TestDryRunComparesWithoutWriting(t *testing.T) {
 	}
 }
 
+func TestDryRunOfChosenIDs(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	svc := newService(t, st, map[string]Grant{"bot": scopeOf("gmail:*")})
+	old := t0.Add(-30 * 24 * time.Hour) // far outside any since window
+	for i := 0; i < 4; i++ {
+		add(t, st, msg("gmail:bot", fmt.Sprintf("m%d", i), "gmail:bot:t", "a@x", fmt.Sprintf("n%d", i), old))
+	}
+	add(t, st, msg("telegram:me", "tg", "telegram:c", "b", "out of scope", old))
+	draft, err := svc.Draft(ctx, "bot", map[string]json.RawMessage{
+		"n1":   spec(t, Watcher{Match: `.subject | test("n1")`, Action: Wake}),
+		"rest": spec(t, Watcher{Priority: 10, Match: "true", Action: Drop}),
+	}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"gmail:m1", "gmail:m2", "telegram:tg", "gmail:absent"}
+	res, err := svc.DryRun(ctx, "bot", draft, DryRunOptions{Since: time.Now(), IDs: ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// m1 matches the wake watcher but is too old to wake: it digests, as in a replay.
+	if res.Events != 2 || res.ByWatcher["n1"][Digest] != 1 || res.Counts[Drop] != 1 || len(res.Missing) != 2 {
+		t.Fatalf("ids dry run: %+v", res)
+	}
+	if _, err := svc.DryRun(ctx, "bot", draft, DryRunOptions{IDs: make([]string, 201)}); err == nil {
+		t.Fatal("more than 200 ids must be refused")
+	}
+}
+
 func TestMissingJevKeyRunsWithoutModels(t *testing.T) {
 	st := openStore(t)
 	b, err := NewBroker(BrokerConfig{Store: st, JevKeyFile: filepath.Join(t.TempDir(), "absent.key")})
