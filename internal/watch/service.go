@@ -478,6 +478,10 @@ type Sample struct {
 	Reason  string   `json:"reason,omitempty"`
 	P       *float64 `json:"p,omitempty"`
 	Summary string   `json:"summary"`
+	// Where a wake would go, as on a live outcome: the watcher's lane, subagent and subagent model.
+	Lane          string `json:"lane,omitempty"`
+	Subagent      string `json:"subagent,omitempty"`
+	SubagentModel string `json:"subagent_model,omitempty"`
 }
 
 // Change is an event the draft decides differently from the live engine.
@@ -708,7 +712,8 @@ func (s *Service) DryRun(ctx context.Context, sub string, set *Set, o DryRunOpti
 					sum = Summarize(x.v)
 				}
 				at, _ := x.v["at"].(string)
-				res.Samples[out] = append(res.Samples[out], Sample{EventID: x.e.ID, At: at, Watcher: x.d.Watcher, Reason: x.d.Reason, P: x.d.P, Summary: sum})
+				res.Samples[out] = append(res.Samples[out], Sample{EventID: x.e.ID, At: at, Watcher: x.d.Watcher, Reason: x.d.Reason, P: x.d.P, Summary: sum,
+					Lane: x.d.Lane, Subagent: x.d.Subagent, SubagentModel: x.d.SubagentModel})
 			}
 			if l, ok := live[x.e.ID]; ok {
 				res.Compared++

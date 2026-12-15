@@ -540,6 +540,18 @@ func TestSubagentRidesOnOutcomes(t *testing.T) {
 	if !strings.Contains(string(b), `"subagent":"release-checks","subagent_model":"opus"`) || strings.Contains(string(b), `"role`) {
 		t.Fatalf("json: %s", b)
 	}
+	// A dry run shows where the wake would go, as the outcome does.
+	draft, err := svc.Draft(ctx, "bot", nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.DryRun(ctx, "bot", draft, DryRunOptions{Since: time.Now(), IDs: []string{"gmail:r1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := res.Samples[Wake]; len(s) != 1 || s[0].Subagent != "release-checks" || s[0].SubagentModel != "opus" || s[0].Lane != "checks" {
+		t.Fatalf("dry run samples: %+v", res.Samples)
+	}
 }
 
 // The earlier names of the subagent keys (role and role_model until Dec 2026, then specialist and specialist_model)
