@@ -270,6 +270,7 @@ func (s *Server) handleDryRun(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := svc.DryRun(r.Context(), sub, set, watch.DryRunOptions{
 		Since: t, MaxEvents: parseInt(q.Get("max"), 0), ModelCalls: parseInt(q.Get("model_calls"), 0), Samples: parseInt(q.Get("samples"), 0),
+		IDs: splitIDs(q.Get("ids")),
 	})
 	if err != nil {
 		watchErr(w, err)
@@ -541,4 +542,15 @@ func (s *Server) handleContextPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]string{"text": body.Text})
+}
+
+// splitIDs reads a dry run's ids=a,b,c (empty: none).
+func splitIDs(v string) []string {
+	var ids []string
+	for _, id := range strings.Split(v, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }

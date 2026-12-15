@@ -466,6 +466,8 @@ type DryRunResult struct {
 	Compared int      `json:"compared"`
 	Changed  []Change `json:"changed"`
 	Order    []string `json:"order"`
+	// Missing lists IDs (DryRunOptions.IDs) not found in the subscriber's scope.
+	Missing []string `json:"missing,omitempty"`
 }
 
 // Sample is one decided event in a dry run.
@@ -498,6 +500,11 @@ type DryRunOptions struct {
 	ModelCalls int
 	// Samples per outcome (default 10).
 	Samples int
+	// IDs, when set, replays only these events (at most 200; Since and
+	// MaxEvents are ignored). Events missing or out of scope are listed in
+	// the result's Missing. It makes a judged replay of chosen events cheap:
+	// no scan of the feed, and model calls only for them.
+	IDs []string
 }
 
 // Draft builds the set a dry run evaluates: the subscriber's live watchers and
@@ -635,20 +642,15 @@ func (s *Service) DryRun(ctx context.Context, sub string, set *Set, o DryRunOpti
 		judge = lj
 	}
 	seen := map[string]bool{}
-	after := from
 	now := s.cfg.Now()
-	for res.Events < o.MaxEvents {
-		page, err := s.st.FeedWith(ctx, after, store.MaxFeedLimit, g.Scope, store.FeedOpts{KeepRaw: true})
-		if err != nil {
-			return res, err
-		}
+	process := func(entries []store.FeedEntry) error {
 		var ids []string
 		var decided []struct {
 			e store.FeedEntry
 			d Decision
 			v map[string]any
 		}
-		for _, e := range page.Entries {
+		for _, e := range entries {
 			if seen[e.ID] {
 				continue
 			}
@@ -678,7 +680,7 @@ func (s *Service) DryRun(ctx context.Context, sub string, set *Set, o DryRunOpti
 		for _, id := range ids {
 			os, err := s.st.Outcomes(ctx, store.OutcomeQuery{Subscriber: sub, EventID: id, Limit: 1})
 			if err != nil {
-				return res, err
+				return err
 			}
 			for _, x := range os {
 				if x.Source == "live" {
@@ -714,6 +716,43 @@ func (s *Service) DryRun(ctx context.Context, sub string, set *Set, o DryRunOpti
 					res.Changed = append(res.Changed, Change{EventID: x.e.ID, Was: l.Outcome, WasWatcher: l.Watcher, Now: out, NowWatcher: x.d.Watcher, Summary: Summarize(x.v)})
 				}
 			}
+		}
+		return nil
+	}
+	if len(o.IDs) > 0 {
+		if len(o.IDs) > 200 {
+			return DryRunResult{}, fmt.Errorf("%w: at most 200 ids", ErrInvalid)
+		}
+		var entries []store.FeedEntry
+		for _, id := range o.IDs {
+			e, ok, err := s.entryInScope(ctx, id, g.Scope)
+			if err != nil {
+				return res, err
+			}
+			if !ok {
+				res.Missing = append(res.Missing, id)
+				continue
+			}
+			entries = append(entries, e)
+		}
+		res.Since, res.FromSeq = "", 0
+		o.MaxEvents = len(entries)
+		if err := process(entries); err != nil {
+			return res, err
+		}
+		if lj != nil {
+			res.ModelCalls = lj.used
+		}
+		return res, nil
+	}
+	after := from
+	for res.Events < o.MaxEvents {
+		page, err := s.st.FeedWith(ctx, after, store.MaxFeedLimit, g.Scope, store.FeedOpts{KeepRaw: true})
+		if err != nil {
+			return res, err
+		}
+		if err := process(page.Entries); err != nil {
+			return res, err
 		}
 		res.ToSeq = page.Next
 		if page.Next == after || page.Next >= page.Head || len(page.Entries) == 0 && page.Next >= page.Head {
