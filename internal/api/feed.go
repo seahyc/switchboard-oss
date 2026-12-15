@@ -18,6 +18,11 @@ import (
 type principal struct {
 	Name  string
 	Scope *store.Scope
+	// WakeTo and WakeTarget: the subscriber's wake rights (wakes.go). Wakes
+	// marks a principal they were set for; the administrator has every right.
+	WakeTo     []string
+	WakeTarget string
+	Wakes      bool
 }
 
 type principalKey struct{}

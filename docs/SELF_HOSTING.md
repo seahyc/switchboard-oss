@@ -100,6 +100,25 @@ uses has a bot. Messages people address to that bot (a direct chat with it, or a
 archived like any other and also filed in a bot inbox. An agent can read that inbox and reply as the bot, so people
 talk to the agent without anything being sent as you.
 
+### A bot account
+
+With the accounts file listing the app's bot ([ACCOUNTS.md](ACCOUNTS.md)), an
+agent acts as the bot with a subscriber credential whose `send_as` names the
+bot account ([SUBSCRIBERS.md](SUBSCRIBERS.md)):
+
+| Call | What it does |
+|---|---|
+| `GET /accounts/<bot>/inbox?after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`: the bot account's feed, filtered to what addresses the bot. Start with `after=-1`. Same items and seqs as `GET /bot/inbox`'s view. |
+| `GET /accounts/<bot>/identity` | The bot's id and name. |
+| `POST /accounts/<bot>/send` | As `/bot/send` below, `ack_for` included. |
+| `POST /accounts/<bot>/edit`, `/react`, `/file` | As `/bot/edit`, `/bot/react`, `/bot/file`. |
+| `POST /accounts/<bot>/request` | As `/bot/request`. |
+| `POST /accounts/<bot>/task` | As `/bot/task` (`platform` may be left out). |
+
+Who the bot may write to is judged from the bot account's own sightings in the
+archive, with the same rules as below. The `/bot/*` endpoints and their bot
+credential are the older form of the same, for one Lark app.
+
 Start the daemon with a bot credential:
 
 ```sh
