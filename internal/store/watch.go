@@ -75,8 +75,8 @@ CREATE TABLE IF NOT EXISTS watch_outcomes (
     p               REAL,
     summary         TEXT NOT NULL DEFAULT '',
     lane            TEXT NOT NULL DEFAULT '',
-    role            TEXT NOT NULL DEFAULT '',
-    role_model      TEXT NOT NULL DEFAULT '',
+    specialist       TEXT NOT NULL DEFAULT '',
+    specialist_model TEXT NOT NULL DEFAULT '',
     view            TEXT NOT NULL DEFAULT '',
     cost_usd        REAL NOT NULL DEFAULT 0,
     latency_ms      INTEGER NOT NULL DEFAULT 0,
@@ -329,29 +329,29 @@ func (s *Store) WatchAuditRows(ctx context.Context, sub string, after int64, lim
 
 // Outcome is one decision about one event for one subscriber.
 type Outcome struct {
-	ID             int64           `json:"id"`
-	Subscriber     string          `json:"subscriber"`
-	Source         string          `json:"source"` // live, replay (from the DLQ), decide (asked through /decide), superseded (a live decision of a placeholder whose content came later)
-	Seq            int64           `json:"seq,omitempty"`
-	EventID        string          `json:"event_id"`
-	AccountID      string          `json:"account_id,omitempty"`
-	ChatID         string          `json:"chat_id,omitempty"`
-	Watcher        string          `json:"watcher,omitempty"`
-	WatcherVersion int             `json:"watcher_version,omitempty"`
-	Model          string          `json:"model,omitempty"`
-	ModelVersion   int             `json:"model_version,omitempty"`
-	Outcome        string          `json:"outcome"`
-	Reason         string          `json:"reason,omitempty"`
-	P              *float64        `json:"p,omitempty"`
-	Summary        string          `json:"summary,omitempty"`
-	Lane           string          `json:"lane,omitempty"`
-	Role           string          `json:"role,omitempty"`
-	RoleModel      string          `json:"role_model,omitempty"`
-	View           json.RawMessage `json:"event,omitempty"`
-	CostUSD        float64         `json:"cost_usd,omitempty"`
-	LatencyMS      int64           `json:"latency_ms,omitempty"`
-	Feedback       string          `json:"feedback,omitempty"`
-	At             string          `json:"at"`
+	ID              int64           `json:"id"`
+	Subscriber      string          `json:"subscriber"`
+	Source          string          `json:"source"` // live, replay (from the DLQ), decide (asked through /decide), superseded (a live decision of a placeholder whose content came later)
+	Seq             int64           `json:"seq,omitempty"`
+	EventID         string          `json:"event_id"`
+	AccountID       string          `json:"account_id,omitempty"`
+	ChatID          string          `json:"chat_id,omitempty"`
+	Watcher         string          `json:"watcher,omitempty"`
+	WatcherVersion  int             `json:"watcher_version,omitempty"`
+	Model           string          `json:"model,omitempty"`
+	ModelVersion    int             `json:"model_version,omitempty"`
+	Outcome         string          `json:"outcome"`
+	Reason          string          `json:"reason,omitempty"`
+	P               *float64        `json:"p,omitempty"`
+	Summary         string          `json:"summary,omitempty"`
+	Lane            string          `json:"lane,omitempty"`
+	Specialist      string          `json:"specialist,omitempty"`
+	SpecialistModel string          `json:"specialist_model,omitempty"`
+	View            json.RawMessage `json:"event,omitempty"`
+	CostUSD         float64         `json:"cost_usd,omitempty"`
+	LatencyMS       int64           `json:"latency_ms,omitempty"`
+	Feedback        string          `json:"feedback,omitempty"`
+	At              string          `json:"at"`
 }
 
 // RecordOutcome stores a decision and returns its id. A live decision for an
@@ -368,9 +368,9 @@ func (s *Store) RecordOutcome(ctx context.Context, o Outcome) (id int64, inserte
 	if len(o.View) > 0 {
 		view = string(o.View)
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO watch_outcomes(subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, role, role_model, view, cost_usd, latency_ms, at)
+	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO watch_outcomes(subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, specialist, specialist_model, view, cost_usd, latency_ms, at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		o.Subscriber, o.Source, o.Seq, o.EventID, o.AccountID, o.ChatID, o.Watcher, o.WatcherVersion, o.Model, o.ModelVersion, o.Outcome, o.Reason, p, o.Summary, o.Lane, o.Role, o.RoleModel, view, o.CostUSD, o.LatencyMS, o.At)
+		o.Subscriber, o.Source, o.Seq, o.EventID, o.AccountID, o.ChatID, o.Watcher, o.WatcherVersion, o.Model, o.ModelVersion, o.Outcome, o.Reason, p, o.Summary, o.Lane, o.Specialist, o.SpecialistModel, view, o.CostUSD, o.LatencyMS, o.At)
 	if err != nil {
 		return 0, false, err
 	}
@@ -404,7 +404,7 @@ func (s *Store) Outcomes(ctx context.Context, q OutcomeQuery) ([]Outcome, error)
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100
 	}
-	sqlq := `SELECT id, subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, role, role_model, view, cost_usd, latency_ms, feedback, at FROM watch_outcomes WHERE id > ?`
+	sqlq := `SELECT id, subscriber, source, seq, event_id, account_id, chat_id, watcher, watcher_version, model, model_version, outcome, reason, p, summary, lane, specialist, specialist_model, view, cost_usd, latency_ms, feedback, at FROM watch_outcomes WHERE id > ?`
 	args := []any{q.After}
 	if q.Subscriber != "" {
 		sqlq += ` AND subscriber = ?`
@@ -454,7 +454,7 @@ func (s *Store) Outcomes(ctx context.Context, q OutcomeQuery) ([]Outcome, error)
 		var o Outcome
 		var p sql.NullFloat64
 		var view string
-		if err := rows.Scan(&o.ID, &o.Subscriber, &o.Source, &o.Seq, &o.EventID, &o.AccountID, &o.ChatID, &o.Watcher, &o.WatcherVersion, &o.Model, &o.ModelVersion, &o.Outcome, &o.Reason, &p, &o.Summary, &o.Lane, &o.Role, &o.RoleModel, &view, &o.CostUSD, &o.LatencyMS, &o.Feedback, &o.At); err != nil {
+		if err := rows.Scan(&o.ID, &o.Subscriber, &o.Source, &o.Seq, &o.EventID, &o.AccountID, &o.ChatID, &o.Watcher, &o.WatcherVersion, &o.Model, &o.ModelVersion, &o.Outcome, &o.Reason, &p, &o.Summary, &o.Lane, &o.Specialist, &o.SpecialistModel, &view, &o.CostUSD, &o.LatencyMS, &o.Feedback, &o.At); err != nil {
 			return nil, err
 		}
 		if p.Valid {
@@ -792,4 +792,105 @@ func (s *Store) MaxOutcomeID(ctx context.Context, sub string) (int64, error) {
 	var id int64
 	err := s.roDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM watch_outcomes WHERE subscriber = ?`, sub).Scan(&id)
 	return id, err
+}
+
+// legacySpecialistKeys are a watcher spec's keys from before Dec 2026, when a
+// specialist was called a role.
+var legacySpecialistKeys = map[string]string{"role": "specialist", "role_model": "specialist_model"}
+
+// RenameSpecialistKeys returns spec with its top-level role and role_model keys
+// renamed to specialist and specialist_model, keeping the key order; a new key
+// already present wins over its old one. changed is false (and spec returned
+// as is) when there was nothing to rename.
+func RenameSpecialistKeys(spec []byte) (out []byte, changed bool, err error) {
+	dec := json.NewDecoder(strings.NewReader(string(spec)))
+	dec.UseNumber()
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return spec, false, errors.New("spec: not a JSON object")
+	}
+	type kv struct {
+		k string
+		v json.RawMessage
+	}
+	var kvs []kv
+	has := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return spec, false, err
+		}
+		k, _ := t.(string)
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return spec, false, err
+		}
+		kvs = append(kvs, kv{k, v})
+		has[k] = true
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	n := 0
+	for _, p := range kvs {
+		k := p.k
+		if to, ok := legacySpecialistKeys[k]; ok {
+			changed = true
+			if has[to] {
+				continue
+			}
+			k = to
+		}
+		if n > 0 {
+			b.WriteByte(',')
+		}
+		kb, _ := json.Marshal(k)
+		b.Write(kb)
+		b.WriteByte(':')
+		b.Write(p.v)
+		n++
+	}
+	b.WriteByte('}')
+	if !changed {
+		return spec, false, nil
+	}
+	return []byte(b.String()), true, nil
+}
+
+// migrateWatcherSpecialist rewrites every live watcher spec that still uses
+// the role and role_model keys as a new version with specialist and
+// specialist_model (audited as a migration). Runs at open; a no-op once done.
+func (s *Store) migrateWatcherSpecialist() error {
+	ctx := context.Background()
+	rows, err := s.db.QueryContext(ctx, `SELECT subscriber, name, spec FROM watch_objects WHERE kind=? AND deleted=0 AND (spec LIKE '%"role"%' OR spec LIKE '%"role_model"%')`, WatchKindWatcher)
+	if err != nil {
+		return err
+	}
+	type todo struct {
+		sub, name string
+		spec      []byte
+	}
+	var list []todo
+	for rows.Next() {
+		var t todo
+		var spec string
+		if err := rows.Scan(&t.sub, &t.name, &spec); err != nil {
+			rows.Close()
+			return err
+		}
+		t.spec = []byte(spec)
+		list = append(list, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, t := range list {
+		out, changed, err := RenameSpecialistKeys(t.spec)
+		if err != nil || !changed {
+			continue // not a spec this can read: left for the watcher's owner
+		}
+		if _, err := s.PutWatchObject(ctx, t.sub, WatchKindWatcher, t.name, out, false, "switchboard", "migrate", "renamed role/role_model to specialist/specialist_model", -1); err != nil {
+			return fmt.Errorf("%s/%s: %w", t.sub, t.name, err)
+		}
+	}
+	return nil
 }

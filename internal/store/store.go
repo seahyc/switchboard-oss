@@ -390,9 +390,54 @@ func (s *Store) migrate() error {
 	if err := s.addMissingColumns("messages", map[string]string{"raw_z": "BLOB"}); err != nil {
 		return err
 	}
-	// A watcher's role (watch/spec.go): carried on its outcomes like its lane.
-	if err := s.addMissingColumns("watch_outcomes", map[string]string{"role": "TEXT NOT NULL DEFAULT ''", "role_model": "TEXT NOT NULL DEFAULT ''"}); err != nil {
+	// A watcher's specialist (watch/spec.go): carried on its outcomes like its
+	// lane. The columns were called role and role_model until Dec 2026; a store
+	// that has them gets them renamed (a schema-only change), then any missing
+	// column is added.
+	if err := s.renameColumns("watch_outcomes", map[string]string{"role": "specialist", "role_model": "specialist_model"}); err != nil {
 		return err
+	}
+	if err := s.addMissingColumns("watch_outcomes", map[string]string{"specialist": "TEXT NOT NULL DEFAULT ''", "specialist_model": "TEXT NOT NULL DEFAULT ''"}); err != nil {
+		return err
+	}
+	if err := s.migrateWatcherSpecialist(); err != nil {
+		return fmt.Errorf("migrate watcher specialist: %w", err)
+	}
+	return nil
+}
+
+// columnsOf lists a table's column names.
+func (s *Store) columnsOf(table string) (map[string]bool, error) {
+	rows, err := s.db.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return nil, fmt.Errorf("table_info %s: %w", table, err)
+	}
+	defer rows.Close()
+	existing := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		existing[n] = true
+	}
+	return existing, rows.Err()
+}
+
+// renameColumns renames each old column of table that is present to its new
+// name, unless the new one already exists.
+func (s *Store) renameColumns(table string, oldToNew map[string]string) error {
+	existing, err := s.columnsOf(table)
+	if err != nil {
+		return err
+	}
+	for from, to := range oldToNew {
+		if !existing[from] || existing[to] {
+			continue
+		}
+		if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", table, from, to)); err != nil {
+			return fmt.Errorf("rename column %s.%s: %w", table, from, err)
+		}
 	}
 	return nil
 }
