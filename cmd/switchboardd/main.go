@@ -28,6 +28,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/accounts"
 	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gdrive"
+	"github.com/seahyc/switchboard-oss/internal/connectors/gitlab"
 	"github.com/seahyc/switchboard-oss/internal/connectors/gmail"
 	"github.com/seahyc/switchboard-oss/internal/connectors/granola"
 	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
@@ -120,6 +121,12 @@ func main() {
 		oeTokenFile      = flag.String("openenvelope-token-file", "", "private file holding an OpenEnvelope read token with the events scope")
 		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
 		oePoll           = flag.Duration("openenvelope-poll-interval", openenvelope.DefaultPollInterval, "how often the OpenEnvelope feed is polled (at least 5s)")
+		gitlabTokenFile  = flag.String("gitlab-token-file", "", "private file holding a GitLab personal access token (read_api); turns on the read-only GitLab merge request connector (docs/GITLAB.md)")
+		gitlabURL        = flag.String("gitlab-url", gitlab.DefaultURL, "GitLab instance URL")
+		gitlabProjects   = flag.String("gitlab-projects", "", "comma-separated GitLab project ids or paths whose merge requests are polled")
+		gitlabWatch      = flag.String("gitlab-watch", "", "comma-separated <project>:<iid> merge requests to follow whatever their reviewers say (project an id or a path)")
+		gitlabInterval   = flag.Duration("gitlab-interval", gitlab.DefaultPollInterval, "how often GitLab is polled")
+		gitlabState      = flag.String("gitlab-state", "", "GitLab state file, the merge requests followed and the cursors (default: ~/.switchboard/gitlab-state.json)")
 		granolaKeyFile   = flag.String("granola-key-file", "", "private file holding a Granola personal API key (Granola app: Connect > Personal API keys); turns on the read-only Granola connector")
 		granolaOwner     = flag.String("granola-owner", "", "email of the Granola key's owner (required with -granola-key-file): the account, and the only note owner whose words are self (notes colleagues share are listed too)")
 		granolaState     = flag.String("granola-state", "", "Granola cursor file (default: ~/.switchboard/granola-state.json)")
@@ -473,6 +480,23 @@ func main() {
 					logger.Info("registered connector", "platform", "larktask", "tasklists", len(splitNonEmpty(*larkTaskLists)), "my_tasks", *larkTaskMine)
 				}
 			}
+		}
+	}
+	if *gitlabTokenFile != "" {
+		gl, err := gitlab.New(gitlab.Config{
+			TokenFile:    *gitlabTokenFile,
+			URL:          *gitlabURL,
+			Projects:     splitNonEmpty(*gitlabProjects),
+			WatchMRs:     splitNonEmpty(*gitlabWatch),
+			StatePath:    *gitlabState,
+			PollInterval: *gitlabInterval,
+			Logger:       logger,
+		})
+		if err != nil {
+			logger.Error("gitlab connector init failed — skipping", "err", err)
+		} else {
+			d.Register(gl)
+			logger.Info("registered connector", "platform", "gitlab", "projects", len(splitNonEmpty(*gitlabProjects)), "following", len(gl.Follows()))
 		}
 	}
 	if *granolaKeyFile != "" {

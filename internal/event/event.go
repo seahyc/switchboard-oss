@@ -35,6 +35,9 @@ const (
 	// PlatformLarkDocs is the Lark documents and Bases the Lark app's bot follows: a
 	// file is a chat, its record changes, edits and comments the messages in it.
 	PlatformLarkDocs = "larkdocs"
+	// PlatformGitLab is GitLab merge requests the connector's user follows: an MR is a
+	// chat, its comments, pushes and merges, closes and reopens the messages in it.
+	PlatformGitLab = "gitlab"
 )
 
 // Chat types.
