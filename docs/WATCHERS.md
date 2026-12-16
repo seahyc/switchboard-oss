@@ -93,14 +93,18 @@ A watcher is declarative JSON:
   activity `shared_with_me`, `modified`, `removed`; Lark Tasks `task` or
   `task_comment`; Lark documents (docs/LARKDOCS.md) `record_changed`,
   `field_changed`, `edited`, `title_changed`, `member_added`, `comment`,
-  `follow`; otherwise the event's own kind (`media`, `reaction`, `edit`,
+  `follow`; GitLab merge requests (docs/GITLAB.md) `comment`, `system`, `push`,
+  `opened`, `merged`, `closed`, `reopened`; otherwise the event's own kind (`media`, `reaction`, `edit`,
   `delete`, `system`, …).
 - `subject`: a mail's subject, a Drive file's name, a task's summary.
 - `raw` keeps the fields rules use: mail `to`, `cc`, `labels`, `threadId`;
   Drive `fileId`, `mimeType`, `byMe`, `author_verified`; Lark Tasks `change`,
   `changes`, `fields`, `task_guid`; Lark documents `file_token`, `table_id`,
   `record_id`, `action`, `changes` (`[{field, from, to}]`), `fields` (the
-  record's current fields by name), `comment_id`, `mentioned`, `follow`.
+  record's current fields by name), `comment_id`, `mentioned`, `follow`;
+  GitLab `project_id`, `project_path`, `mr_iid`, `mr_title`, `note_id`,
+  `discussion_id`, `system`, `mentioned`, `position`, `version_id`,
+  `before_sha`, `after_sha`, `state`, `merged_by`.
 - `mail` (Gmail and Lark Mail only) is what the mail is, from its headers, the
   mailbox's own labels and its sender, never its body (`internal/mailclass`):
   `{"kind", "bulk", "automated", "list", "important", "labels", "reasons",

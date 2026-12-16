@@ -135,6 +135,19 @@ func ViewOf(e store.FeedEntry, now time.Time) map[string]any {
 			subject, _ = r["title"].(string)
 			link, _ = r["url"].(string)
 		}
+	case event.PlatformGitLab:
+		// kind: comment, system, push, merged, closed, reopened (internal/connectors/gitlab).
+		var r map[string]any
+		if json.Unmarshal(m.Raw, &r) == nil {
+			for _, k := range []string{"project_id", "project_path", "mr_iid", "mr_title", "note_id", "discussion_id",
+				"system", "mentioned", "position", "version_id", "before_sha", "after_sha", "state", "merged_by"} {
+				if v, ok := r[k]; ok {
+					raw[k] = v
+				}
+			}
+			subject, _ = r["mr_title"].(string)
+			link, _ = r["url"].(string)
+		}
 	default:
 		if len(m.Raw) > 0 && len(m.Raw) <= 2048 {
 			var r any
