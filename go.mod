@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/gotd/td v0.179.0
-	github.com/itchyny/gojq v0.12.20
+	github.com/itchyny/gojq v0.12.21
 	github.com/klauspost/compress v1.20.5
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	github.com/mark3labs/mcp-go v1.8.0
