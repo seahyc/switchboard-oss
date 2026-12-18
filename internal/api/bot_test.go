@@ -67,7 +67,7 @@ func (f *fakeAccountBot) TaskAs(context.Context, string, connectors.BotTaskReque
 }
 func (f *fakeAccountBot) DocAs(_ context.Context, _ string, url, chat string) (BotDocResult, error) {
 	f.docURL, f.docChat = url, chat
-	return BotDocResult{Title: "Chaos Monkey Dry Run (18 Dec)", Text: "ssh <you>@43.106.95.225"}, f.err
+	return BotDocResult{Title: "Chaos Monkey Dry Run (18 Dec)", Text: "ssh <you>@203.0.113.10"}, f.err
 }
 
 const acct = "/accounts/lark:ou_bot"
@@ -119,7 +119,7 @@ func TestAccountBotEndpoints(t *testing.T) {
 	}
 	docLink := url.QueryEscape("https://glints.sg.larksuite.com/docx/F3qjddhbaoA0m6xmc77laMZOgwf")
 	if w := call("GET", acct+"/doc?url="+docLink+"&chat="+url.QueryEscape("lark:oc_1"), ""); w.Code != 200 ||
-		!strings.Contains(w.Body.String(), "43.106.95.225") || be.docURL == "" || be.docChat != "lark:oc_1" {
+		!strings.Contains(w.Body.String(), "203.0.113.10") || be.docURL == "" || be.docChat != "lark:oc_1" {
 		t.Fatalf("doc: %d %s %+v", w.Code, w.Body.String(), be)
 	}
 	if w := call("GET", acct+"/doc?url="+docLink, ""); w.Code != 400 {

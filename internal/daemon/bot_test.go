@@ -30,7 +30,7 @@ func (f *fakeBotConnector) BotIdentity(context.Context) (connectors.BotIdentity,
 	return connectors.BotIdentity{ID: "ou_bot", Name: "Assistant"}, nil
 }
 func (f *fakeBotConnector) BotDocText(context.Context, string, string) (string, string, error) {
-	return "Chaos Monkey Dry Run (18 Dec)", "Access: ssh <you>@43.106.95.225; sudo -u flink -i", nil
+	return "Chaos Monkey Dry Run (18 Dec)", "Access: ssh <you>@203.0.113.10; sudo -u flink -i", nil
 }
 
 // itemBotConnector is a bot account's connector whose view of the archive
