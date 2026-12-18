@@ -48,10 +48,11 @@ func (c *Connector) DocText(ctx context.Context, kind, token string) (title, tex
 	return c.docText(ctx, larkcore.AccessTokenTypeUser, opt, kind, token)
 }
 
-// DocTextAsBot reads a document as the connector's bot (the Lark app). It only
-// sees documents the app can open: shared with the bot, or with a chat it is
-// in. The same "docx" and "wiki" kinds as DocText.
-func (c *Connector) DocTextAsBot(ctx context.Context, kind, token string) (title, text string, err error) {
+// BotDocText implements connectors.BotDocReader: a document read as the
+// connector's bot (the Lark app). It only sees documents the app can open:
+// shared with the bot, or with a chat it is in. The same "docx" and "wiki"
+// kinds as DocText.
+func (c *Connector) BotDocText(ctx context.Context, kind, token string) (title, text string, err error) {
 	return c.docText(ctx, larkcore.AccessTokenTypeTenant, nil, kind, token)
 }
 
