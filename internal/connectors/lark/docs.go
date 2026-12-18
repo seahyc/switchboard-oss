@@ -95,7 +95,11 @@ func (c *Connector) docText(ctx context.Context, tokenType larkcore.AccessTokenT
 }
 
 func (c *Connector) getJSON(ctx context.Context, path string, tokenType larkcore.AccessTokenType, opt larkcore.RequestOptionFunc, data any) error {
-	resp, err := c.client.Get(ctx, path, nil, tokenType, opt)
+	var opts []larkcore.RequestOptionFunc
+	if opt != nil {
+		opts = append(opts, opt)
+	}
+	resp, err := c.client.Get(ctx, path, nil, tokenType, opts...)
 	if err != nil {
 		return fmt.Errorf("lark doc request: %w", err)
 	}
