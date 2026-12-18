@@ -28,6 +28,7 @@ import (
 //
 //	GET  /accounts/<account>/inbox?after=<seq>&limit=<n>  messages people addressed to the bot
 //	GET  /accounts/<account>/identity                     the bot's id and name
+//	GET  /accounts/<account>/doc?url=<link>&chat=<chat>   a document link's text, read as the bot
 //	POST /accounts/<account>/request {message_id, decision, at?, sig?}   the owner's decision on a request
 //	POST /accounts/<account>/task    {task_guid, op, …}   a write on a task given to the bot
 //	POST /accounts/<account>/send    with ack_for: the one short acknowledgement of a request
@@ -60,8 +61,15 @@ type AccountBotBackend interface {
 // sendAsActions are the POST actions under /accounts/<account>/.
 var sendAsActions = []string{"send", "edit", "react", "file", "request", "task"}
 
+// AccountDocBackend is GET /accounts/<account>/doc: a Lark document linked in
+// a chat, read as the account's bot. A bot may read only what its app can
+// open, and the daemon checks the link was in that chat.
+type AccountDocBackend interface {
+	DocAs(ctx context.Context, account, url, chat string) (BotDocResult, error)
+}
+
 // accountReads are the GET actions under /accounts/<account>/.
-var accountReads = []string{"inbox", "identity"}
+var accountReads = []string{"inbox", "identity", "doc"}
 
 // sendAsPath names the account and action of a request that acts as, or
 // reads as, an account.
@@ -199,6 +207,24 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, sent)
+	case "doc":
+		be, ok := s.be.(AccountDocBackend)
+		if !ok {
+			writeErr(w, http.StatusNotImplemented, errors.New("reading documents as a bot account is not supported by this daemon"))
+			return
+		}
+		q := r.URL.Query()
+		url, chat := strings.TrimSpace(q.Get("url")), strings.TrimSpace(q.Get("chat"))
+		if url == "" || chat == "" {
+			writeErr(w, http.StatusBadRequest, errors.New("url and chat required"))
+			return
+		}
+		doc, err := be.DocAs(ctx, account, url, chat)
+		if err != nil {
+			writeErr(w, botStatus(err), err)
+			return
+		}
+		writeJSON(w, doc)
 	case "inbox", "identity", "request", "task":
 		s.handleAccountBot(w, r, account, action)
 	}

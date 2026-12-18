@@ -63,8 +63,9 @@ func TestSendAsNeedsSendAs(t *testing.T) {
 	}{
 		{"/accounts/lark:ou_bot/send", "chris", 200},
 		{"/accounts/lark:ou_bot/react", "chris", 200},
-		{"/accounts/lark:ou_me/send", "chris", 403},  // not in send_as
-		{"/accounts/lark:ou_bot/send", "mamba", 403}, // no send_as
+		{"/accounts/lark:ou_me/doc?url=x&chat=lark:oc_1", "chris", 403}, // not in send_as
+		{"/accounts/lark:ou_me/send", "chris", 403},                     // not in send_as
+		{"/accounts/lark:ou_bot/send", "mamba", 403},                    // no send_as
 		{"/accounts/lark:ou_bot/send", "reader", 403},
 		{"/accounts/lark:ou_bot/send", "bot", 401}, // no bot credential any more
 		{"/accounts/lark:ou_bot/send", "admin", 200},

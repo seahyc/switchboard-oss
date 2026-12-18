@@ -240,3 +240,10 @@ type BotTaskRequest struct {
 type BotTaskResult struct {
 	CommentID string `json:"comment_id,omitempty"`
 }
+
+// BotDocReader is a bot connector that can read the text of a Lark document
+// as its app. It is the narrow bot ability behind GET
+// /accounts/<account>/doc: read-only, and only documents the app can open.
+type BotDocReader interface {
+	BotDocText(ctx context.Context, kind, token string) (title, text string, err error)
+}

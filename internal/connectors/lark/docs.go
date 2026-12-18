@@ -45,6 +45,17 @@ func (c *Connector) DocText(ctx context.Context, kind, token string) (title, tex
 	if err != nil {
 		return "", "", fmt.Errorf("lark doc: token: %w", err)
 	}
+	return c.docText(ctx, larkcore.AccessTokenTypeUser, opt, kind, token)
+}
+
+// DocTextAsBot reads a document as the connector's bot (the Lark app). It only
+// sees documents the app can open: shared with the bot, or with a chat it is
+// in. The same "docx" and "wiki" kinds as DocText.
+func (c *Connector) DocTextAsBot(ctx context.Context, kind, token string) (title, text string, err error) {
+	return c.docText(ctx, larkcore.AccessTokenTypeTenant, nil, kind, token)
+}
+
+func (c *Connector) docText(ctx context.Context, tokenType larkcore.AccessTokenType, opt larkcore.RequestOptionFunc, kind, token string) (title, text string, err error) {
 	if kind == "wiki" {
 		var node struct {
 			Node struct {
@@ -53,7 +64,7 @@ func (c *Connector) DocText(ctx context.Context, kind, token string) (title, tex
 				Title    string `json:"title"`
 			} `json:"node"`
 		}
-		if err := c.getJSON(ctx, "/open-apis/wiki/v2/spaces/get_node?token="+url.QueryEscape(token), opt, &node); err != nil {
+		if err := c.getJSON(ctx, "/open-apis/wiki/v2/spaces/get_node?token="+url.QueryEscape(token), tokenType, opt, &node); err != nil {
 			return "", "", err
 		}
 		if node.Node.ObjType != "docx" {
@@ -69,7 +80,7 @@ func (c *Connector) DocText(ctx context.Context, kind, token string) (title, tex
 				Title string `json:"title"`
 			} `json:"document"`
 		}
-		if err := c.getJSON(ctx, "/open-apis/docx/v1/documents/"+url.PathEscape(token), opt, &doc); err != nil {
+		if err := c.getJSON(ctx, "/open-apis/docx/v1/documents/"+url.PathEscape(token), tokenType, opt, &doc); err != nil {
 			return "", "", err
 		}
 		title = doc.Document.Title
@@ -77,14 +88,18 @@ func (c *Connector) DocText(ctx context.Context, kind, token string) (title, tex
 	var raw struct {
 		Content string `json:"content"`
 	}
-	if err := c.getJSON(ctx, "/open-apis/docx/v1/documents/"+url.PathEscape(token)+"/raw_content", opt, &raw); err != nil {
+	if err := c.getJSON(ctx, "/open-apis/docx/v1/documents/"+url.PathEscape(token)+"/raw_content", tokenType, opt, &raw); err != nil {
 		return title, "", err
 	}
 	return title, raw.Content, nil
 }
 
-func (c *Connector) getJSON(ctx context.Context, path string, opt larkcore.RequestOptionFunc, data any) error {
-	resp, err := c.client.Get(ctx, path, nil, larkcore.AccessTokenTypeUser, opt)
+func (c *Connector) getJSON(ctx context.Context, path string, tokenType larkcore.AccessTokenType, opt larkcore.RequestOptionFunc, data any) error {
+	var opts []larkcore.RequestOptionFunc
+	if opt != nil {
+		opts = append(opts, opt)
+	}
+	resp, err := c.client.Get(ctx, path, nil, tokenType, opts...)
 	if err != nil {
 		return fmt.Errorf("lark doc request: %w", err)
 	}

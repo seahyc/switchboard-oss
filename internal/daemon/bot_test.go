@@ -29,6 +29,9 @@ func (f *fakeBotConnector) BotEdit(context.Context, string, string) error  { ret
 func (f *fakeBotConnector) BotIdentity(context.Context) (connectors.BotIdentity, error) {
 	return connectors.BotIdentity{ID: "ou_bot", Name: "Assistant"}, nil
 }
+func (f *fakeBotConnector) BotDocText(context.Context, string, string) (string, string, error) {
+	return "Chaos Monkey Dry Run (18 Dec)", "Access: ssh <you>@203.0.113.10; sudo -u flink -i", nil
+}
 
 // itemBotConnector is a bot account's connector whose view of the archive
 // returns the inbox item filed for a message (fileItem), with every field a
