@@ -27,6 +27,9 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
+// The app reads documents as its bot (connectors.BotDocReader).
+var _ connectors.BotDocReader = (*Connector)(nil)
+
 // botInfoRetry is how long a failed bot-identity lookup is remembered before
 // the next message tries again.
 const botInfoRetry = time.Minute
