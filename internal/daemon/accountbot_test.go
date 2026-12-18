@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +57,24 @@ func TestInboxAsTheBotAccount(t *testing.T) {
 	}
 	if id, err := d.IdentityAs(ctx, "lark:ou_bot"); err != nil || id.ID == "" {
 		t.Fatalf("identity = %+v, %v", id, err)
+	}
+}
+
+// A document read as the bot is limited to documents people linked in that chat.
+func TestDocAsReadsOnlyDocumentsLinkedInTheChat(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	ctx := context.Background()
+	link := "https://glints.sg.larksuite.com/docx/F3qjddhbaoA0m6xmc77laMZOgwf"
+	ingestLark(t, d, "om_doc", "lark:ou_bot", event.ChatGroup, "ou_ann", "the drill doc: "+link)
+	res, err := d.DocAs(ctx, botAccount, link, "lark:oc_group")
+	if err != nil || res.Title != "Chaos Monkey Dry Run (18 Dec)" || !strings.Contains(res.Text, "43.106.95.225") {
+		t.Fatalf("doc = %+v, %v", res, err)
+	}
+	if _, err := d.DocAs(ctx, botAccount, link, "lark:oc_other"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		t.Fatalf("a document not linked in the chat was read: %v", err)
+	}
+	if _, err := d.DocAs(ctx, botAccount, "https://example.com/nope", "lark:oc_group"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+		t.Fatalf("a non-document link was read: %v", err)
 	}
 }
 

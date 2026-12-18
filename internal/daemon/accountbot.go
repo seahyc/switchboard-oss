@@ -10,6 +10,7 @@ import (
 
 	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
@@ -62,6 +63,79 @@ func (d *Daemon) InboxAs(ctx context.Context, account string, after int64, limit
 	res, err := d.botInboxView(ctx, t.inst.Name(), view, account, botID, after, limit, from)
 	res.Items = d.withThreads(ctx, d.withParents(ctx, res.Items))
 	return res, err
+}
+
+// maxBotDocBytes bounds the text GET /accounts/<account>/doc returns.
+const maxBotDocBytes = 256 << 10
+
+// DocAs implements api.AccountDocBackend: a document linked in chat, read as
+// the bot. The link must be one the chat saw (the extractor's row or the
+// message text), and the app must be able to open it.
+func (d *Daemon) DocAs(ctx context.Context, account, rawURL, chat string) (api.BotDocResult, error) {
+	t, _, err := d.botAccount(account)
+	if err != nil {
+		return api.BotDocResult{}, err
+	}
+	dr, ok := t.inst.(connectors.BotDocReader)
+	if !ok {
+		return api.BotDocResult{}, fmt.Errorf("%w: %s cannot read documents", connectors.ErrNoBot, account)
+	}
+	kind, token, err := docRef(rawURL)
+	if err != nil {
+		return api.BotDocResult{}, err
+	}
+	chatID, err := chatIDOf(chat)
+	if err != nil {
+		return api.BotDocResult{}, err
+	}
+	linked, err := d.store.DocLinkedInChat(ctx, chatID, "lark:"+kind+":"+token, token)
+	if err != nil {
+		return api.BotDocResult{}, err
+	}
+	if !linked {
+		return api.BotDocResult{}, fmt.Errorf("%w: the document is not linked in %s", connectors.ErrBotNotAllowed, chatID)
+	}
+	title, text, err := dr.BotDocText(ctx, kind, token)
+	if err != nil {
+		return api.BotDocResult{}, err
+	}
+	if len(text) > maxBotDocBytes {
+		text = strings.ToValidUTF8(text[:maxBotDocBytes], "") + "\n\n[truncated]"
+	}
+	return api.BotDocResult{Title: title, Text: text}, nil
+}
+
+// docRef reads "docx:<token>", "wiki:<token>" or a full Lark document link.
+func docRef(raw string) (kind, token string, err error) {
+	raw = strings.TrimSpace(raw)
+	if k, tok, ok := strings.Cut(raw, ":"); ok && (k == "docx" || k == "wiki") {
+		kind, token = k, tok
+	} else if links := lark.DocLinks(raw, 1); len(links) == 1 {
+		kind, token, _ = strings.Cut(links[0], ":")
+	} else {
+		return "", "", fmt.Errorf("%w: not a Lark document link", connectors.ErrBotNotAllowed)
+	}
+	if len(token) < 20 {
+		return "", "", fmt.Errorf("%w: bad document token", connectors.ErrBotNotAllowed)
+	}
+	for _, r := range token {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return "", "", fmt.Errorf("%w: bad document token", connectors.ErrBotNotAllowed)
+		}
+	}
+	return kind, token, nil
+}
+
+// chatIDOf normalises an open_chat id or a canonical Lark chat id.
+func chatIDOf(chat string) (string, error) {
+	chat = strings.TrimSpace(chat)
+	if strings.HasPrefix(chat, "oc_") {
+		chat = "lark:" + chat
+	}
+	if !strings.HasPrefix(chat, "lark:oc_") || len(chat) <= len("lark:oc_") {
+		return "", fmt.Errorf("%w: chat must be a Lark group or direct chat", connectors.ErrBotNotAllowed)
+	}
+	return chat, nil
 }
 
 // IdentityAs implements api.AccountBotBackend.

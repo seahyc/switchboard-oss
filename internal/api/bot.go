@@ -42,6 +42,13 @@ type BotRequestResult struct {
 // MaxBotFile is the largest file POST /accounts/<account>/file takes (Lark's limit for files).
 const MaxBotFile = 30 << 20
 
+// BotDocResult is the GET /accounts/<account>/doc response: a document's
+// title and plain text, read as the bot.
+type BotDocResult struct {
+	Title string `json:"title"`
+	Text  string `json:"text"`
+}
+
 // BotInboxResult is the GET /accounts/<account>/inbox response. Items are oldest first;
 // LastSeq is the highest seq of the account's inbox. A reader keeps
 // the seq of the last item it handled and asks for what comes after it; a new

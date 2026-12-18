@@ -359,6 +359,13 @@ func (d *Daemon) recordBotSent(ctx context.Context, bm connectors.BotMessenger, 
 	m.ID, m.Platform, m.AccountID, m.ChatID = sentID, platformOf(chatID), account, chatID
 	m.Sender = event.Sender{PlatformUserID: bot.ID, DisplayName: bot.Name}
 	m.TS, m.IngestedAt, m.ReplyTo, m.Source = now, now, replyTo, event.SourceLive
+	// A bot's thread reply must carry the thread's id, as a person's does: the
+	// thread view and the relevance gate find it that way.
+	if replyTo != "" {
+		if parent, ok, err := d.store.MessageByID(ctx, replyTo); err == nil && ok && m.ThreadID == "" {
+			m.ThreadID = parent.ThreadID
+		}
+	}
 	if _, err := d.pipe.Ingest(ctx, m); err != nil {
 		d.log.Warn("bot send: archive record failed", "id", sentID, "err", err)
 	}

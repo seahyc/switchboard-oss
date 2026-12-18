@@ -11,6 +11,35 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
+func TestBotThreadReplyFindsTheThreadOfTheParent(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newItemBot()
+	d.Register(fc)
+	ctx := context.Background()
+	put := func(id, sender, text, threadID, replyTo string) {
+		m := event.Message{Platform: event.PlatformLark, AccountID: botAccount, ChatID: "lark:oc_g", ChatType: event.ChatGroup,
+			Sender: event.Sender{PlatformUserID: sender}, TS: time.Now().UTC(), Kind: event.KindText, Text: text,
+			ThreadID: threadID, ReplyTo: replyTo, Source: event.SourceLive, Raw: json.RawMessage(`{}`)}
+		m.SetID(id)
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("om_root", "ou_a", "the drill", "omt_1", "")
+	put("om_person", "ou_ryan", "no access to the doc", "omt_1", "lark:om_root")
+	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_g", ReplyTo: "lark:om_person",
+		Text: "I will look", InThread: true}); err != nil {
+		t.Fatal(err)
+	}
+	bot, ok, err := d.store.MessageByID(ctx, "lark:om_bot1")
+	if err != nil || !ok || bot.ThreadID != "omt_1" {
+		t.Fatalf("bot reply thread = %q, ok=%v err=%v", bot.ThreadID, ok, err)
+	}
+}
+
 func TestBotInboxShowsTheThreadOfAMessageWithoutAMention(t *testing.T) {
 	d, err := New(Config{DBPath: ":memory:"})
 	if err != nil {

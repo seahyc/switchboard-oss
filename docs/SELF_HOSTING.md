@@ -110,6 +110,7 @@ else. It can:
 |---|---|
 | `GET /accounts/<bot>/inbox?after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`: the bot account's feed, filtered to what addresses the bot. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. |
 | `GET /accounts/<bot>/identity` | The bot's id and name. |
+| `GET /accounts/<bot>/doc?url=<link>&chat=<chat>` | The title and text of a Lark document linked in `chat`, read as the bot's app. Refused unless the link was in that chat and the app can open the document. |
 | `POST /accounts/<bot>/send` | `{chat_id, text, plain?, card?, reply_to?, in_thread?, key?, ack_for?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. With `card: true` the text goes as a card the bot can edit later, for a message that shows progress. `ack_for` is below. |
 | `POST /accounts/<bot>/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
 | `POST /accounts/<bot>/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
