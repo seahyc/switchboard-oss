@@ -207,3 +207,19 @@ func TestBotInboxStaysAViewAfterARestart(t *testing.T) {
 		t.Fatalf("read on = %+v, %v", res, err)
 	}
 }
+
+func TestCardTapIsNeverARequest(t *testing.T) {
+	from := store.BotFrom{Senders: []string{"ou_owner"}, Groups: true, Requests: true}
+	tap := connectors.BotInboxItem{ChatType: "dm", SenderID: "ou_owner", MsgType: connectors.MsgTypeCardAction}
+	if class, ok := botInboxClass(tap, from); !ok || class != "" {
+		t.Fatalf("owner's tap: %q %v", class, ok)
+	}
+	tap.SenderID = "ou_stranger"
+	if class, ok := botInboxClass(tap, from); ok {
+		t.Fatalf("a stranger's tap reached the inbox as %q", class)
+	}
+	tap.MsgType = "text"
+	if class, ok := botInboxClass(tap, from); !ok || class != store.ClassNeedsApproval {
+		t.Fatalf("a stranger's message: %q %v", class, ok)
+	}
+}

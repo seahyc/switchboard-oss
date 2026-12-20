@@ -219,6 +219,38 @@ func (c *Connector) botChatName(ctx context.Context, rawChatID string) string {
 	return name
 }
 
+// botChatType is a chat's canonical type ("dm" or "group"), looked up as the
+// bot and cached; "group" when Lark does not say, so a tap there never counts
+// as one in a direct chat.
+func (c *Connector) botChatType(ctx context.Context, rawChatID string) string {
+	if rawChatID == "" {
+		return event.ChatGroup
+	}
+	c.mu.Lock()
+	kind, ok := c.botChatTypes[rawChatID]
+	c.mu.Unlock()
+	if ok {
+		return kind
+	}
+	if c.client == nil {
+		return event.ChatGroup
+	}
+	ctx, cancel := context.WithTimeout(ctx, botNameTimeout)
+	defer cancel()
+	resp, err := c.client.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(rawChatID).Build())
+	if err != nil || resp == nil || !resp.Success() || resp.Data == nil {
+		return event.ChatGroup
+	}
+	kind = chatTypeFor(deref(resp.Data.ChatMode))
+	c.mu.Lock()
+	if c.botChatTypes == nil || len(c.botChatTypes) > 1000 {
+		c.botChatTypes = map[string]string{}
+	}
+	c.botChatTypes[rawChatID] = kind
+	c.mu.Unlock()
+	return kind
+}
+
 // botInboxItem builds the inbox item for a live message, or false when the
 // message does not address the bot: not from a person, or a group message that
 // does not mention the bot (botID empty: no group message does).
@@ -351,7 +383,7 @@ func (c *Connector) BotSend(ctx context.Context, req connectors.BotSendRequest) 
 		return connectors.BotSent{}, errors.New("lark bot send: empty text")
 	}
 	if req.Card {
-		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Text), dedupeKey(req.Key, "card"))
+		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Text, req.Buttons...), dedupeKey(req.Key, "card"))
 		if err != nil {
 			return connectors.BotSent{}, err
 		}
@@ -427,12 +459,35 @@ func postContent(markdown string) string {
 	return string(b)
 }
 
-// cardContent is a card holding one Markdown block. update_multi lets the bot
-// edit it for everyone who sees it (BotEdit).
-func cardContent(markdown string) string {
+// cardContent is a card holding one Markdown block, then the buttons in one
+// row when there are any. update_multi lets the bot edit it for everyone who
+// sees it (BotEdit). A tap reaches the app as card.action.trigger with the
+// button's value.
+func cardContent(markdown string, buttons ...connectors.BotButton) string {
+	elements := []map[string]any{{"tag": "markdown", "content": markdown}}
+	if len(buttons) > 0 {
+		actions := make([]map[string]any, 0, len(buttons))
+		for _, btn := range buttons {
+			kind := "default"
+			if btn.Style == "primary" || btn.Style == "danger" {
+				kind = btn.Style
+			}
+			value := btn.Value
+			if value == nil {
+				value = map[string]string{}
+			}
+			actions = append(actions, map[string]any{
+				"tag":   "button",
+				"text":  map[string]string{"tag": "plain_text", "content": btn.Text},
+				"type":  kind,
+				"value": value,
+			})
+		}
+		elements = append(elements, map[string]any{"tag": "action", "actions": actions})
+	}
 	b, _ := json.Marshal(map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true, "update_multi": true},
-		"elements": []map[string]string{{"tag": "markdown", "content": markdown}},
+		"elements": elements,
 	})
 	return string(b)
 }

@@ -3,6 +3,7 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
@@ -17,6 +18,12 @@ import (
 // on arrival: a direct message, a group message that mentions the bot, or a
 // group reply in a thread with the bot.
 func (c *Connector) BotInboxItemFromArchive(ctx context.Context, m event.Message) (connectors.BotInboxItem, bool) {
+	if m.Kind == event.KindCard {
+		if item, ok := cardActionItem(m); ok {
+			c.nameBotInboxItem(ctx, &item)
+			return item, true
+		}
+	}
 	ev, ok := archivedReceiveEvent(m)
 	if !ok {
 		return connectors.BotInboxItem{}, false
@@ -96,4 +103,53 @@ func listedAsReceived(msg *larkim.Message, chatType string) *larkim.P2MessageRec
 		sender.SenderId = &larkim.UserId{OpenId: msg.Sender.Id}
 	}
 	return &larkim.P2MessageReceiveV1Data{Sender: sender, Message: em}
+}
+
+// cardActionItem is the inbox item of a tap on a button of a card (a
+// card.action.trigger the app received, archived by mapCardAction): from the
+// person who tapped, replying to the card, its text the button's value as
+// JSON. False for anything else.
+func cardActionItem(m event.Message) (connectors.BotInboxItem, bool) {
+	if m.Platform != event.PlatformLark || len(m.Raw) == 0 || m.ReplyTo == "" || m.Sender.PlatformUserID == "" {
+		return connectors.BotInboxItem{}, false
+	}
+	var raw struct {
+		Operator *struct {
+			OpenID string `json:"open_id"`
+		} `json:"operator"`
+		Action *struct {
+			Tag   string         `json:"tag"`
+			Value map[string]any `json:"value"`
+		} `json:"action"`
+	}
+	if json.Unmarshal(m.Raw, &raw) != nil || raw.Operator == nil || raw.Action == nil {
+		return connectors.BotInboxItem{}, false
+	}
+	if raw.Operator.OpenID != m.Sender.PlatformUserID {
+		return connectors.BotInboxItem{}, false
+	}
+	value := raw.Action.Value
+	if value == nil {
+		value = map[string]any{}
+	}
+	text, err := json.Marshal(value)
+	if err != nil {
+		return connectors.BotInboxItem{}, false
+	}
+	chatType := m.ChatType
+	if chatType != event.ChatDM {
+		chatType = event.ChatGroup
+	}
+	return connectors.BotInboxItem{
+		ID:       m.ID,
+		Platform: event.PlatformLark,
+		ChatID:   m.ChatID,
+		ChatType: chatType,
+		ParentID: m.ReplyTo,
+		SenderID: m.Sender.PlatformUserID,
+		MsgType:  connectors.MsgTypeCardAction,
+		Text:     string(text),
+		TS:       m.TS.UTC().Format(time.RFC3339),
+		Reason:   connectors.ReasonCardAction,
+	}, true
 }

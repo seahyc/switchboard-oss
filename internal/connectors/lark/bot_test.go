@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+
+	"github.com/seahyc/switchboard-oss/internal/connectors"
 )
 
 func strp(s string) *string { return &s }
@@ -191,5 +193,34 @@ func TestBotInboxItemCountsOtherMentions(t *testing.T) {
 		mention("@_user_1", testBot, "Assistant"), mention("@_user_2", "ou_ann", "Ann")), testBot, "Assistant")
 	if !ok || copied.OtherMentions == nil || *copied.OtherMentions != 1 {
 		t.Fatalf("copied: ok=%v %+v", ok, copied)
+	}
+}
+
+func TestCardContentWithButtons(t *testing.T) {
+	var card struct {
+		Elements []struct {
+			Tag     string `json:"tag"`
+			Content string `json:"content"`
+			Actions []struct {
+				Tag  string            `json:"tag"`
+				Type string            `json:"type"`
+				Text map[string]string `json:"text"`
+				Val  map[string]string `json:"value"`
+			} `json:"actions"`
+		} `json:"elements"`
+	}
+	raw := cardContent("📥 request", connectors.BotButton{Text: "Approve", Value: map[string]string{"decision": "approve"}, Style: "primary"},
+		connectors.BotButton{Text: "Reject", Value: map[string]string{"decision": "reject"}, Style: "danger"},
+		connectors.BotButton{Text: "Odd", Style: "weird"})
+	if err := json.Unmarshal([]byte(raw), &card); err != nil {
+		t.Fatal(err)
+	}
+	if len(card.Elements) != 2 || card.Elements[0].Tag != "markdown" || card.Elements[1].Tag != "action" {
+		t.Fatalf("elements=%+v", card.Elements)
+	}
+	acts := card.Elements[1].Actions
+	if len(acts) != 3 || acts[0].Tag != "button" || acts[0].Type != "primary" || acts[0].Text["content"] != "Approve" ||
+		acts[0].Val["decision"] != "approve" || acts[1].Type != "danger" || acts[2].Type != "default" || acts[2].Val == nil {
+		t.Fatalf("actions=%+v", acts)
 	}
 }

@@ -111,7 +111,7 @@ else. It can:
 | `GET /accounts/<bot>/inbox?after=<seq>&limit=<n>` | Messages addressed to the bot after `seq`, oldest first, with `last_seq`: the bot account's feed, filtered to what addresses the bot. Start with `after=-1` to learn `last_seq` without replaying older messages, then keep the `seq` of the last message handled. |
 | `GET /accounts/<bot>/identity` | The bot's id and name. |
 | `GET /accounts/<bot>/doc?url=<link>&chat=<chat>` | The title and text of a Lark document linked in `chat`, read as the bot's app. Refused unless the link was in that chat and the app can open the document. |
-| `POST /accounts/<bot>/send` | `{chat_id, text, plain?, card?, reply_to?, in_thread?, key?, ack_for?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. With `card: true` the text goes as a card the bot can edit later, for a message that shows progress. `ack_for` is below. |
+| `POST /accounts/<bot>/send` | `{chat_id, text, plain?, card?, buttons?, reply_to?, in_thread?, key?, ack_for?}`: sends `text` as the bot, as Markdown unless `plain` is set (Markdown Lark refuses is sent again as plain text). `in_thread` puts a reply in the replied-to message's thread. A retry with the same `key` within an hour does not post twice. With `card: true` the text goes as a card the bot can edit later, for a message that shows progress. `buttons` (with `card`, at most 8) are `{text, value, style?}`: `value` a flat string map, `style` `primary` or `danger`. A tap reaches the inbox as a `card_action` item from the person who tapped (only someone on the allow list), with `parent_id` the card and `text` the button's `value` as JSON; it needs the app's `card.action.trigger` callback on the long connection. Editing the card removes its buttons. `ack_for` is below. |
 | `POST /accounts/<bot>/edit` | `{message_id, text}`: replaces the Markdown of a card the bot sent. Lark allows this for 14 days. |
 | `POST /accounts/<bot>/react` | `{message_id, emoji}`: the bot's reaction, a Lark `emoji_type` such as `Get` or `THUMBSUP`. |
 | `POST /accounts/<bot>/file` | Multipart form: `chat_id`, optional `reply_to`, `in_thread` and `key`, and the `file` (its filename is the name people see). Sends it as the bot: an image message for an image Lark takes (up to 10 MB), otherwise a file message (up to 30 MB). |
@@ -170,9 +170,12 @@ own that means anything holding the bot account's credential can approve a stran
 owner's, set either or both of these:
 
 - `-bot-request-owner-chats` lists the owner's direct chats with the bot, as archived from the owner's own account
-  (for example `telegram:user:<bot user id>`). An approval then counts only if the owner said so there: a message from
-  the owner's account (`is_self`), sent after the request and in the last 30 minutes, saying `approve`, `yes`, `ok` or
-  `reply only`, in reply to a message of the bot's that contains the request's message id. The agent posts its
+  (for example `telegram:user:<bot user id>`, or `lark:oc_…` for the owner's Lark direct chat with the bot when the
+  Lark connector runs as the owner). An approval then counts only if the owner said so there: a message from
+  the owner's account (`is_self`, and not sent by the bot), sent after the request and in the last 30 minutes, saying
+  `approve`, `yes`, `ok`, `reply only` or `act`, in reply to a message of the bot's that contains the request's message
+  id (in its text or its card). On Lark, the owner's tap on a button of that message counts too when the button's
+  `value` has a `decision` saying the same. The agent posts its
   question to the owner with that id in it. When the owner's answer has not been archived yet, the call is refused
   (`403`), and the agent retries for a short while.
 - `-bot-request-signers` is a file of Ed25519 public keys (base64, one per line). `request` with `at` (RFC 3339) and

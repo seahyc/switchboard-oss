@@ -103,6 +103,9 @@ const (
 	ReasonMention     = "mention"
 	ReasonThreadReply = "thread_reply"
 	ReasonThreadRoot  = "thread_root"
+	// ReasonCardAction is a tap on a button of a card the bot sent
+	// (MsgTypeCardAction).
+	ReasonCardAction = "card_action"
 )
 
 // BotThreadMessage is an earlier message of a bot inbox message's thread.
@@ -146,6 +149,11 @@ type BotSendRequest struct {
 	// Card sends Text (Markdown) as a card the bot can edit later with
 	// BotEdit, for a message that shows progress (a task's checklist).
 	Card bool
+	// Buttons, with Card, are tap targets under the card's text. A tap comes
+	// back in the bot inbox as a "card_action" item from the person who
+	// tapped, its text the button's Value as JSON. Editing the card (BotEdit)
+	// removes them.
+	Buttons []BotButton
 	// ReplyTo is the canonical id of the message to reply to (optional).
 	ReplyTo string
 	// InThread posts the reply in the replied-to message's thread.
@@ -158,6 +166,18 @@ type BotSendRequest struct {
 	// decides, or closes after a rejection. ReplyTo must be the same message.
 	AckFor string
 }
+
+// BotButton is one button of a bot's card: its label, what a tap reports
+// (Value, a flat string map) and its look ("primary", "danger" or default).
+type BotButton struct {
+	Text  string            `json:"text"`
+	Value map[string]string `json:"value"`
+	Style string            `json:"style,omitempty"`
+}
+
+// MsgTypeCardAction is a bot inbox item's MsgType for a tap on a button of a
+// card the bot sent: ParentID is the card, Text the button's Value as JSON.
+const MsgTypeCardAction = "card_action"
 
 // BotFileRequest is a file sent as the connector's bot: an image message when
 // the platform takes it as one, otherwise a file message.

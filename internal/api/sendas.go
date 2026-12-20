@@ -155,10 +155,16 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 		case body.InThread && body.ReplyTo == "":
 			writeErr(w, http.StatusBadRequest, errors.New("in_thread needs reply_to"))
 			return
+		case len(body.Buttons) > 0 && !body.Card:
+			writeErr(w, http.StatusBadRequest, errors.New("buttons need card"))
+			return
+		case len(body.Buttons) > maxBotButtons:
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("at most %d buttons", maxBotButtons))
+			return
 		}
 		sent, err := be.SendAs(ctx, account, connectors.BotSendRequest{
 			ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key,
-			AckFor: body.AckFor,
+			AckFor: body.AckFor, Buttons: body.Buttons,
 		})
 		if err != nil {
 			writeErr(w, botStatus(err), err)

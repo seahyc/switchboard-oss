@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+
+	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
@@ -54,5 +57,40 @@ func TestPersonKey(t *testing.T) {
 		if got := p.PersonKey(); got != want {
 			t.Errorf("%+v: %q, want %q", p, got, want)
 		}
+	}
+}
+
+func TestCardActionInboxItem(t *testing.T) {
+	ev := &callback.CardActionTriggerEvent{Event: &callback.CardActionTriggerRequest{
+		Operator: &callback.Operator{OpenID: "ou_owner"},
+		Action:   &callback.CallBackAction{Tag: "button", Value: map[string]interface{}{"decision": "approve", "ref": "abc"}},
+		Context:  &callback.Context{OpenMessageID: "om_card", OpenChatID: "oc_dm"},
+	}}
+	m, ok := mapCardAction(ev, "ou_owner", testNow)
+	if !ok {
+		t.Fatal("!ok")
+	}
+	m.ChatType = event.ChatDM
+	item, ok := cardActionItem(m)
+	if !ok {
+		t.Fatal("a tap is an inbox item")
+	}
+	if item.MsgType != connectors.MsgTypeCardAction || item.ParentID != "lark:om_card" || item.SenderID != "ou_owner" ||
+		item.ChatType != event.ChatDM || item.ChatID != "lark:oc_dm" || item.Reason != connectors.ReasonCardAction {
+		t.Fatalf("item=%+v", item)
+	}
+	var value map[string]string
+	if err := json.Unmarshal([]byte(item.Text), &value); err != nil || value["decision"] != "approve" || value["ref"] != "abc" {
+		t.Fatalf("text=%q", item.Text)
+	}
+	// A tap in a chat of unknown type is a group's: never taken for a direct chat.
+	m.ChatType = "weird"
+	if item, _ := cardActionItem(m); item.ChatType != event.ChatGroup {
+		t.Fatalf("chat type %q", item.ChatType)
+	}
+	// Not a tap: a card the bot sent.
+	if _, ok := cardActionItem(event.Message{Platform: event.PlatformLark, Kind: event.KindCard, ReplyTo: "lark:om_x",
+		Sender: event.Sender{PlatformUserID: "ou_bot"}, Raw: json.RawMessage(`{"elements":[]}`)}); ok {
+		t.Fatal("a card is not a tap")
 	}
 }

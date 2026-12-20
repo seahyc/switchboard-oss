@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -132,6 +133,78 @@ func TestSignedApproval(t *testing.T) {
 			ctx := context.Background()
 			fileItem(t, d, fc, dmRequest("lark:om_s1", now.Add(-time.Minute)))
 			_, err := d.DecideAs(ctx, botAccount, "lark:om_s1", store.BotRequestApproved, c.p)
+			if c.ok != (err == nil) {
+				t.Fatalf("ok=%v err=%v", c.ok, err)
+			}
+		})
+	}
+}
+
+const larkOwnerChat = "lark:oc_ownerdm"
+
+// larkMessage archives a message in the owner's Lark direct chat with the bot as
+// the bot's account does: the bot's own sends and the owner's messages are both
+// is_self there, told apart by sender.
+func larkMessage(t *testing.T, d *Daemon, m event.Message) {
+	t.Helper()
+	m.Platform, m.AccountID, m.ChatID, m.Source = event.PlatformLark, botAccount, larkOwnerChat, "test"
+	if m.ChatType == "" {
+		m.ChatType = event.ChatDM
+	}
+	if m.Kind == "" {
+		m.Kind = event.KindText
+	}
+	if _, err := d.store.Append(context.Background(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLarkOwnerChatProvesApproval(t *testing.T) {
+	owner := event.Sender{PlatformUserID: "ou_owner", IsSelf: true}
+	bot := event.Sender{PlatformUserID: "ou_bot", IsSelf: true}
+	tap := func(decision string) []json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"tag": "button", "value": map[string]string{"decision": decision, "ref": "k"}})
+		return []json.RawMessage{b}
+	}
+	cases := []struct {
+		name  string
+		card  event.Message
+		reply event.Message
+		ok    bool
+	}{
+		{"owner replies approve to the bot's card", event.Message{Sender: bot, Kind: event.KindCard, Text: "📥 ... ref lark:om_s1"},
+			event.Message{Sender: owner, Text: "approve"}, true},
+		{"card text archived only in the card", event.Message{Sender: bot, Kind: event.KindCard, UI: event.UI{Card: json.RawMessage(`{"elements":[[{"tag":"text","text":"ref lark:om_s1"}]]}`)}},
+			event.Message{Sender: owner, Text: "ok"}, true},
+		{"owner says act", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Text: "Act"}, true},
+		{"owner taps approve", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: tap("approve")}}, true},
+		{"owner taps reply only", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: tap("reply only")}}, true},
+		{"owner taps reject", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: tap("reject")}}, false},
+		{"the bot's own approve, is_self", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: bot, Text: "approve"}, false},
+		{"the bot's own tap", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: bot, Kind: event.KindCard, UI: event.UI{Buttons: tap("approve")}}, false},
+		{"someone else's tap", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: event.Sender{PlatformUserID: "ou_x"}, Kind: event.KindCard, UI: event.UI{Buttons: tap("approve")}}, false},
+		{"replying to the owner's own message", event.Message{Sender: owner, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Text: "approve"}, false},
+		{"card for another request", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s9"},
+			event.Message{Sender: owner, Text: "approve"}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d, fc := proofDaemon(t, BotRequestProof{OwnerChats: []string{larkOwnerChat}})
+			now := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+			fileItem(t, d, fc, dmRequest("lark:om_s1", now))
+			c.card.ID, c.card.TS = "lark:om_card", now.Add(time.Minute)
+			larkMessage(t, d, c.card)
+			c.reply.ID, c.reply.TS, c.reply.ReplyTo = "lark:om_reply", now.Add(2*time.Minute), "lark:om_card"
+			larkMessage(t, d, c.reply)
+			_, err := d.DecideAs(context.Background(), botAccount, "lark:om_s1", store.BotRequestApproved, api.BotDecisionProof{})
 			if c.ok != (err == nil) {
 				t.Fatalf("ok=%v err=%v", c.ok, err)
 			}
