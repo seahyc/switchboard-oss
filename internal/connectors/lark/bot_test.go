@@ -180,3 +180,16 @@ func TestMessageAddressesBot(t *testing.T) {
 		}
 	}
 }
+
+func TestBotInboxItemCountsOtherMentions(t *testing.T) {
+	text := func(s string) string { b, _ := json.Marshal(map[string]string{"text": s}); return string(b) }
+	alone, ok := botInboxItem(received("group", "user", text("cc @_user_1"), mention("@_user_1", testBot, "Assistant")), testBot, "Assistant")
+	if !ok || alone.OtherMentions != 0 || alone.Text != "cc" {
+		t.Fatalf("alone: ok=%v %+v", ok, alone)
+	}
+	copied, ok := botInboxItem(received("group", "user", text("@_user_1 @_user_2 status: done"),
+		mention("@_user_1", testBot, "Assistant"), mention("@_user_2", "ou_ann", "Ann")), testBot, "Assistant")
+	if !ok || copied.OtherMentions != 1 {
+		t.Fatalf("copied: ok=%v %+v", ok, copied)
+	}
+}

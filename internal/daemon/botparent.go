@@ -66,7 +66,7 @@ func (d *Daemon) botParent(ctx context.Context, item connectors.BotInboxItem) (*
 
 // parentOf is the inbox view of an archived parent message.
 func (d *Daemon) parentOf(ctx context.Context, m event.Message) *connectors.BotInboxParent {
-	text, cut := cutText(m.Text, connectors.BotParentTextMax)
+	text, cut := cutText(messageText(m), connectors.BotParentTextMax)
 	p := &connectors.BotInboxParent{
 		ID:         m.ID,
 		MsgType:    rawMsgType(m.Raw),

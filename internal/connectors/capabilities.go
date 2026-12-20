@@ -23,6 +23,12 @@ type MessageFetcher interface {
 	FetchMessages(ctx context.Context, chatID string, msgIDs []string) ([]event.Message, error)
 }
 
+// ThreadFetcher reads the latest messages of a thread from the platform,
+// oldest first, mapped like a backfill.
+type ThreadFetcher interface {
+	FetchThread(ctx context.Context, chatID, threadID string) ([]event.Message, error)
+}
+
 // ButtonTapper taps an inline/card button. Returns an optional result id.
 type ButtonTapper interface {
 	TapButton(ctx context.Context, chatID, msgID, buttonID string) (string, error)

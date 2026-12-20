@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/connectors/lark"
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
@@ -19,16 +21,18 @@ const botThreadBudget = 5 * time.Second
 const botThreadSpan = 7 * 24 * time.Hour
 
 // withThreads adds to each inbox item that is there for a thread reason (a
-// group message that does not mention the bot) the thread's earlier messages
-// from the archive (connectors.BotInboxItem.Thread), so the reader can judge
-// whether the message is meant for the bot.
+// group message that does not mention the bot), and to each mention posted in
+// a thread, the thread's earlier messages from the archive
+// (connectors.BotInboxItem.Thread), so the reader can judge whether the
+// message is meant for the bot and, for a bare "@bot" under an alert, what it
+// is asked to act on.
 func (d *Daemon) withThreads(ctx context.Context, entries []store.BotInboxEntry) []store.BotInboxEntry {
 	ctx, cancel := context.WithTimeout(ctx, botThreadBudget)
 	defer cancel()
 	names := map[string]string{}
 	for i, e := range entries {
 		var item connectors.BotInboxItem
-		if json.Unmarshal(e.Item, &item) != nil || item.Thread != nil || !threadReason(item.Reason) {
+		if json.Unmarshal(e.Item, &item) != nil || item.Thread != nil || !wantsThread(item) {
 			continue
 		}
 		thread := d.botThread(ctx, item, names)
@@ -47,12 +51,95 @@ func threadReason(r string) bool {
 	return r == connectors.ReasonThreadReply || r == connectors.ReasonThreadRoot
 }
 
+// wantsThread: a thread reason, or a group mention posted in a thread.
+func wantsThread(item connectors.BotInboxItem) bool {
+	if threadReason(item.Reason) {
+		return true
+	}
+	return item.Reason == connectors.ReasonMention && (item.ThreadID != "" || item.RootID != "")
+}
+
+// threadFillGap is how long one thread's platform read is remembered: inbox
+// reads of the same thread within it use the archive alone.
+const threadFillGap = 30 * time.Second
+
+// threadFillMax bounds the remembered threads.
+const threadFillMax = 2000
+
+type threadFills struct {
+	mu sync.Mutex
+	at map[string]time.Time
+}
+
+// claim is true when thread was not read from the platform within
+// threadFillGap, and marks it read now.
+func (f *threadFills) claim(thread string, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if last, ok := f.at[thread]; ok && now.Sub(last) < threadFillGap {
+		return false
+	}
+	if f.at == nil || len(f.at) >= threadFillMax {
+		f.at = map[string]time.Time{}
+	}
+	f.at[thread] = now
+	return true
+}
+
+// fillThread stores the thread's messages the archive lacks, read from the
+// platform: live events miss some replies (another app's, in a group), and a
+// thread without them misleads whoever reads it. Best effort.
+func (d *Daemon) fillThread(ctx context.Context, item connectors.BotInboxItem) {
+	if item.ThreadID == "" || d.pipe == nil {
+		return
+	}
+	f, ok := d.connectors[item.Platform].(connectors.ThreadFetcher)
+	if !ok || !d.threadFill.claim(item.Platform+":"+item.ThreadID, time.Now()) {
+		return
+	}
+	msgs, err := f.FetchThread(ctx, item.ChatID, item.ThreadID)
+	if err != nil {
+		d.log.Warn("bot thread: platform read failed", "thread", item.ThreadID, "chat", item.ChatID, "err", err)
+		return
+	}
+	stored := 0
+	for _, m := range msgs {
+		if m.ID == "" || m.ChatID != item.ChatID {
+			continue
+		}
+		if _, found, err := d.store.MessageByID(ctx, m.ID); err != nil || found {
+			continue
+		}
+		if item.ChatType != "" {
+			m.ChatType = item.ChatType
+		}
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			d.log.Warn("bot thread: store failed", "id", m.ID, "err", err)
+			continue
+		}
+		stored++
+	}
+	if stored > 0 {
+		d.log.Info("bot thread: stored messages the archive lacked", "thread", item.ThreadID, "stored", stored)
+	}
+}
+
+// messageText is a message's stored text; for a card stored without text (an
+// older archive kept only the header title), the card's readable text.
+func messageText(m event.Message) string {
+	if strings.TrimSpace(m.Text) == "" && len(m.UI.Card) > 0 && m.Platform == event.PlatformLark {
+		return lark.CardText(string(m.UI.Card))
+	}
+	return m.Text
+}
+
 // botThread is the thread of item before it: its first message, then the
 // latest connectors.BotThreadMax others.
 func (d *Daemon) botThread(ctx context.Context, item connectors.BotInboxItem, names map[string]string) []connectors.BotThreadMessage {
 	if ctx.Err() != nil || (item.ThreadID == "" && item.RootID == "") {
 		return nil
 	}
+	d.fillThread(ctx, item)
 	before := time.Now()
 	if self, ok, err := d.store.MessageByID(ctx, item.ID); err == nil && ok && !self.TS.IsZero() {
 		before = self.TS
@@ -88,7 +175,7 @@ func (d *Daemon) botThread(ctx context.Context, item connectors.BotInboxItem, na
 	botID := d.botUserID(ctx, item.Platform)
 	out := make([]connectors.BotThreadMessage, 0, len(kept))
 	for _, m := range kept {
-		text, cut := cutText(m.Text, connectors.BotThreadTextMax)
+		text, cut := cutText(messageText(m), connectors.BotThreadTextMax)
 		t := connectors.BotThreadMessage{
 			ID:         m.ID,
 			SenderID:   m.Sender.PlatformUserID,

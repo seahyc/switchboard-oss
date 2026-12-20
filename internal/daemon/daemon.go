@@ -52,12 +52,14 @@ import (
 type Daemon struct {
 	watch *watch.Service // nil unless Config.Watch
 	// heal reads missing reply parents from the platform (parentheal.go).
-	heal  *parentHealer
-	store *store.Store
-	pipe  *pipeline.Pipeline
-	hub   *api.Hub
-	proj  *gbrainfeed.Projector
-	media *media.Manager // nil when media store disabled
+	heal *parentHealer
+	// threadFill spaces the platform reads that complete a bot inbox thread.
+	threadFill threadFills
+	store      *store.Store
+	pipe       *pipeline.Pipeline
+	hub        *api.Hub
+	proj       *gbrainfeed.Projector
+	media      *media.Manager // nil when media store disabled
 	// extract reads attachments and linked documents into searchable text; nil when off.
 	extract *extract.Worker
 	log     *slog.Logger
