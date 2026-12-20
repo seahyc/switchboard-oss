@@ -291,7 +291,7 @@ func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThre
 		ReasonID: reasonID,
 	}
 	if chatType != event.ChatDM {
-		item.OtherMentions = others
+		item.OtherMentions = &others
 	}
 	if root := deref(msg.RootId); root != "" {
 		item.RootID = canonMsgID(root)

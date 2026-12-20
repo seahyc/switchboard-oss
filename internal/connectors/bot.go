@@ -66,7 +66,9 @@ type BotInboxItem struct {
 	// OtherMentions counts the message's @mentions of anyone but the bot
 	// (people, other bots, @all). A mention with none is addressed to the bot
 	// alone, however short ("cc @bot"); one with others may only copy it.
-	OtherMentions int `json:"other_mentions,omitempty"`
+	// Always present for a group message (a pointer, so 0 is sent), absent
+	// for a direct message and from older Switchboards.
+	OtherMentions *int `json:"other_mentions,omitempty"`
 	// ReasonID is, for a thread reason, the message that made it one: the
 	// parent or the thread's root.
 	ReasonID string `json:"reason_id,omitempty"`
