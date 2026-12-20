@@ -63,6 +63,12 @@ type BotInboxItem struct {
 	// mention or a direct chat says the message is for the bot; a thread
 	// reason says only that it may be.
 	Reason string `json:"reason,omitempty"`
+	// OtherMentions counts the message's @mentions of anyone but the bot
+	// (people, other bots, @all). A mention with none is addressed to the bot
+	// alone, however short ("cc @bot"); one with others may only copy it.
+	// Always present for a group message (a pointer, so 0 is sent), absent
+	// for a direct message and from older Switchboards.
+	OtherMentions *int `json:"other_mentions,omitempty"`
 	// ReasonID is, for a thread reason, the message that made it one: the
 	// parent or the thread's root.
 	ReasonID string `json:"reason_id,omitempty"`

@@ -241,10 +241,15 @@ func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThre
 	}
 	msg := ev.Event.Message
 	chatType := chatTypeFor(deref(msg.ChatType))
-	mentioned, via, reason, reasonID := false, "", connectors.ReasonDM, ""
+	mentioned, others, via, reason, reasonID := false, 0, "", connectors.ReasonDM, ""
 	for _, m := range msg.Mentions {
-		if m != nil && m.Id != nil && botID != "" && deref(m.Id.OpenId) == botID {
+		if m == nil {
+			continue
+		}
+		if m.Id != nil && botID != "" && deref(m.Id.OpenId) == botID {
 			mentioned = true
+		} else {
+			others++
 		}
 	}
 	if chatType != event.ChatDM && mentioned {
@@ -284,6 +289,9 @@ func botInboxItemIn(ev *larkim.P2MessageReceiveV1, botID, botName string, inThre
 		Via:      via,
 		Reason:   reason,
 		ReasonID: reasonID,
+	}
+	if chatType != event.ChatDM {
+		item.OtherMentions = &others
 	}
 	if root := deref(msg.RootId); root != "" {
 		item.RootID = canonMsgID(root)

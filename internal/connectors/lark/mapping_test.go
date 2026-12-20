@@ -441,3 +441,26 @@ func TestCanonicalIDPrefix(t *testing.T) {
 		t.Errorf("canonChatID = %q", canonChatID("oc_x"))
 	}
 }
+
+func TestCardText(t *testing.T) {
+	cases := map[string]struct{ content, want string }{
+		"sent card with header and elements": {
+			`{"header":{"title":{"tag":"plain_text","content":"Approve?"}},"elements":[{"tag":"div","text":{"tag":"lark_md","content":"Deploy **v2**"}},{"tag":"action","actions":[{"tag":"button","text":{"tag":"plain_text","content":"Yes"}},{"tag":"button","text":{"tag":"plain_text","content":"No"}}]}]}`,
+			"Approve?\nDeploy **v2**\nYes No",
+		},
+		"listed card (as Lark delivers another app's card)": {
+			`{"title":"Table Replica Identity Alert","elements":[[],[{"tag":"text","text":"1 table(s) are not REPLICA IDENTITY FULL."},{"tag":"text","text":" Fix: ALTER TABLE."}],[{"tag":"text","text":"public.EmailLogs"},{"tag":"at","user_name":"Ying Cong"}],[{"tag":"img","image_key":"img_x"}]]}`,
+			"Table Replica Identity Alert\n1 table(s) are not REPLICA IDENTITY FULL. Fix: ALTER TABLE.\npublic.EmailLogs @Ying Cong",
+		},
+		"schema 2.0 body": {
+			`{"schema":"2.0","header":{"title":{"content":"Alert"}},"body":{"elements":[{"tag":"markdown","content":"CPU high"}]}}`,
+			"Alert\nCPU high",
+		},
+		"not json": {`This message was recalled`, ""},
+	}
+	for name, c := range cases {
+		if got := CardText(c.content); got != c.want {
+			t.Errorf("%s: CardText = %q, want %q", name, got, c.want)
+		}
+	}
+}

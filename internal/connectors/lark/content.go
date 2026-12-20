@@ -123,7 +123,7 @@ func parseContent(msgType, content string) parsedContent {
 		// breaks event marshaling/ingest. Only set Card when content is real JSON.
 		if json.Valid([]byte(content)) {
 			return parsedContent{
-				Text: cardTitle(content),
+				Text: CardText(content),
 				Card: json.RawMessage(content),
 			}
 		}
@@ -202,18 +202,92 @@ func parsePostText(content string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// cardTitle best-effort extracts the header title text of an interactive card
-// so the canonical Text has something human-readable; the full card stays in UI.
-func cardTitle(content string) string {
-	var c struct {
-		Header struct {
-			Title struct {
-				Content string `json:"content"`
-			} `json:"title"`
-		} `json:"header"`
-	}
+// CardText is the readable text of an interactive card: its title, then one
+// line per element (a row of a listed card), so a reader of the archive or the
+// bot inbox sees what the card says. It reads both shapes Lark uses: the card
+// as sent ({"header":{"title":{"content":..}},"elements":[{..}]}, or schema
+// 2.0's "body":{"elements":..}) and the card as Lark lists or delivers it to
+// others ({"title":"..","elements":[[{"tag":"text","text":".."}]]}). Empty
+// when the content is not a card or says nothing.
+func CardText(content string) string {
+	var c map[string]any
 	if err := json.Unmarshal([]byte(content), &c); err != nil {
 		return ""
 	}
-	return c.Header.Title.Content
+	var lines []string
+	add := func(s string) {
+		if s = strings.Join(strings.Fields(s), " "); s != "" {
+			lines = append(lines, s)
+		}
+	}
+	if t, ok := c["title"].(string); ok {
+		add(t)
+	} else if h, ok := c["header"].(map[string]any); ok {
+		var parts []string
+		cardStrings(h["title"], &parts)
+		add(strings.Join(parts, " "))
+	}
+	elements := c["elements"]
+	if body, ok := c["body"].(map[string]any); ok && elements == nil {
+		elements = body["elements"]
+	}
+	if i18n, ok := c["i18n_elements"].(map[string]any); ok && elements == nil {
+		for _, lang := range []string{"en_us", "zh_cn", "ja_jp"} {
+			if e, ok := i18n[lang]; ok {
+				elements = e
+				break
+			}
+		}
+	}
+	if list, ok := elements.([]any); ok {
+		for _, e := range list {
+			var parts []string
+			cardStrings(e, &parts)
+			add(strings.Join(parts, " "))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// cardKeys are the keys whose values hold a card's readable text, in reading
+// order (a fixed order: Go maps have none).
+var cardKeys = []string{"title", "text", "content", "elements", "fields", "columns", "actions", "extra", "header"}
+
+// cardStrings appends the readable strings under n: the string values of a
+// "text" or "content" key (a "title" string too), depth first.
+func cardStrings(n any, out *[]string) {
+	switch x := n.(type) {
+	case []any:
+		for _, e := range x {
+			cardStrings(e, out)
+		}
+	case map[string]any:
+		if tag, _ := x["tag"].(string); tag == "img" || tag == "image" {
+			if alt, ok := x["alt"]; ok {
+				cardStrings(alt, out)
+			}
+			return
+		}
+		if tag, _ := x["tag"].(string); tag == "at" {
+			if name, _ := x["user_name"].(string); name != "" {
+				*out = append(*out, "@"+name)
+			}
+			return
+		}
+		for _, k := range cardKeys {
+			v, ok := x[k]
+			if !ok {
+				continue
+			}
+			if s, ok := v.(string); ok {
+				if k == "text" || k == "content" || k == "title" {
+					if s = strings.TrimSpace(s); s != "" {
+						*out = append(*out, s)
+					}
+				}
+				continue
+			}
+			cardStrings(v, out)
+		}
+	}
 }

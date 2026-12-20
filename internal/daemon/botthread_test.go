@@ -101,7 +101,78 @@ func TestBotInboxShowsTheThreadOfAMessageWithoutAMention(t *testing.T) {
 			t.Fatalf("thread holds %s", m.ID)
 		}
 	}
-	if mentioned.Thread != nil {
-		t.Fatalf("a mention gets no thread: %+v", mentioned.Thread)
+	if len(mentioned.Thread) == 0 || mentioned.Thread[0].ID != "lark:om_root" {
+		t.Fatalf("a mention in a thread gets the thread: %+v", mentioned.Thread)
+	}
+}
+
+// threadBot reads a thread from the platform, as Lark lists it.
+type threadBot struct {
+	*itemBotConnector
+	thread []event.Message
+	reads  int
+}
+
+func (c *threadBot) FetchThread(_ context.Context, chatID, threadID string) ([]event.Message, error) {
+	c.reads++
+	return c.thread, nil
+}
+
+// A bare "@bot" under another app's alert card: the inbox item carries the
+// thread, with the card's text (stored before cards had any) and a reply the
+// live events missed, read from the platform.
+func TestBareMentionUnderACardGetsTheCardAndTheMissedReplies(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &threadBot{itemBotConnector: newItemBot()}
+	d.Register(fc)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 20, 5, 1, 0, 0, time.UTC)
+	msg := func(id, sender, text, threadID, replyTo string, at time.Duration, source string) event.Message {
+		m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_me", ChatID: "lark:oc_g", ChatType: event.ChatGroup,
+			Sender: event.Sender{PlatformUserID: sender}, TS: base.Add(at), Kind: event.KindText, Text: text,
+			ThreadID: threadID, ReplyTo: replyTo, Source: source, Raw: json.RawMessage(`{}`)}
+		m.SetID(id)
+		return m
+	}
+	card := msg("om_card", "cli_alerts", "", "", "", 0, event.SourceLive)
+	card.Kind = event.KindCard
+	card.UI.Card = json.RawMessage(`{"title":"Table Replica Identity Alert","elements":[[],[{"tag":"text","text":"1 table(s) are not REPLICA IDENTITY FULL."}]]}`)
+	if _, err := d.pipe.Ingest(ctx, card); err != nil {
+		t.Fatal(err)
+	}
+	ask := msg("om_ask", "ou_yj", "This is strange? cc @agent investigate", "omt_1", "lark:om_card", 19*time.Minute, event.SourceLive)
+	if _, err := d.pipe.Ingest(ctx, ask); err != nil {
+		t.Fatal(err)
+	}
+	missed := msg("om_answer", "cli_other_agent", "Nothing changed on EmailLogs. Two options: A or B.", "omt_1", "lark:om_card", 26*time.Minute, event.SourceBackfill)
+	fc.thread = []event.Message{card, ask, missed}
+
+	fileItem(t, d, fc.itemBotConnector, connectors.BotInboxItem{ID: "lark:om_bare", Platform: event.PlatformLark, ChatID: "lark:oc_g",
+		ChatType: event.ChatGroup, ThreadID: "omt_1", RootID: "lark:om_card", ParentID: "lark:om_card", SenderID: "ou_yc",
+		MsgType: "text", Text: "", TS: base.Add(3 * time.Hour).Format(time.RFC3339), Reason: connectors.ReasonMention})
+
+	res, err := d.InboxAs(ctx, botAccount, fromStart, 10)
+	if err != nil || len(res.Items) != 1 {
+		t.Fatalf("inbox=%+v err=%v", res, err)
+	}
+	var item connectors.BotInboxItem
+	_ = json.Unmarshal(res.Items[0].Item, &item)
+	if len(item.Thread) != 3 {
+		t.Fatalf("thread = %+v, want the card, the ask and the missed answer", item.Thread)
+	}
+	if item.Thread[0].Text != "Table Replica Identity Alert\n1 table(s) are not REPLICA IDENTITY FULL." || !item.Thread[0].FromApp {
+		t.Fatalf("card: %+v", item.Thread[0])
+	}
+	if item.Thread[2].ID != "lark:om_answer" || !item.Thread[2].FromApp {
+		t.Fatalf("missed reply: %+v", item.Thread[2])
+	}
+	if item.Parent == nil || item.Parent.Text != item.Thread[0].Text {
+		t.Fatalf("parent: %+v", item.Parent)
+	}
+	if _, err := d.InboxAs(ctx, botAccount, fromStart, 10); err != nil || fc.reads != 1 {
+		t.Fatalf("a second read within the gap reads the platform again: reads=%d err=%v", fc.reads, err)
 	}
 }
