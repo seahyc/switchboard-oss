@@ -78,6 +78,8 @@ type Connector struct {
 	// botThreads caches whether a message belongs to a conversation with the
 	// bot (bot.go botInThread).
 	botThreads map[string]bool
+	// botChatTypes caches chat types looked up for card taps (botChatType).
+	botChatTypes map[string]string
 	// enricher is the memoized contact enricher (shared cache across the projector
 	// adapter and ChatMetadata so repeated open_ids are fetched once).
 	enricher *Enricher
@@ -248,6 +250,9 @@ func (c *Connector) eventDispatcher(ctx context.Context, out chan<- event.Messag
 		OnCustomizedEvent(AgentTaskEventType, c.onAgentTaskEvent).
 		OnP2CardActionTrigger(func(_ context.Context, ev *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
 			if m, ok := mapCardAction(ev, self, c.now().UTC()); ok {
+				// The callback does not say the chat's type: a tap in a direct
+				// chat with the bot is filed as one (the bot inbox needs it).
+				m.ChatType = c.botChatType(ctx, stripPrefix(m.ChatID))
 				c.sightAsBot(ctx, &m)
 				c.emit(ctx, out, m)
 			}

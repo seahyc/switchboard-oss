@@ -218,7 +218,8 @@ func (d *Daemon) DecideAs(ctx context.Context, account, msgID, decision string, 
 		return time.Time{}, err
 	}
 	if decision == store.BotRequestApproved && d.botProof.on() {
-		if err := d.proveApproval(ctx, item, proof); err != nil {
+		_, botID, _ := cutPlatform(account)
+		if err := d.proveApproval(ctx, item, botID, proof); err != nil {
 			d.log.Warn("bot request approval refused", "id", item.ID, "account", account, "error", err)
 			return time.Time{}, err
 		}

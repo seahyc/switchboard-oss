@@ -110,7 +110,9 @@ func botInboxClass(item connectors.BotInboxItem, from store.BotFrom) (string, bo
 	if allowed && kindOK {
 		return "", true
 	}
-	if from.Requests && !allowed && (item.ChatType == "dm" || item.ChatType == "group") && item.Via != "thread" {
+	// A tap on a card is never a request: only the people it serves see one.
+	if from.Requests && !allowed && (item.ChatType == "dm" || item.ChatType == "group") && item.Via != "thread" &&
+		item.MsgType != connectors.MsgTypeCardAction {
 		return store.ClassNeedsApproval, true
 	}
 	return "", false

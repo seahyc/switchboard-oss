@@ -60,13 +60,15 @@ type BotInboxResult struct {
 
 // BotSendBody is the POST /accounts/<account>/send request.
 type BotSendBody struct {
-	ChatID   string `json:"chat_id"`
-	Text     string `json:"text"`
-	Plain    bool   `json:"plain,omitempty"`
-	Card     bool   `json:"card,omitempty"`
-	ReplyTo  string `json:"reply_to,omitempty"`
-	InThread bool   `json:"in_thread,omitempty"`
-	Key      string `json:"key,omitempty"`
+	ChatID string `json:"chat_id"`
+	Text   string `json:"text"`
+	Plain  bool   `json:"plain,omitempty"`
+	Card   bool   `json:"card,omitempty"`
+	// Buttons, with card, are tap targets on it (see connectors.BotSendRequest.Buttons).
+	Buttons  []connectors.BotButton `json:"buttons,omitempty"`
+	ReplyTo  string                 `json:"reply_to,omitempty"`
+	InThread bool                   `json:"in_thread,omitempty"`
+	Key      string                 `json:"key,omitempty"`
 	// AckFor acknowledges a request (see connectors.BotSendRequest.AckFor).
 	AckFor string `json:"ack_for,omitempty"`
 }
@@ -86,6 +88,9 @@ type BotReactBody struct {
 }
 
 const maxBotText = 30000
+
+// maxBotButtons bounds the buttons of one card.
+const maxBotButtons = 8
 
 // botStatus maps a backend error: an unknown platform or one without a bot is
 // the caller's fault, anything else the platform's.

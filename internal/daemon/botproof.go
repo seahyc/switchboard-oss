@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -20,11 +21,15 @@ import (
 // set, an approval counts only with proof that the owner made it:
 //
 //   - the owner's own message, archived by Switchboard from the owner's
-//     account (is_self), in one of OwnerChats (the owner's direct chats with
-//     the bot), sent after the request and in the last ProofWindow, saying
-//     approve ("approve", "yes", "ok", "reply only", ...), and replying to a
-//     message of the bot's in that chat that names the request's id. The bot
-//     cannot write such a message: it is not the owner's account; or
+//     account (is_self, and not sent by the bot), in one of OwnerChats (the
+//     owner's direct chats with the bot), sent after the request and in the
+//     last ProofWindow, saying approve ("approve", "yes", "ok", "reply only",
+//     "act", ...), and replying to a message of the bot's in that chat that
+//     names the request's id. The bot cannot write such a message: it is not
+//     the owner's account. On Lark the owner's tap on a button of that
+//     message counts the same when the button's value says approve in
+//     "decision": Lark reports who tapped, and only the owner's account is
+//     is_self; or
 //   - an Ed25519 signature by one of Signers over
 //     "switchboard bot request\n<message id>\napprove\n<at>", with at (RFC 3339)
 //     no older than ProofWindow and at most a minute ahead: a signer outside
@@ -94,6 +99,9 @@ var approvalWords = map[string]bool{
 	"go ahead": true, "lgtm": true, "do it": true, "sure": true, "answer it": true,
 	"2": true, "reply only": true, "reply-only": true, "approve as reply only": true, "approve reply only": true,
 	"answer only": true, "just reply": true,
+	// "Act": approve, and do what the request asks as the owner would.
+	"4": true, "act": true, "act on it": true, "approve and act": true, "approve to act": true, "approve act": true,
+	"take it on": true, "handle it": true, "do it for them": true,
 }
 
 func isApproval(text string) bool {
@@ -103,7 +111,11 @@ func isApproval(text string) bool {
 }
 
 // proveApproval returns nil when the approval of item carries owner proof.
-func (d *Daemon) proveApproval(ctx context.Context, item connectors.BotInboxItem, proof api.BotDecisionProof) error {
+//
+// botID is the bot's own user id on the platform (its account without the
+// platform prefix): its messages are never the owner's, whatever their
+// is_self says (a bot account archives its own sends as is_self).
+func (d *Daemon) proveApproval(ctx context.Context, item connectors.BotInboxItem, botID string, proof api.BotDecisionProof) error {
 	p := d.botProof
 	now := time.Now()
 	if proof.Sig != "" || proof.At != "" {
@@ -135,7 +147,7 @@ func (d *Daemon) proveApproval(ctx context.Context, item connectors.BotInboxItem
 			return err
 		}
 		for _, m := range msgs {
-			if d.ownerApproved(ctx, m, chat, item.ID, since) {
+			if d.ownerApproved(ctx, m, chat, item.ID, botID, since) {
 				d.log.Info("bot request approval proven", "id", item.ID, "by", m.ID)
 				return nil
 			}
@@ -144,13 +156,48 @@ func (d *Daemon) proveApproval(ctx context.Context, item connectors.BotInboxItem
 	return fmt.Errorf("%w: no approval from the owner for %s: the owner replies \"approve\" to the request's card in their chat with the bot (it may take a few seconds to arrive)", connectors.ErrBotNotAllowed, item.ID)
 }
 
-func (d *Daemon) ownerApproved(ctx context.Context, m event.Message, chat, requestID string, since time.Time) bool {
-	if !m.Sender.IsSelf || m.ChatID != chat || m.TS.Before(since) || m.ReplyTo == "" || !isApproval(m.Text) {
+func (d *Daemon) ownerApproved(ctx context.Context, m event.Message, chat, requestID, botID string, since time.Time) bool {
+	if !m.Sender.IsSelf || m.ChatID != chat || m.TS.Before(since) || m.ReplyTo == "" {
+		return false
+	}
+	if botID != "" && m.Sender.PlatformUserID == botID {
+		return false
+	}
+	if m.Kind == event.KindCard {
+		if !tapApproves(m) {
+			return false
+		}
+	} else if !isApproval(m.Text) {
 		return false
 	}
 	parent, ok, err := d.store.MessageByID(ctx, m.ReplyTo)
 	if err != nil || !ok {
 		return false
 	}
-	return !parent.Sender.IsSelf && parent.ChatID == chat && strings.Contains(parent.Text, requestID)
+	byBot := !parent.Sender.IsSelf || (botID != "" && parent.Sender.PlatformUserID == botID)
+	return byBot && parent.Sender.PlatformUserID != m.Sender.PlatformUserID && parent.ChatID == chat &&
+		names(parent, requestID)
+}
+
+// tapApproves says whether a card tap's button value approves: a "decision"
+// that isApproval accepts.
+func tapApproves(m event.Message) bool {
+	for _, b := range m.UI.Buttons {
+		var action struct {
+			Value map[string]any `json:"value"`
+		}
+		if json.Unmarshal(b, &action) != nil {
+			continue
+		}
+		if decision, ok := action.Value["decision"].(string); ok && isApproval(decision) {
+			return true
+		}
+	}
+	return false
+}
+
+// names says whether a message names id: in its text, or in its card (a
+// card's text may be archived only there).
+func names(m event.Message, id string) bool {
+	return id != "" && (strings.Contains(m.Text, id) || strings.Contains(string(m.UI.Card), id))
 }
