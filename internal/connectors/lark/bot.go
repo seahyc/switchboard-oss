@@ -62,7 +62,9 @@ func (c *Connector) fetchBotIdentity(ctx context.Context) (connectors.BotIdentit
 	if err != nil {
 		return connectors.BotIdentity{}, fmt.Errorf("lark bot info: %w", err)
 	}
-	return parseBotInfo(resp.RawBody)
+	id, err := parseBotInfo(resp.RawBody)
+	id.AppID = c.cfg.AppID
+	return id, err
 }
 
 // parseBotInfo reads the /bot/v3/info response.

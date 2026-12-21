@@ -217,6 +217,9 @@ type BotIdentity struct {
 	// ID is the bot's user id on the platform (a Lark open_id).
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
+	// AppID is the app's id (a Lark "cli_…"), the sender id of every message any
+	// program posts as the bot; empty when not known.
+	AppID string `json:"app_id,omitempty"`
 }
 
 // BotMessenger is implemented by connectors that also run a bot of their own
