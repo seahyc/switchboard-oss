@@ -242,13 +242,13 @@ func TestMessageFromApp(t *testing.T) {
 	}
 }
 
-func TestReplyToBotIsInTheItemJSON(t *testing.T) {
-	b, err := json.Marshal(connectors.BotInboxItem{ID: "lark:om_1", ReplyToBot: true})
-	if err != nil || !strings.Contains(string(b), `"reply_to_bot":true`) {
+func TestBotThreadIsInTheItemJSON(t *testing.T) {
+	b, err := json.Marshal(connectors.BotInboxItem{ID: "lark:om_1", BotThread: true})
+	if err != nil || !strings.Contains(string(b), `"bot_thread":true`) {
 		t.Fatalf("json=%s err=%v", b, err)
 	}
 	b, _ = json.Marshal(connectors.BotInboxItem{ID: "lark:om_1"})
-	if strings.Contains(string(b), "reply_to_bot") {
+	if strings.Contains(string(b), "bot_thread") {
 		t.Fatalf("absent when false: %s", b)
 	}
 }

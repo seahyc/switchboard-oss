@@ -80,6 +80,9 @@ type Connector struct {
 	// (bot.go sentByBot).
 	botThreads map[string]bool
 	botSent    map[string]bool
+	// botThreadSeen remembers which threads the bot's app has posted in
+	// (botthreads.go).
+	botThreadSeen botThreadBook
 	// botChatTypes caches chat types looked up for card taps (botChatType).
 	botChatTypes map[string]string
 	// enricher is the memoized contact enricher (shared cache across the projector

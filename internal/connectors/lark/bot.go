@@ -199,9 +199,10 @@ func messageFromApp(msg *larkim.Message, appID string) bool {
 	return s != nil && deref(s.SenderType) == "app" && appID != "" && deref(s.Id) == appID
 }
 
-// markReplyToBot sets ReplyToBot on a group item whose parent, or the thread's
-// root when it has no parent, the bot's own app sent.
-func (c *Connector) markReplyToBot(ctx context.Context, item *connectors.BotInboxItem) {
+// markBotThread sets BotThread on a group item that replies to a message the
+// bot's own app sent (its parent, or the thread's root when it has no parent),
+// or sits in a thread the app has posted in (botthreads.go).
+func (c *Connector) markBotThread(ctx context.Context, item *connectors.BotInboxItem, threadID string) {
 	if item.ChatType == event.ChatDM {
 		return
 	}
@@ -209,7 +210,11 @@ func (c *Connector) markReplyToBot(ctx context.Context, item *connectors.BotInbo
 	if target == "" {
 		target = item.RootID
 	}
-	item.ReplyToBot = c.sentByBot(ctx, stripPrefix(target))
+	if c.sentByBot(ctx, stripPrefix(target)) {
+		item.BotThread = true
+		return
+	}
+	_, item.BotThread = c.botPostedInThread(ctx, threadID)
 }
 
 // messageAddressesBot: the message was sent by the app (its bot) or mentions
@@ -487,6 +492,7 @@ func (c *Connector) botSendOnce(ctx context.Context, req connectors.BotSendReque
 		if !resp.Success() {
 			return "", fmt.Errorf("lark bot reply: %w", &larkRefused{resp.Code, resp.Msg})
 		}
+		c.noteBotPost(deref(resp.Data.ThreadId), canonMsgID(deref(resp.Data.MessageId)))
 		return canonMsgID(deref(resp.Data.MessageId)), nil
 	}
 	raw := stripPrefix(req.ChatID)
