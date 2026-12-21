@@ -132,6 +132,12 @@ thread the app started may be talking to each other, and other programs may send
 also carries `thread`, the thread's earlier messages from the archive (its first message and the latest 30 before this
 one, each with sender, `from_app` and text), for the agent to judge whether the message is meant for it.
 `via: "thread"` marks the same items.
+`bot_thread` is true on a group message that replies to a message the bot's own app sent, or sits in a thread the app
+has posted in within the last 30 days, whichever program posted it (a message that only mentions the bot does not
+count). Such a message reaches the inbox even when it replies to a person. The app's own posts never arrive as events,
+so Switchboard reads the thread from Lark when a person's message arrives in it and remembers the answer (read again
+after 5 minutes for a day after the app's latest post, hourly for a week, then daily; at most 20 thread reads a minute).
+It polls nothing. A reader can use `bot_thread` to acknowledge a message with a reaction without waking an agent.
 
 To let the bot serve only some people, list them in a private file (mode `600`), one `<platform>:<user id>` per line
 (`lark:ou_…`), and pass `-bot-allow-file` (or `SWITCHBOARD_BOT_ALLOW_FILE`). A bot account may also have its own list

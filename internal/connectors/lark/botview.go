@@ -33,12 +33,23 @@ func (c *Connector) BotInboxItemFromArchive(ctx context.Context, m event.Message
 		// As on arrival: without the bot's id only direct messages address it.
 		bot = connectors.BotIdentity{}
 	}
-	inThread := func(ids []string) (string, bool) { return c.botInThread(ctx, bot.ID, ids) }
+	threadID := ""
+	if ev.Event != nil && ev.Event.Message != nil {
+		threadID = deref(ev.Event.Message.ThreadId)
+	}
+	inThread := func(ids []string) (string, bool) {
+		if found, ok := c.botInThread(ctx, bot.ID, ids); ok {
+			return found, true
+		}
+		// A thread the app has posted in, though neither the parent nor the root is the app's message.
+		return c.botPostedInThread(ctx, threadID)
+	}
 	item, ok := botInboxItemIn(ev, bot.ID, bot.Name, inThread)
 	if !ok {
 		return connectors.BotInboxItem{}, false
 	}
 	useForwardedText(&item, m.Text)
+	c.markBotThread(ctx, &item, threadID)
 	c.nameBotInboxItem(ctx, &item)
 	return item, true
 }

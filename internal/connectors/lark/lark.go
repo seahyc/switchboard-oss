@@ -76,8 +76,13 @@ type Connector struct {
 	// botChatNames caches group names looked up for the bot inbox (bot.go).
 	botChatNames map[string]string
 	// botThreads caches whether a message belongs to a conversation with the
-	// bot (bot.go botInThread).
+	// bot (bot.go botInThread); botSent whether the bot's own app sent it
+	// (bot.go sentByBot).
 	botThreads map[string]bool
+	botSent    map[string]bool
+	// botThreadSeen remembers which threads the bot's app has posted in
+	// (botthreads.go).
+	botThreadSeen botThreadBook
 	// botChatTypes caches chat types looked up for card taps (botChatType).
 	botChatTypes map[string]string
 	// enricher is the memoized contact enricher (shared cache across the projector

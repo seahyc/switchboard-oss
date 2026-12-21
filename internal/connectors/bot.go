@@ -72,6 +72,13 @@ type BotInboxItem struct {
 	// ReasonID is, for a thread reason, the message that made it one: the
 	// parent or the thread's root.
 	ReasonID string `json:"reason_id,omitempty"`
+	// BotThread is true for a group message in a thread the bot's own app has
+	// posted in (within the last 30 days), or that replies to a message it
+	// sent, whatever program posted that message. The message may answer or
+	// acknowledge something the bot said, or be people talking among
+	// themselves; the reader judges. A message that only mentions the bot does
+	// not count. Absent from older Switchboards and for a direct message.
+	BotThread bool `json:"bot_thread,omitempty"`
 	// Thread is, for a thread reason, the thread's earlier messages from the
 	// archive, oldest first: its first message, then at most BotThreadMax of
 	// the latest before this one. It lets the reader judge who the message is
@@ -210,6 +217,9 @@ type BotIdentity struct {
 	// ID is the bot's user id on the platform (a Lark open_id).
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
+	// AppID is the app's id (a Lark "cli_…"), the sender id of every message any
+	// program posts as the bot; empty when not known.
+	AppID string `json:"app_id,omitempty"`
 }
 
 // BotMessenger is implemented by connectors that also run a bot of their own
