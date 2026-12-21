@@ -72,6 +72,12 @@ type BotInboxItem struct {
 	// ReasonID is, for a thread reason, the message that made it one: the
 	// parent or the thread's root.
 	ReasonID string `json:"reason_id,omitempty"`
+	// ReplyToBot is true for a group message whose parent (the thread's root
+	// when it has no parent) was sent by the bot's own app, whatever program
+	// posted it: the message answers or acknowledges something the bot said.
+	// A message that only mentions the bot does not count. Absent from older
+	// Switchboards and for a direct message.
+	ReplyToBot bool `json:"reply_to_bot,omitempty"`
 	// Thread is, for a thread reason, the thread's earlier messages from the
 	// archive, oldest first: its first message, then at most BotThreadMax of
 	// the latest before this one. It lets the reader judge who the message is

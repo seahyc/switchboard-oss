@@ -131,7 +131,9 @@ is one of those); `reason_id` names that message. Only `dm` and `mention` say th
 thread the app started may be talking to each other, and other programs may send with the same app. So a thread item
 also carries `thread`, the thread's earlier messages from the archive (its first message and the latest 30 before this
 one, each with sender, `from_app` and text), for the agent to judge whether the message is meant for it.
-`via: "thread"` marks the same items.
+`via: "thread"` marks the same items. `reply_to_bot` is true on a group message whose parent (or the thread's root,
+when it has no parent) was sent by the bot's own app, whichever program posted it; a message that only mentions the
+bot does not count. A reader can use it to acknowledge a reply to the bot's message without waking an agent.
 
 To let the bot serve only some people, list them in a private file (mode `600`), one `<platform>:<user id>` per line
 (`lark:ou_…`), and pass `-bot-allow-file` (or `SWITCHBOARD_BOT_ALLOW_FILE`). A bot account may also have its own list

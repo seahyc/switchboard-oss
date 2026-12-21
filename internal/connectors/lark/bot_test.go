@@ -224,3 +224,31 @@ func TestCardContentWithButtons(t *testing.T) {
 		t.Fatalf("actions=%+v", acts)
 	}
 }
+
+func TestMessageFromApp(t *testing.T) {
+	app := &larkim.Message{Sender: &larkim.Sender{Id: strp("cli_app"), SenderType: strp("app")}}
+	other := &larkim.Message{Sender: &larkim.Sender{Id: strp("cli_other"), SenderType: strp("app")}}
+	person := &larkim.Message{Sender: &larkim.Sender{Id: strp("ou_person"), SenderType: strp("user")}}
+	mentioning := &larkim.Message{Sender: person.Sender, Mentions: []*larkim.Mention{{Id: strp(testBot)}}}
+	for name, tc := range map[string]struct {
+		msg   *larkim.Message
+		appID string
+		want  bool
+	}{"sent by the app": {app, "cli_app", true}, "another app": {other, "cli_app", false},
+		"a person who mentions the bot": {mentioning, "cli_app", false}, "no app id": {app, "", false}} {
+		if got := messageFromApp(tc.msg, tc.appID); got != tc.want {
+			t.Errorf("%s: got %v want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestReplyToBotIsInTheItemJSON(t *testing.T) {
+	b, err := json.Marshal(connectors.BotInboxItem{ID: "lark:om_1", ReplyToBot: true})
+	if err != nil || !strings.Contains(string(b), `"reply_to_bot":true`) {
+		t.Fatalf("json=%s err=%v", b, err)
+	}
+	b, _ = json.Marshal(connectors.BotInboxItem{ID: "lark:om_1"})
+	if strings.Contains(string(b), "reply_to_bot") {
+		t.Fatalf("absent when false: %s", b)
+	}
+}

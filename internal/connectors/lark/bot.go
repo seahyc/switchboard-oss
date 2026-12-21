@@ -137,11 +137,11 @@ func (c *Connector) botInThread(ctx context.Context, botID string, ids []string)
 		known, ok := c.botThreads[id]
 		c.mu.Unlock()
 		if !ok {
-			resp, err := c.client.Im.Message.Get(ctx, larkim.NewGetMessageReqBuilder().MessageId(id).Build())
-			if err != nil || resp == nil || !resp.Success() || resp.Data == nil || len(resp.Data.Items) == 0 {
+			msg := c.botMessage(ctx, id)
+			if msg == nil {
 				continue
 			}
-			known = messageAddressesBot(resp.Data.Items[0], c.cfg.AppID, botID)
+			known = messageAddressesBot(msg, c.cfg.AppID, botID)
 			c.mu.Lock()
 			if c.botThreads == nil || len(c.botThreads) > botThreadCacheMax {
 				c.botThreads = map[string]bool{}
@@ -156,13 +156,69 @@ func (c *Connector) botInThread(ctx context.Context, botID string, ids []string)
 	return "", false
 }
 
+// botMessage reads one message as the bot; nil when Lark does not give it.
+func (c *Connector) botMessage(ctx context.Context, id string) *larkim.Message {
+	resp, err := c.client.Im.Message.Get(ctx, larkim.NewGetMessageReqBuilder().MessageId(id).Build())
+	if err != nil || resp == nil || !resp.Success() || resp.Data == nil || len(resp.Data.Items) == 0 {
+		return nil
+	}
+	return resp.Data.Items[0]
+}
+
+// sentByBot reports whether this app's bot sent the message, by whatever
+// program posted it. Cached; a failed lookup counts as no.
+func (c *Connector) sentByBot(ctx context.Context, id string) bool {
+	if id == "" || c.cfg.AppID == "" {
+		return false
+	}
+	c.mu.Lock()
+	known, ok := c.botSent[id]
+	c.mu.Unlock()
+	if ok {
+		return known
+	}
+	ctx, cancel := context.WithTimeout(ctx, botNameTimeout)
+	defer cancel()
+	msg := c.botMessage(ctx, id)
+	if msg == nil {
+		return false
+	}
+	known = messageFromApp(msg, c.cfg.AppID)
+	c.mu.Lock()
+	if c.botSent == nil || len(c.botSent) > botThreadCacheMax {
+		c.botSent = map[string]bool{}
+	}
+	c.botSent[id] = known
+	c.mu.Unlock()
+	return known
+}
+
+// messageFromApp: the message was sent by the app itself (its bot).
+func messageFromApp(msg *larkim.Message, appID string) bool {
+	s := msg.Sender
+	return s != nil && deref(s.SenderType) == "app" && appID != "" && deref(s.Id) == appID
+}
+
+// markReplyToBot sets ReplyToBot on a group item whose parent, or the thread's
+// root when it has no parent, the bot's own app sent.
+func (c *Connector) markReplyToBot(ctx context.Context, item *connectors.BotInboxItem) {
+	if item.ChatType == event.ChatDM {
+		return
+	}
+	target := item.ParentID
+	if target == "" {
+		target = item.RootID
+	}
+	item.ReplyToBot = c.sentByBot(ctx, stripPrefix(target))
+}
+
 // messageAddressesBot: the message was sent by the app (its bot) or mentions
 // the bot by open_id.
 func messageAddressesBot(msg *larkim.Message, appID, botID string) bool {
 	if msg == nil {
 		return false
 	}
-	if s := msg.Sender; s != nil && deref(s.SenderType) == "app" && appID != "" && deref(s.Id) == appID {
+	if messageFromApp(msg, appID) {
 		return true
 	}
 	for _, m := range msg.Mentions {
