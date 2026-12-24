@@ -401,6 +401,14 @@ func (s *Store) TurnState(ctx context.Context, id int64, messageID string) (stri
 	return state, err
 }
 
+// Answered reports whether a holder answered the message, under any hold.
+func (s *Store) Answered(ctx context.Context, account, messageID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM conversation_turns t JOIN conversation_holds h ON h.id = t.hold_id
+		WHERE t.message_id = ? AND t.state = ? AND h.account = ?)`, messageID, TurnAnswered, account).Scan(&n)
+	return n > 0, err
+}
+
 // Unread reports whether h's reader has yet to reach a message the account saw.
 func (s *Store) Unread(ctx context.Context, h ConversationHold, messageID string) (bool, error) {
 	var n int

@@ -143,7 +143,7 @@ func TestOneAnswerPerMessage(t *testing.T) {
 func TestAPostAnswers(t *testing.T) {
 	d, _ := accountBotDaemon(t)
 	ctx := context.Background()
-	hold(t, d, "om_root", "s1")
+	h := hold(t, d, "om_root", "s1")
 	say(t, d, "om_a", convBot, "ou_ann", "which week?", "om_root", "omt_1")
 	wakesOf(t, d)
 	post := store.ConversationPost{Account: convBot, ChatID: "lark:oc_group", RootID: "lark:om_root", MessageID: "lark:om_x", Target: "desk", Session: "s2"}
@@ -160,6 +160,12 @@ func TestAPostAnswers(t *testing.T) {
 	_ = d.routeConversations(ctx, time.Now().Add(time.Hour/2))
 	if r := route(t, d, "om_a"); r.State != store.TurnAnswered {
 		t.Fatalf("route = %+v", r)
+	}
+	if err := d.ConversationRelease(ctx, h.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r := route(t, d, "om_a"); r.State != store.TurnAnswered {
+		t.Fatalf("the runtime would answer it again after the release: %+v", r)
 	}
 }
 

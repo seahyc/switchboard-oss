@@ -288,16 +288,20 @@ func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID strin
 	if err != nil || !ok {
 		return out, err
 	}
+	// Answered stays answered when the hold ends: the runtime must not answer it again.
+	if done, err := d.store.Answered(ctx, account, m.ID); err != nil {
+		return out, err
+	} else if done {
+		out.State = store.TurnAnswered
+		return out, nil
+	}
 	h, held, err := d.heldBy(ctx, account, m, time.Now())
 	if err != nil || !held {
 		return out, err
 	}
 	out.Held = &connectors.BotHeld{Hold: h.ID, Target: h.Target, Session: h.Session, Topic: h.Topic}
-	out.State, err = d.store.TurnState(ctx, h.ID, m.ID)
-	if out.State == "" {
-		out.State = store.TurnWaiting
-	}
-	return out, err
+	out.State = store.TurnWaiting
+	return out, nil
 }
 
 var _ api.ConversationBackend = (*Daemon)(nil)

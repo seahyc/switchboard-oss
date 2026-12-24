@@ -32,7 +32,8 @@ would with no other agent about.
 
 A held message still reaches the runtime's inbox, marked
 `held: {hold, target, session, topic}`. The runtime leaves it and asks
-`GET /conversations/route` until `held` is gone or the state is `answered`.
+`GET /conversations/route`: `answered` ends it, and without `held` the message is
+the runtime's again.
 A reply through `POST /accounts/<account>/send` to a message another target
 holds is refused with 403, so a runtime that began to write before a session
 took over cannot answer twice.
@@ -57,7 +58,7 @@ where the messages go ([SUBSCRIBERS.md](SUBSCRIBERS.md)).
 
 | call | what |
 |---|---|
-| `POST /conversations/posts` | `{account, chat_id, message_id, session, root_id?, title?, about?}`. The holder's own post also answers what was waiting. |
+| `POST /conversations/posts` | `{account, chat_id, message_id, session, root_id?, title?, about?}`. `about` is for whoever answers next, which may be someone answering a colleague: write nothing in it the chat may not know. The holder's own post also answers what was waiting. |
 | `POST /conversations/holds` | `{account, chat_id, session, topic, approval: {text, ref?, at?}, root_id?, take?, title?, days?, answer_seconds?}`. `root_id` empty holds the whole chat. `take` is a message already there that the session will answer. 14 days (at most 60) and 15 minutes per answer unless said otherwise. Answers `{hold, conversation}`. |
 | `POST /conversations/release` | `{id, note?}`. What was waiting is passed. |
 | `POST /conversations/turn` | `{account, message_id, state}`: `answered` or `passed`. |
