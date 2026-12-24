@@ -289,6 +289,8 @@ func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID strin
 	if err != nil || !ok {
 		return out, err
 	}
+	// The archive misses what other programs post as the bot: ask the platform.
+	d.fillThreadOf(ctx, m)
 	if out.Later, err = d.saidLater(ctx, account, m); err != nil {
 		return out, err
 	}

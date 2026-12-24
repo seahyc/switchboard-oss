@@ -134,6 +134,38 @@ func TestRouteSaysWhatWasSaidSince(t *testing.T) {
 	}
 }
 
+// startedThreadBot also knows the thread a message has started since.
+type startedThreadBot struct{ *threadBot }
+
+func (c startedThreadBot) FetchMessages(_ context.Context, _ string, ids []string) ([]event.Message, error) {
+	m := c.thread[0]
+	m.SetID(strings.TrimPrefix(ids[0], "lark:"))
+	return []event.Message{m}, nil
+}
+
+// An answer another program posted as the bot reaches no live event: the route
+// reads the thread from the platform, once in a while.
+func TestRouteReadsTheThreadThePlatformHas(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	tb := &threadBot{itemBotConnector: newItemBot()}
+	d.connectors[event.PlatformLark] = startedThreadBot{tb}
+	say(t, d, "om_q", convBot, "ou_ann", "who owns this?", "", "")
+	say(t, d, "om_bot", convBot, "ou_bot", "hello", "", "") // how the bot's own id is known
+	answer := event.Message{Platform: event.PlatformLark, AccountID: convBot, ChatID: "lark:oc_group", ChatType: event.ChatGroup,
+		Sender: event.Sender{PlatformUserID: "ou_bot"}, TS: time.Now(), Kind: event.KindText, Text: "Rizky does",
+		ThreadID: "omt_9", ReplyTo: "lark:om_q", Source: event.SourceBackfill, Raw: json.RawMessage(`{}`)}
+	answer.SetID("om_ans")
+	tb.thread = []event.Message{answer}
+	for range 2 {
+		if r := route(t, d, "om_q"); len(r.Later) != 1 || r.Later[0].ID != "lark:om_ans" || r.Later[0].By != "bot" {
+			t.Fatalf("later = %+v", r.Later)
+		}
+	}
+	if tb.reads != 1 {
+		t.Fatalf("%d reads of the platform", tb.reads)
+	}
+}
+
 // While a session holds a message the runtime cannot answer it; once it is
 // passed, only the runtime's turn comes, and the holder keeps what follows.
 func TestOneAnswerPerMessage(t *testing.T) {
