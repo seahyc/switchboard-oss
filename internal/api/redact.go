@@ -52,9 +52,12 @@ var (
 		`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|` +
 		`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`)
 
-	// key32 is a 256-bit key in standard base64: a Vault unseal or recovery
-	// key, a WireGuard key. See replaceKeys.
-	key32 = regexp.MustCompile(`[A-Za-z0-9+/]{43}=`)
+	// key44 is 44 base64 characters. Padded, they are a 256-bit key, such as a
+	// WireGuard key. Unpadded they are 33 bytes: a Vault unseal or recovery key
+	// share, but also the length of a Google document id, so those count only
+	// in text that keyShares matches. See replaceKeys.
+	key44     = regexp.MustCompile(`[A-Za-z0-9+/]{43}[A-Za-z0-9+/=]`)
+	keyShares = regexp.MustCompile(`(?i)(?:unseal|recovery)[ _-]?keys?|key[ _-]?shares?|shamir`)
 
 	// nric is a Singapore NRIC or FIN.
 	nric = regexp.MustCompile(`\b[STFGMstfgm]\d{7}[A-Za-z]\b`)
@@ -107,7 +110,7 @@ func RedactText(s string) string {
 	return replaceCards(s)
 }
 
-// replaceKeys redacts each base64 256-bit key that stands on its own. One that
+// replaceKeys redacts each key44 match that stands on its own. One that
 // runs on is part of something longer: an encoded file, a link, or an email's
 // Message-ID ("...=@mail.example.com"), which readers look messages up by.
 func replaceKeys(s string) string {
@@ -117,7 +120,11 @@ func replaceKeys(s string) string {
 	}
 	var b strings.Builder
 	last := 0
-	for _, m := range key32.FindAllStringIndex(s, -1) {
+	shares := keyShares.MatchString(s)
+	for _, m := range key44.FindAllStringIndex(s, -1) {
+		if s[m[1]-1] != '=' && !shares {
+			continue
+		}
 		if m[0] > 0 && runsOn(s[m[0]-1]) || m[1] < len(s) && runsOn(s[m[1]]) {
 			continue
 		}

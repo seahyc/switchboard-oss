@@ -12,8 +12,11 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
-// fakeKey has the shape of a base64 256-bit key.
-var fakeKey = strings.Repeat("Ab1+", 10) + "Ab1="
+// fakeKey has the shape of a base64 256-bit key, fakeShare of a Vault key share.
+var (
+	fakeKey   = strings.Repeat("Ab1+", 10) + "Ab1="
+	fakeShare = strings.Repeat("Ab1+", 11)
+)
 
 func TestRedactText(t *testing.T) {
 	cases := []struct{ in, want string }{
@@ -42,6 +45,9 @@ func TestRedactText(t *testing.T) {
 		{"-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH " + "PRIVATE KEY-----\nthanks", "[redacted secret]\nthanks"},
 		// A base64 256-bit key, such as a Vault recovery key, but not a longer id or link.
 		{"Recovery Key 1: " + fakeKey + "\nRecovery Key 2: " + fakeKey, "Recovery Key 1: [redacted secret]\nRecovery Key 2: [redacted secret]"},
+		{"Recovery Key 1: " + fakeShare + "\nRecovery Key 2: " + fakeShare, "Recovery Key 1: [redacted secret]\nRecovery Key 2: [redacted secret]"},
+		{"the unseal keys:\n" + fakeShare + "\n" + fakeShare, "the unseal keys:\n[redacted secret]\n[redacted secret]"},
+		{"document " + fakeShare, "document " + fakeShare}, // a document id has this length too
 		{"gmail:" + fakeKey + "@mail.example.com", "gmail:" + fakeKey + "@mail.example.com"},
 		{"https://example.com/" + fakeKey, "https://example.com/" + fakeKey},
 		{"telegram:user:5550001234:131392", "telegram:user:5550001234:131392"}, // a message id, not a token
@@ -163,5 +169,20 @@ func TestSubscriberOwnConfigIsNotRedacted(t *testing.T) {
 		if got := call(c.method, c.path); strings.Contains(got, "482913") {
 			t.Errorf("%s %s unredacted: %s", c.method, c.path, got)
 		}
+	}
+}
+
+// Key shares arrive one per line, and a line break is an escape inside JSON.
+func TestRedactJSONKeyShares(t *testing.T) {
+	in, err := json.Marshal(map[string]string{"text": "Recovery keys\n" + fakeShare + "\n" + fakeShare + "\nRecovery Key 3: " + fakeShare})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(RedactJSON(in), &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Recovery keys\n[redacted secret]\n[redacted secret]\nRecovery Key 3: [redacted secret]"; got["text"] != want {
+		t.Errorf("got %q", got["text"])
 	}
 }
