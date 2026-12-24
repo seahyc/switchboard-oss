@@ -563,9 +563,14 @@ func cardContent(title, markdown string, buttons ...connectors.BotButton) string
 		"elements": elements,
 	}
 	if title != "" {
+		// Grey once there is nothing to tap.
+		color := "blue"
+		if len(buttons) == 0 {
+			color = "grey"
+		}
 		card["header"] = map[string]any{
 			"title":    map[string]string{"tag": "plain_text", "content": title},
-			"template": "blue",
+			"template": color,
 		}
 	}
 	b, _ := json.Marshal(card)
