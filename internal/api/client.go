@@ -533,6 +533,12 @@ func (c *Client) RepairTelegramText(ctx context.Context, opts store.TextRepairOp
 	return out, c.doWith(&slow, req, &out)
 }
 
+// EraseMessage → POST /messages/erase. A dry run unless opts.Apply.
+func (c *Client) EraseMessage(ctx context.Context, opts store.EraseOptions) (store.EraseReport, error) {
+	var out store.EraseReport
+	return out, c.post(ctx, "/messages/erase", opts, &out)
+}
+
 // Reproject → POST /reproject
 func (c *Client) Reproject(ctx context.Context) (int, error) {
 	var out struct {

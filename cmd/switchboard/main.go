@@ -96,6 +96,8 @@ func main() {
 	// --- mutations that are NOT outbound-to-people (need --admin) ---
 	case "purge-chat":
 		err = cmdPurgeChat(ctx, args)
+	case "erase-message":
+		err = cmdEraseMessage(ctx, args)
 	case "backfill":
 		err = cmdBackfill(ctx, args)
 	case "reproject":
@@ -146,6 +148,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "  purge-chat --db PATH --chat-id ID --confirm ID [--media-root PATH] (offline local erasure)")
+	fmt.Fprintln(os.Stderr, "  erase-message --id ID [--apply] (blank one message everywhere the archive keeps it; a dry run without --apply)")
 	fmt.Fprint(os.Stderr, `switchboard — agent CLI over the switchboard daemon (JSON output)
 
 read/browse:

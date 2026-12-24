@@ -77,6 +77,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /repair/telegram-edits", s.handleRepairTelegramEdits)
 	s.mux.HandleFunc("POST /maintenance/compress-log", s.handleCompressLog)
 	s.mux.HandleFunc("POST /repair/telegram-text", s.handleRepairTelegramText)
+	s.mux.HandleFunc("POST /messages/erase", s.handleEraseMessage)
 	s.mux.HandleFunc("POST /media/reextract-refs", s.handleReextractMediaRefs)
 	s.mux.HandleFunc("POST /media/revalidate", s.handleRevalidateMedia)
 	s.mux.HandleFunc("POST /social/ingest", s.handleSocialIngest)
@@ -1086,6 +1087,29 @@ func (s *Server) handleRepairTelegramText(w http.ResponseWriter, r *http.Request
 	}
 	slog.Info("telegram text repair", "apply", opts.Apply, "unreadable", rep.Unreadable,
 		"link_previews", rep.LinkPreviews, "changes", rep.Changes, "elapsed_ms", rep.ElapsedMs)
+	writeJSON(w, rep)
+}
+
+// handleEraseMessage blanks one message's text everywhere the archive keeps it
+// (POST /messages/erase, body: store.EraseOptions). A dry run unless apply is
+// set. Neither the reply nor the log carries the text.
+func (s *Server) handleEraseMessage(w http.ResponseWriter, r *http.Request) {
+	var opts store.EraseOptions
+	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	rep, err := s.be.Store().EraseMessage(r.Context(), opts)
+	if errors.Is(err, store.ErrMessageNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		slog.Error("API erase message failed", "id", opts.ID, "err", err)
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	slog.Info("erase message", "id", rep.ID, "applied", rep.Applied, "events", rep.Events, "revisions", rep.Revisions)
 	writeJSON(w, rep)
 }
 

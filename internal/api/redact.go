@@ -52,6 +52,10 @@ var (
 		`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|` +
 		`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`)
 
+	// key32 is a 256-bit key in standard base64: a Vault unseal or recovery
+	// key, a WireGuard key. See replaceKeys.
+	key32 = regexp.MustCompile(`[A-Za-z0-9+/]{43}=`)
+
 	// nric is a Singapore NRIC or FIN.
 	nric = regexp.MustCompile(`\b[STFGMstfgm]\d{7}[A-Za-z]\b`)
 
@@ -93,6 +97,7 @@ func ownConfigPath(r *http.Request) bool {
 // RedactText applies the read-credential redaction to one text.
 func RedactText(s string) string {
 	s = secrets.ReplaceAllString(s, redactedSecret)
+	s = replaceKeys(s)
 	if otpContext.MatchString(s) {
 		s = replaceCodes(s)
 	} else {
@@ -100,6 +105,28 @@ func RedactText(s string) string {
 	}
 	s = nric.ReplaceAllString(s, redactedID)
 	return replaceCards(s)
+}
+
+// replaceKeys redacts each base64 256-bit key that stands on its own. One that
+// runs on is part of something longer: an encoded file, a link, or an email's
+// Message-ID ("...=@mail.example.com"), which readers look messages up by.
+func replaceKeys(s string) string {
+	runsOn := func(b byte) bool {
+		return b == '+' || b == '/' || b == '=' || b == '-' || b == '_' || b == '@' ||
+			b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range key32.FindAllStringIndex(s, -1) {
+		if m[0] > 0 && runsOn(s[m[0]-1]) || m[1] < len(s) && runsOn(s[m[1]]) {
+			continue
+		}
+		b.WriteString(s[last:m[0]])
+		b.WriteString(redactedSecret)
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // replaceCodes redacts every run of code-like digits that is not a

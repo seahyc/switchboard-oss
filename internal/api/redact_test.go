@@ -12,6 +12,9 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
+// fakeKey has the shape of a base64 256-bit key.
+var fakeKey = strings.Repeat("Ab1+", 10) + "Ab1="
+
 func TestRedactText(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"Your OTP is 482913. Do not share it.", "Your OTP is [redacted code]. Do not share it."},
@@ -37,6 +40,10 @@ func TestRedactText(t *testing.T) {
 		{"export OPENAI_API_KEY=sk" + "-proj-abcdefghijklmnopqrstuvwx", "export OPENAI_API_KEY=[redacted secret]"},
 		{"AKIA" + "IOSFODNN7EXAMPLE and AI" + "zaSyA-abcdefghijklmnopqrstuvwxyz01234", "[redacted secret] and [redacted secret]"},
 		{"-----BEGIN OPENSSH " + "PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH " + "PRIVATE KEY-----\nthanks", "[redacted secret]\nthanks"},
+		// A base64 256-bit key, such as a Vault recovery key, but not a longer id or link.
+		{"Recovery Key 1: " + fakeKey + "\nRecovery Key 2: " + fakeKey, "Recovery Key 1: [redacted secret]\nRecovery Key 2: [redacted secret]"},
+		{"gmail:" + fakeKey + "@mail.example.com", "gmail:" + fakeKey + "@mail.example.com"},
+		{"https://example.com/" + fakeKey, "https://example.com/" + fakeKey},
 		{"telegram:user:5550001234:131392", "telegram:user:5550001234:131392"}, // a message id, not a token
 		// A project's number is its name, with or without code words near it.
 		{"A Project 1965 work-tracker card moved to Done. Verify it per your playbook.", "A Project 1965 work-tracker card moved to Done. Verify it per your playbook."},
