@@ -111,6 +111,7 @@ func (s *Server) routes() {
 	s.watchRoutes()
 	s.sendAsRoutes()
 	s.wakeRoutes()
+	s.conversationRoutes()
 }
 
 func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {

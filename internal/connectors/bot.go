@@ -88,6 +88,31 @@ type BotInboxItem struct {
 	// the platform when the archive lacked it), so the agent sees what is
 	// being replied to. Absent when it could not be found.
 	Parent *BotInboxParent `json:"parent,omitempty"`
+	// PostedBy is the work session that sent, as the bot, the message this one
+	// answers (or the last in its thread), so the agent knows what was said in
+	// its name and where to read the work behind it. Absent when the agent's
+	// own runtime sent it, or nobody said.
+	PostedBy *BotPostedBy `json:"posted_by,omitempty"`
+	// Held is set while another session has this conversation: the message is
+	// that session's to answer, and the agent leaves it until
+	// GET /conversations/route says otherwise.
+	Held *BotHeld `json:"held,omitempty"`
+}
+
+// BotPostedBy names the session that posted as the bot.
+type BotPostedBy struct {
+	MessageID string `json:"message_id"`
+	Session   string `json:"session"`
+	Title     string `json:"title,omitempty"`
+	About     string `json:"about,omitempty"`
+}
+
+// BotHeld names the session a conversation is held by.
+type BotHeld struct {
+	Hold    int64  `json:"hold"`
+	Target  string `json:"target"`
+	Session string `json:"session"`
+	Topic   string `json:"topic,omitempty"`
 }
 
 // BotInboxParent is the message a bot inbox message replies to.
@@ -165,6 +190,9 @@ type BotSendRequest struct {
 	ReplyTo string
 	// InThread posts the reply in the replied-to message's thread.
 	InThread bool
+	// By is the agent target of the credential that sends (its wake_target):
+	// a reply in a conversation another target holds is refused.
+	By string
 	// Key makes the send idempotent: a retry with the same key within the
 	// platform's window (an hour on Lark) does not post a second message.
 	Key string
@@ -196,6 +224,8 @@ type BotFileRequest struct {
 	// Name is the file name people see (and its extension, the file's type).
 	Name string
 	Data []byte
+	// By: see BotSendRequest.
+	By string
 }
 
 // BotFileSender is a bot that can also send files. Optional: a platform

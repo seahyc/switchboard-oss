@@ -61,7 +61,7 @@ func (d *Daemon) InboxAs(ctx context.Context, account string, after int64, limit
 	_, botID, _ := cutPlatform(account)
 	from := store.BotFrom{Senders: d.botServes(t), Groups: d.botGroupWindow > 0, Requests: d.requestsOnFor(t)}
 	res, err := d.botInboxView(ctx, t.inst.Name(), view, account, botID, after, limit, from)
-	res.Items = d.withThreads(ctx, d.withParents(ctx, res.Items))
+	res.Items = d.withConversations(ctx, account, d.withThreads(ctx, d.withParents(ctx, res.Items)))
 	return res, err
 }
 

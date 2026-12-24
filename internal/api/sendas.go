@@ -164,7 +164,7 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 		}
 		sent, err := be.SendAs(ctx, account, connectors.BotSendRequest{
 			ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key,
-			AckFor: body.AckFor, Buttons: body.Buttons,
+			AckFor: body.AckFor, Buttons: body.Buttons, By: principalOf(r).WakeTarget,
 		})
 		if err != nil {
 			writeErr(w, botStatus(err), err)
@@ -207,6 +207,7 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		req.By = principalOf(r).WakeTarget
 		sent, err := be.SendFileAs(ctx, account, req)
 		if err != nil {
 			writeErr(w, botStatus(err), err)
