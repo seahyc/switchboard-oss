@@ -73,3 +73,20 @@ func cmdPurgeChat(ctx context.Context, args []string) error {
 	}
 	return emit(result)
 }
+
+// cmdEraseMessage blanks one message (a password someone pasted, say) without
+// purging its chat. The running daemon does it on its own database.
+func cmdEraseMessage(ctx context.Context, args []string) error {
+	fs, addr := newFS("erase-message")
+	id := fs.String("id", "", "the message to erase, as search and get-message print it")
+	apply := fs.Bool("apply", false, "erase it; without this only the copies are counted")
+	fs.Parse(args)
+	if *id == "" || fs.NArg() > 0 {
+		return fmt.Errorf("erase-message requires --id ID")
+	}
+	rep, err := client(*addr).EraseMessage(ctx, store.EraseOptions{ID: *id, Apply: *apply})
+	if err != nil {
+		return err
+	}
+	return emit(rep)
+}

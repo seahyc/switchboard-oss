@@ -22,6 +22,22 @@ only when no other chat references them, compacts the database, and records a
 capture block so subsequent history or live messages cannot reintroduce the
 chat. Repeating the exact chat ID is required before any deletion.
 
+To remove one message instead, such as a password someone pasted, leave the
+daemon running and use its id:
+
+```sh
+switchboard erase-message --admin --id 'slack:T123:C123:1700000000.000100'
+switchboard erase-message --admin --id 'slack:T123:C123:1700000000.000100' --apply
+```
+
+The first command only counts the copies. With `--apply` the text and raw
+payload become `[erased]` in the message, its log event, its edits and
+revisions, both search indexes and the chat preview. The message keeps its
+sender, time and place in the chat, and a later backfill does not bring the
+text back. Attachments, and other messages that quote it, are not touched.
+Lower-case fragments can stay inside the search index files, no longer
+searchable, until SQLite merges them.
+
 This is logical erasure of Switchboard's local archive. Copies already exported
 to gbrain, Honcho, another agent, a backup, or platform storage need separate
 removal. It is not a guarantee of forensic erasure on the underlying filesystem.

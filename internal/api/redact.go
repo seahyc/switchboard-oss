@@ -52,6 +52,13 @@ var (
 		`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|` +
 		`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`)
 
+	// key44 is 44 base64 characters. Padded, they are a 256-bit key, such as a
+	// WireGuard key. Unpadded they are 33 bytes: a Vault unseal or recovery key
+	// share, but also the length of a Google document id, so those count only
+	// in text that keyShares matches. See replaceKeys.
+	key44     = regexp.MustCompile(`[A-Za-z0-9+/]{43}[A-Za-z0-9+/=]`)
+	keyShares = regexp.MustCompile(`(?i)(?:unseal|recovery)[ _-]?keys?|key[ _-]?shares?|shamir`)
+
 	// nric is a Singapore NRIC or FIN.
 	nric = regexp.MustCompile(`\b[STFGMstfgm]\d{7}[A-Za-z]\b`)
 
@@ -93,6 +100,7 @@ func ownConfigPath(r *http.Request) bool {
 // RedactText applies the read-credential redaction to one text.
 func RedactText(s string) string {
 	s = secrets.ReplaceAllString(s, redactedSecret)
+	s = replaceKeys(s)
 	if otpContext.MatchString(s) {
 		s = replaceCodes(s)
 	} else {
@@ -100,6 +108,32 @@ func RedactText(s string) string {
 	}
 	s = nric.ReplaceAllString(s, redactedID)
 	return replaceCards(s)
+}
+
+// replaceKeys redacts each key44 match that stands on its own. One that
+// runs on is part of something longer: an encoded file, a link, or an email's
+// Message-ID ("...=@mail.example.com"), which readers look messages up by.
+func replaceKeys(s string) string {
+	runsOn := func(b byte) bool {
+		return b == '+' || b == '/' || b == '=' || b == '-' || b == '_' || b == '@' ||
+			b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
+	}
+	var b strings.Builder
+	last := 0
+	shares := keyShares.MatchString(s)
+	for _, m := range key44.FindAllStringIndex(s, -1) {
+		if s[m[1]-1] != '=' && !shares {
+			continue
+		}
+		if m[0] > 0 && runsOn(s[m[0]-1]) || m[1] < len(s) && runsOn(s[m[1]]) {
+			continue
+		}
+		b.WriteString(s[last:m[0]])
+		b.WriteString(redactedSecret)
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // replaceCodes redacts every run of code-like digits that is not a
