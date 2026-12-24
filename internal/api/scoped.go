@@ -276,6 +276,17 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 		next.ServeHTTP(w, r.WithContext(ctx))
 		return
 	}
+	if conversationPath(r) {
+		if len(sub.SendAs) == 0 {
+			http.Error(w, "this subscriber acts as no account (send_as)", http.StatusForbidden)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+		scope := sub.Scope
+		ctx := withSendAs(withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope, WakeTarget: sub.WakeTarget}), sub.SendAs)
+		next.ServeHTTP(w, r.WithContext(ctx))
+		return
+	}
 	if account, action, ok := sendAsPath(r); ok {
 		if !slices.Contains(sub.SendAs, account) {
 			http.Error(w, "this subscriber may not send as "+account+" (send_as)", http.StatusForbidden)
@@ -287,7 +298,7 @@ func serveScoped(w http.ResponseWriter, r *http.Request, next http.Handler, sub 
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		scope := sub.Scope
-		ctx := withSendAs(withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope}), sub.SendAs)
+		ctx := withSendAs(withPrincipal(r.Context(), principal{Name: sub.Name, Scope: &scope, WakeTarget: sub.WakeTarget}), sub.SendAs)
 		next.ServeHTTP(w, r.WithContext(ctx))
 		return
 	}

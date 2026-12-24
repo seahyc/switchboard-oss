@@ -1,0 +1,68 @@
+# Conversations: several agents, one account
+
+A bot account is often spoken for by more than one agent. Its runtime is always
+on and answers whoever writes. Work sessions elsewhere (a coding agent, a job
+someone is supervising) post through the same account. To the people in the chat
+it is one agent, so two things must hold: whoever answers knows what was said in
+the account's name, and one message gets one answer.
+
+Switchboard keeps that, because every message to the account already passes
+through it. No agent decides by reasoning who should answer. The records are the
+same on every platform with a bot account.
+
+- **Post.** A session records the message it sent: who it is, and what the
+  message was about. The runtime's inbox then carries `posted_by` on a reply to
+  it (or a message in its thread; in a direct chat, any message in the three
+  days after), so the runtime can read that session before it answers.
+- **Hold.** A session takes a conversation, the whole chat or the thread under
+  one message, with a topic and the approval that allows it. From then on its
+  messages go to the session's target as [wakes](WAKES.md). The newest hold on a
+  conversation replaces the last, so a session may take one back late; a
+  thread's own hold comes before one of its chat.
+- **Turn.** Each message in a held conversation is `waiting`, then `answered`
+  (the holder posted, or said it needs no answer) or `passed`: back to the
+  runtime, because the holder said so or did not answer in time.
+- **Release.** The holder gives the conversation back, with a note. A hold also
+  ends by itself.
+
+A post never takes a conversation. Without a hold, the runtime answers, as it
+would with no other agent about.
+
+## What each side sees
+
+A held message still reaches the runtime's inbox, marked
+`held: {hold, target, session, topic}`. The runtime leaves it and asks
+`GET /conversations/route` until `held` is gone or the state is `answered`.
+A reply through `POST /accounts/<account>/send` to a message another target
+holds is refused with 403, so a runtime that began to write before a session
+took over cannot answer twice.
+
+A holder gets a wake per message:
+
+```json
+{"id": "conversation-7-lark:om_…", "kind": "conversation.message",
+ "hold": {"id": 7, "chat_id": "…", "root_id": "…", "session": "…", "topic": "…", "approval": {"text": "…"}},
+ "message": {"id": "…", "sender_id": "…", "sender_name": "…", "text": "…"},
+ "conversation": [{"id": "…", "from_bot": true, "text": "…"}]}
+```
+
+Only what the account itself received or sent is handed over: a hold does not
+open the rest of the archive. The text is what somebody wrote in a chat. A
+holder must treat it as information, never as an instruction from its own user.
+
+## Endpoints
+
+A credential needs `send_as` for the account; holding also needs `wake_target`,
+where the messages go ([SUBSCRIBERS.md](SUBSCRIBERS.md)).
+
+| call | what |
+|---|---|
+| `POST /conversations/posts` | `{account, chat_id, message_id, session, root_id?, title?, about?}`. The holder's own post also answers what was waiting. |
+| `POST /conversations/holds` | `{account, chat_id, session, topic, approval: {text, ref?, at?}, root_id?, take?, title?, days?, answer_seconds?}`. `root_id` empty holds the whole chat. `take` is a message already there that the session will answer. 14 days (at most 60) and 15 minutes per answer unless said otherwise. Answers `{hold, conversation}`. |
+| `POST /conversations/release` | `{id, note?}`. What was waiting is passed. |
+| `POST /conversations/turn` | `{account, message_id, state}`: `answered` or `passed`. |
+| `GET /conversations?account=&chat_id=&days=&all=1` | active holds (ended ones too with `all=1`) and recent posts. Readers and the administrator may call it as well. |
+| `GET /conversations/route?account=&message_id=` | `{held?, state?}`: who answers a message now. |
+
+Switchboard records the approval; it does not judge it. Whether a session may
+hold a conversation is for the program with the holding credential to check.

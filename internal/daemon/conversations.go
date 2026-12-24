@@ -1,0 +1,303 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/api"
+	"github.com/seahyc/switchboard-oss/internal/connectors"
+	"github.com/seahyc/switchboard-oss/internal/event"
+	"github.com/seahyc/switchboard-oss/internal/store"
+)
+
+// Routing a bot account's conversations between its runtime and the sessions
+// that post as it (docs/CONVERSATIONS.md, store/conversations.go). Nothing
+// here knows a platform beyond the bot's own sender ids.
+
+// holdTick is how often held conversations are read for new messages.
+const holdTick = 2 * time.Second
+
+// conversationContext is how many messages of the conversation go with one.
+const conversationContext = 20
+
+// conversationTextMax bounds each message's text in a wake, in bytes.
+const conversationTextMax = 8000
+
+// botSenderIDs are the ids the account's own messages carry.
+func (d *Daemon) botSenderIDs(ctx context.Context, account string) ([]string, error) {
+	_, bm, err := d.botAccount(account)
+	if err != nil {
+		return nil, err
+	}
+	id, err := bm.BotIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, v := range []string{id.ID, id.AppID} {
+		if v != "" {
+			ids = append(ids, v)
+		}
+	}
+	return ids, nil
+}
+
+func conversationMessage(m event.Message, bots []string) api.ConversationMessage {
+	text := messageText(m)
+	if len(text) > conversationTextMax {
+		text = strings.ToValidUTF8(text[:conversationTextMax], "") + " […]"
+	}
+	out := api.ConversationMessage{ID: m.ID, SenderID: m.Sender.PlatformUserID, SenderName: m.Sender.DisplayName, Text: text,
+		TS: m.TS.UTC().Format(time.RFC3339), ReplyTo: m.ReplyTo, ThreadID: m.ThreadID}
+	for _, b := range bots {
+		out.FromBot = out.FromBot || b == m.Sender.PlatformUserID
+	}
+	for _, a := range m.Attachments {
+		out.Attachments = append(out.Attachments, connectors.BotAttachment{Type: a.Type, Name: a.Name})
+	}
+	return out
+}
+
+// runConversations hands new messages of held conversations to their holders,
+// and passes back those left too long.
+func (d *Daemon) runConversations(ctx context.Context) {
+	t := time.NewTicker(holdTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := d.routeConversations(ctx, time.Now()); err != nil && ctx.Err() == nil {
+			d.log.Warn("conversations: routing failed", "err", err)
+		}
+	}
+}
+
+func (d *Daemon) routeConversations(ctx context.Context, now time.Time) error {
+	d.convMu.Lock()
+	defer d.convMu.Unlock()
+	holds, err := d.store.Holds(ctx, "", false, now)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, h := range holds {
+		if err := d.routeHold(ctx, h, now); err != nil {
+			errs = append(errs, fmt.Errorf("hold %d: %w", h.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now time.Time) error {
+	bots, err := d.botSenderIDs(ctx, h.Account)
+	if err != nil {
+		return err
+	}
+	msgs, err := d.store.NewHeldMessages(ctx, h, bots, now)
+	if err != nil {
+		return err
+	}
+	for _, m := range msgs {
+		before, err := d.conversationText(ctx, h, bots)
+		if err != nil {
+			return err
+		}
+		id := fmt.Sprintf("conversation-%d-%s", h.ID, wakeSafe(m.ID))
+		body, err := json.Marshal(api.ConversationWake{ID: id,
+			Kind: api.ConversationWakeKind, Hold: h, Message: conversationMessage(m, bots), Conversation: before})
+		if err != nil {
+			return err
+		}
+		if _, err := d.store.AppendWake(ctx, h.Target, id, "switchboard", body, now); err != nil {
+			return err
+		}
+		d.log.Info("conversation: handed to its holder", "hold", h.ID, "target", h.Target, "message", m.ID)
+	}
+	passed, err := d.store.PassLateTurns(ctx, h, now)
+	if passed > 0 {
+		d.log.Info("conversation: no answer in time, passed to the runtime", "hold", h.ID, "messages", passed)
+	}
+	return err
+}
+
+// wakeSafe makes a message id fit a wake's id.
+func wakeSafe(id string) string {
+	id = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.:-", r) {
+			return r
+		}
+		return '_'
+	}, id)
+	return id[max(0, len(id)-100):]
+}
+
+func (d *Daemon) conversationText(ctx context.Context, h store.ConversationHold, bots []string) ([]api.ConversationMessage, error) {
+	msgs, err := d.store.ConversationText(ctx, h, bots, conversationContext)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.ConversationMessage, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, conversationMessage(m, bots))
+	}
+	return out, nil
+}
+
+// heldBy returns the hold m is waiting under, if its holder still has it.
+func (d *Daemon) heldBy(ctx context.Context, account string, m event.Message, now time.Time) (store.ConversationHold, bool, error) {
+	h, ok, err := d.store.HoldOver(ctx, account, m, now)
+	if err != nil || !ok {
+		return h, false, err
+	}
+	state, err := d.store.TurnState(ctx, h.ID, m.ID)
+	if err != nil {
+		return h, false, err
+	}
+	switch state {
+	case store.TurnPassed:
+		return h, false, nil
+	case "":
+		// Not read yet, or not handed over: that one is the runtime's.
+		unread, err := d.store.Unread(ctx, h, m.ID)
+		return h, unread, err
+	}
+	return h, true, nil
+}
+
+// withConversations adds to each inbox item who holds its conversation and
+// who posted what it answers.
+func (d *Daemon) withConversations(ctx context.Context, account string, entries []store.BotInboxEntry) []store.BotInboxEntry {
+	for i, e := range entries {
+		var item connectors.BotInboxItem
+		if json.Unmarshal(e.Item, &item) != nil {
+			continue
+		}
+		m := event.Message{ID: item.ID, ChatID: item.ChatID, ThreadID: item.ThreadID, ReplyTo: item.ParentID, ChatType: item.ChatType}
+		m.TS, _ = time.Parse(time.RFC3339, item.TS)
+		if stored, ok, err := d.store.MessageByID(ctx, item.ID); err == nil && ok {
+			m = stored
+		}
+		changed := false
+		if h, held, err := d.heldBy(ctx, account, m, time.Now()); err != nil {
+			d.log.Warn("conversation: hold lookup failed", "id", item.ID, "err", err)
+		} else if held {
+			item.Held, changed = &connectors.BotHeld{Hold: h.ID, Target: h.Target, Session: h.Session, Topic: h.Topic}, true
+		}
+		if p, ok, err := d.store.PostUnder(ctx, account, m); err == nil && ok {
+			item.PostedBy, changed = &connectors.BotPostedBy{MessageID: p.MessageID, Session: p.Session, Title: p.Title, About: p.About}, true
+		}
+		if changed {
+			if b, err := json.Marshal(item); err == nil {
+				entries[i].Item = b
+			}
+		}
+	}
+	return entries
+}
+
+// notHeldByOther refuses a reply to a message another target holds: one
+// message, one answer, whoever started writing first.
+func (d *Daemon) notHeldByOther(ctx context.Context, account, replyTo, by string) error {
+	if replyTo == "" {
+		return nil
+	}
+	m, ok, err := d.store.MessageByID(ctx, replyTo)
+	if err != nil || !ok {
+		return err
+	}
+	h, held, err := d.heldBy(ctx, account, m, time.Now())
+	if err != nil || !held || h.Target == by {
+		return err
+	}
+	return fmt.Errorf("%w: %s has this conversation (hold %d: %s)", connectors.ErrBotNotAllowed, h.Session, h.ID, h.Topic)
+}
+
+// ConversationPost implements api.ConversationBackend.
+func (d *Daemon) ConversationPost(ctx context.Context, p store.ConversationPost) error {
+	if _, _, err := d.botAccount(p.Account); err != nil {
+		return err
+	}
+	now := time.Now()
+	if err := d.store.RecordPost(ctx, p, now); err != nil {
+		return err
+	}
+	// The holder's own post answers what waited.
+	m := event.Message{ID: p.MessageID, ChatID: p.ChatID, ReplyTo: p.RootID}
+	if root, ok, err := d.store.MessageByID(ctx, p.RootID); err == nil && ok {
+		m.ThreadID = root.ThreadID
+	}
+	h, ok, err := d.store.HoldOver(ctx, p.Account, m, now)
+	if err != nil || !ok || h.Target != p.Target || h.Session != p.Session {
+		return err
+	}
+	return d.store.AnswerTurns(ctx, h, now)
+}
+
+// ConversationHold implements api.ConversationBackend.
+func (d *Daemon) ConversationHold(ctx context.Context, h store.ConversationHold, take string, until time.Time) (api.ConversationHeld, error) {
+	var out api.ConversationHeld
+	t, _, err := d.botAccount(h.Account)
+	if err != nil {
+		return out, err
+	}
+	if platformOf(h.ChatID) != t.inst.Name() {
+		return out, fmt.Errorf("%w: %s is not a %s chat", connectors.ErrBotNotAllowed, h.ChatID, t.inst.Name())
+	}
+	bots, err := d.botSenderIDs(ctx, h.Account)
+	if err != nil {
+		return out, err
+	}
+	if take != "" {
+		if m, ok, err := d.store.MessageByID(ctx, take); err != nil {
+			return out, err
+		} else if !ok || m.ChatID != h.ChatID {
+			return out, fmt.Errorf("%w: %s is not a message of %s", connectors.ErrBotNotAllowed, take, h.ChatID)
+		}
+	}
+	d.convMu.Lock()
+	defer d.convMu.Unlock()
+	if out.Hold, err = d.store.OpenHold(ctx, h, take, time.Now(), until); err != nil {
+		return out, err
+	}
+	out.Conversation, err = d.conversationText(ctx, out.Hold, bots)
+	d.log.Info("conversation: held", "hold", out.Hold.ID, "target", h.Target, "chat", h.ChatID)
+	return out, err
+}
+
+// ConversationRelease implements api.ConversationBackend.
+func (d *Daemon) ConversationRelease(ctx context.Context, id int64, note string) error {
+	return d.store.ReleaseHold(ctx, id, note, time.Now())
+}
+
+// ConversationTurn implements api.ConversationBackend.
+func (d *Daemon) ConversationTurn(ctx context.Context, account, messageID, state string) (bool, error) {
+	return d.store.SetTurn(ctx, account, messageID, state)
+}
+
+// ConversationRoute implements api.ConversationBackend: who answers a message.
+func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID string) (api.ConversationRoute, error) {
+	var out api.ConversationRoute
+	m, ok, err := d.store.MessageByID(ctx, messageID)
+	if err != nil || !ok {
+		return out, err
+	}
+	h, held, err := d.heldBy(ctx, account, m, time.Now())
+	if err != nil || !held {
+		return out, err
+	}
+	out.Held = &connectors.BotHeld{Hold: h.ID, Target: h.Target, Session: h.Session, Topic: h.Topic}
+	out.State, err = d.store.TurnState(ctx, h.ID, m.ID)
+	if out.State == "" {
+		out.State = store.TurnWaiting
+	}
+	return out, err
+}
+
+var _ api.ConversationBackend = (*Daemon)(nil)

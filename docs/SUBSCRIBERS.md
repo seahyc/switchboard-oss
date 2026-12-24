@@ -197,6 +197,10 @@ every read endpoint answers 403.
 {"name": "task-center", "token_sha256": "…", "scope": {"accounts": []}, "wake_to": ["assistant"]}
 ```
 
+A credential with `send_as` may also record what it sent, and with a
+`wake_target` take a conversation of the account: see
+[CONVERSATIONS.md](CONVERSATIONS.md).
+
 ### Named readers
 
 Handing the one read credential to several clients means none of them can be

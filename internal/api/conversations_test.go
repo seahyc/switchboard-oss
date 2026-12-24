@@ -1,0 +1,69 @@
+package api
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/store"
+)
+
+func (b *accountBotBackend) ConversationPost(ctx context.Context, p store.ConversationPost) error {
+	return b.st.RecordPost(ctx, p, time.Now())
+}
+func (b *accountBotBackend) ConversationHold(ctx context.Context, h store.ConversationHold, take string, until time.Time) (ConversationHeld, error) {
+	got, err := b.st.OpenHold(ctx, h, take, time.Now(), until)
+	return ConversationHeld{Hold: got}, err
+}
+func (b *accountBotBackend) ConversationRelease(ctx context.Context, id int64, note string) error {
+	return b.st.ReleaseHold(ctx, id, note, time.Now())
+}
+func (b *accountBotBackend) ConversationTurn(ctx context.Context, account, id, state string) (bool, error) {
+	return b.st.SetTurn(ctx, account, id, state)
+}
+func (b *accountBotBackend) ConversationRoute(context.Context, string, string) (ConversationRoute, error) {
+	return ConversationRoute{}, nil
+}
+
+// Only a credential that acts as the account may post, hold or release in its
+// conversations; holding needs a target and an approval.
+func TestConversationsThroughTheirCredentials(t *testing.T) {
+	srv := wakeServer(t)
+	hold := `{"account":"lark:ou_bot","chat_id":"lark:oc_1","session":"s1","topic":"the report","approval":{"text":"yes, keep the thread"}}`
+	for _, c := range []struct {
+		name, method, path, token, body string
+		want                            int
+	}{
+		{"a runtime holds", "POST", "/conversations/holds", "rt", hold, 200},
+		{"no target", "POST", "/conversations/holds", "tc", hold, 403},
+		{"not the account's", "POST", "/conversations/holds", "e2e", hold, 403},
+		{"another account", "POST", "/conversations/holds", "rt", `{"account":"lark:ou_me","chat_id":"lark:oc_1","session":"s","topic":"t","approval":{"text":"y"}}`, 403},
+		{"no approval", "POST", "/conversations/holds", "rt", `{"account":"lark:ou_bot","chat_id":"lark:oc_1","session":"s","topic":"t"}`, 400},
+		{"a reader cannot hold", "POST", "/conversations/holds", "reader", hold, 403},
+		{"post", "POST", "/conversations/posts", "tc", `{"account":"lark:ou_bot","chat_id":"lark:oc_1","message_id":"lark:om_1","session":"s1"}`, 200},
+		{"a scoped reader sees none", "GET", "/conversations", "lane", "", 403},
+		{"turn needs a state", "POST", "/conversations/turn", "rt", `{"account":"lark:ou_bot","message_id":"lark:om_1","state":"waiting"}`, 400},
+	} {
+		if got, body := call(t, srv, c.method, c.path, c.token, c.body); got != c.want {
+			t.Errorf("%s: %d %v, want %d", c.name, got, body, c.want)
+		}
+	}
+	for _, token := range []string{"reader", "rt", "admin"} {
+		_, body := call(t, srv, "GET", "/conversations", token, "")
+		holds, _ := body["holds"].([]any)
+		posts, _ := body["posts"].([]any)
+		if len(holds) != 1 || len(posts) != 1 {
+			t.Errorf("%s sees %v", token, body)
+			continue
+		}
+		if h := holds[0].(map[string]any); h["target"] != "chris" {
+			t.Errorf("hold = %v", h)
+		}
+	}
+	if got, _ := call(t, srv, "POST", "/conversations/release", "rt", `{"id":1,"note":"done"}`); got != 200 {
+		t.Errorf("release: %d", got)
+	}
+	if got, _ := call(t, srv, "POST", "/conversations/release", "rt", `{"id":1}`); got != 404 {
+		t.Errorf("released twice: %d", got)
+	}
+}

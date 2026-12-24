@@ -352,6 +352,9 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(wakeSchema); err != nil {
 		return fmt.Errorf("migrate wakes: %w", err)
 	}
+	if _, err := s.db.Exec(conversationSchema); err != nil {
+		return fmt.Errorf("migrate conversations: %w", err)
+	}
 	if _, err := s.db.Exec(mediaTextSchema); err != nil {
 		return fmt.Errorf("migrate media text: %w", err)
 	}

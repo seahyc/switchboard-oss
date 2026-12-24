@@ -256,6 +256,9 @@ func (d *Daemon) SendAs(ctx context.Context, account string, req connectors.BotS
 	} else {
 		err = d.mayWriteAs(ctx, t, req.ChatID, req.ReplyTo)
 	}
+	if err == nil && t.bot {
+		err = d.notHeldByOther(ctx, account, req.ReplyTo, req.By)
+	}
 	if err != nil {
 		return connectors.BotSent{}, err
 	}
@@ -335,6 +338,9 @@ func (d *Daemon) SendFileAs(ctx context.Context, account string, req connectors.
 		return connectors.BotSent{}, fmt.Errorf("%w: %s cannot send files", connectors.ErrNoBot, account)
 	}
 	if err := d.mayWriteAs(ctx, t, req.ChatID, req.ReplyTo); err != nil {
+		return connectors.BotSent{}, err
+	}
+	if err := d.notHeldByOther(ctx, account, req.ReplyTo, req.By); err != nil {
 		return connectors.BotSent{}, err
 	}
 	if err := d.take(t); err != nil {

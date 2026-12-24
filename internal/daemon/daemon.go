@@ -95,6 +95,9 @@ type Daemon struct {
 	// — so it survives the response yet is still canceled on shutdown.
 	runCtx context.Context
 
+	// convMu keeps one reader of held conversations at a time (conversations.go).
+	convMu sync.Mutex
+
 	matchEnabled  bool          // run the off-ingest identity-matcher worker
 	matchInterval time.Duration // gap between sweeps
 	version       string        // build version (git SHA)
@@ -1921,6 +1924,9 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	// Feed retention: sightings older than store.FeedRetention are pruned (the
 	// archive itself is kept).
 	go d.pruneFeed(ctx)
+
+	// Held conversations of the bot accounts (conversations.go).
+	go d.runConversations(ctx)
 
 	// Subscribers' watchers and decision models over their scoped feeds.
 	if d.watch != nil {
