@@ -181,10 +181,12 @@ type BotSendRequest struct {
 	// Card sends Text (Markdown) as a card the bot can edit later with
 	// BotEdit, for a message that shows progress (a task's checklist).
 	Card bool
+	// Title, with Card, is the card's header: what a notification shows.
+	Title string
 	// Buttons, with Card, are tap targets under the card's text. A tap comes
 	// back in the bot inbox as a "card_action" item from the person who
 	// tapped, its text the button's Value as JSON. Editing the card (BotEdit)
-	// removes them.
+	// replaces them.
 	Buttons []BotButton
 	// ReplyTo is the canonical id of the message to reply to (optional).
 	ReplyTo string
@@ -208,6 +210,15 @@ type BotButton struct {
 	Text  string            `json:"text"`
 	Value map[string]string `json:"value"`
 	Style string            `json:"style,omitempty"`
+}
+
+// BotEditRequest replaces a card the bot sent: its text, header and buttons
+// (none unless given). A line "---" in the text divides it.
+type BotEditRequest struct {
+	MessageID string
+	Text      string
+	Title     string
+	Buttons   []BotButton
 }
 
 // MsgTypeCardAction is a bot inbox item's MsgType for a tap on a button of a
@@ -259,8 +270,8 @@ type BotIdentity struct {
 type BotMessenger interface {
 	// BotSend sends a message as the bot.
 	BotSend(ctx context.Context, req BotSendRequest) (BotSent, error)
-	// BotEdit replaces the Markdown of a card the bot sent (BotSendRequest.Card).
-	BotEdit(ctx context.Context, msgID, text string) error
+	// BotEdit replaces a card the bot sent (BotSendRequest.Card).
+	BotEdit(ctx context.Context, req BotEditRequest) error
 	// BotReact puts the bot's emoji reaction on a message.
 	BotReact(ctx context.Context, msgID, emoji string) error
 	// BotIdentity reports the bot's id and name.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -288,6 +289,9 @@ func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID strin
 	if err != nil || !ok {
 		return out, err
 	}
+	if out.Later, err = d.saidLater(ctx, account, m); err != nil {
+		return out, err
+	}
 	// Answered stays answered when the hold ends: the runtime must not answer it again.
 	if done, err := d.store.Answered(ctx, account, m.ID); err != nil {
 		return out, err
@@ -312,6 +316,34 @@ func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID strin
 	out.Held = &connectors.BotHeld{Hold: h.ID, Target: h.Target, Session: h.Session, Topic: h.Topic}
 	out.State = store.TurnWaiting
 	return out, nil
+}
+
+// saidLater lists what the bot of account and its owner said after m in m's
+// thread, latest 50, oldest first.
+func (d *Daemon) saidLater(ctx context.Context, account string, m event.Message) ([]api.ConversationLater, error) {
+	bots, err := d.botSenderIDs(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := d.store.ThreadBefore(ctx, m.ChatID, m.ThreadID, m.ID, m.TS, time.Now().Add(time.Minute), 200)
+	if err != nil {
+		return nil, err
+	}
+	var out []api.ConversationLater
+	for _, l := range msgs {
+		by := ""
+		switch {
+		case l.ID == m.ID:
+		case slices.Contains(bots, l.Sender.PlatformUserID):
+			by = "bot"
+		case l.Sender.IsSelf:
+			by = "owner"
+		}
+		if by != "" {
+			out = append(out, api.ConversationLater{ID: l.ID, By: by, TS: l.TS.UTC().Format(time.RFC3339)})
+		}
+	}
+	return out[max(0, len(out)-50):], nil
 }
 
 var _ api.ConversationBackend = (*Daemon)(nil)

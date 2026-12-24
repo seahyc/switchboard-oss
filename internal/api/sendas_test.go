@@ -21,7 +21,7 @@ func (b *sendAsBackend) SendAs(_ context.Context, account string, _ connectors.B
 	b.sentAs = append(b.sentAs, account)
 	return connectors.BotSent{SentID: "lark:om_1", Format: "markdown"}, nil
 }
-func (b *sendAsBackend) EditAs(context.Context, string, string, string) error { return nil }
+func (b *sendAsBackend) EditAs(context.Context, string, connectors.BotEditRequest) error { return nil }
 func (b *sendAsBackend) ReactAs(_ context.Context, account, _, _, _ string) error {
 	b.sentAs = append(b.sentAs, account)
 	return nil

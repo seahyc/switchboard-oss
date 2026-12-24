@@ -24,8 +24,8 @@ func (f *fakeBotConnector) BotSend(_ context.Context, req connectors.BotSendRequ
 func (f *fakeBotConnector) BotSendFile(_ context.Context, req connectors.BotFileRequest) (connectors.BotSent, error) {
 	return connectors.BotSent{SentID: "lark:om_file1", Format: "file"}, nil
 }
-func (f *fakeBotConnector) BotReact(context.Context, string, string) error { return nil }
-func (f *fakeBotConnector) BotEdit(context.Context, string, string) error  { return nil }
+func (f *fakeBotConnector) BotReact(context.Context, string, string) error           { return nil }
+func (f *fakeBotConnector) BotEdit(context.Context, connectors.BotEditRequest) error { return nil }
 func (f *fakeBotConnector) BotIdentity(context.Context) (connectors.BotIdentity, error) {
 	return connectors.BotIdentity{ID: "ou_bot", Name: "Assistant"}, nil
 }
@@ -112,7 +112,7 @@ func TestSendAsTheBotAccountIsFiledAsTheBots(t *testing.T) {
 	if _, err := d.SendAs(ctx, botAccount, connectors.BotSendRequest{ChatID: "lark:oc_1", Text: "card", Card: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.EditAs(ctx, botAccount, "lark:om_bot1", "card, updated"); err != nil {
+	if err := d.EditAs(ctx, botAccount, connectors.BotEditRequest{MessageID: "lark:om_bot1", Text: "card, updated"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -160,7 +160,7 @@ func TestBotAccountAllowList(t *testing.T) {
 	if err := d.ReactAs(ctx, botAccount, "", "lark:om_other", "OK"); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("react in another person's chat: %v", err)
 	}
-	if err := d.EditAs(ctx, botAccount, "lark:om_unknown", "x"); !errors.Is(err, connectors.ErrBotNotAllowed) {
+	if err := d.EditAs(ctx, botAccount, connectors.BotEditRequest{MessageID: "lark:om_unknown", Text: "x"}); !errors.Is(err, connectors.ErrBotNotAllowed) {
 		t.Fatalf("edit an unknown message: %v", err)
 	}
 
@@ -173,7 +173,7 @@ func TestBotAccountAllowList(t *testing.T) {
 	if err := d.ReactAs(ctx, botAccount, "", "lark:om_me", "OK"); err != nil {
 		t.Fatalf("react to an allowed person's message: %v", err)
 	}
-	if err := d.EditAs(ctx, botAccount, "lark:om_bot1", "updated"); err != nil {
+	if err := d.EditAs(ctx, botAccount, connectors.BotEditRequest{MessageID: "lark:om_bot1", Text: "updated"}); err != nil {
 		t.Fatalf("edit the bot's own card in an allowed chat: %v", err)
 	}
 }
@@ -206,7 +206,7 @@ func TestBotAccountAllowListInGroups(t *testing.T) {
 	if err := d.ReactAs(ctx, botAccount, "", "lark:om_g1", "Get"); err != nil {
 		t.Fatalf("react to the mention: %v", err)
 	}
-	if err := d.EditAs(ctx, botAccount, "lark:om_bot1", "updated"); err != nil {
+	if err := d.EditAs(ctx, botAccount, connectors.BotEditRequest{MessageID: "lark:om_bot1", Text: "updated"}); err != nil {
 		t.Fatalf("edit the bot's card in the group: %v", err)
 	}
 	// A group only a stranger mentioned it in, and one nobody did.
