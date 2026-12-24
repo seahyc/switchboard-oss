@@ -63,7 +63,7 @@ where the messages go ([SUBSCRIBERS.md](SUBSCRIBERS.md)).
 | `POST /conversations/release` | `{id, note?}`. What was waiting is passed. |
 | `POST /conversations/turn` | `{account, message_id, state}`: `answered` or `passed`. |
 | `GET /conversations?account=&chat_id=&days=&all=1` | active holds (ended ones too with `all=1`) and recent posts. Readers and the administrator may call it as well. |
-| `GET /conversations/route?account=&message_id=` | `{held?, state?, later?}`: who answers a message now. `state` is `waiting` with `held`, else `answered`, `passed` or absent. `later` lists what the bot and its owner have said in the message's thread since (`[{id, by: "bot"\|"owner", ts}]`), so that a runtime waiting to answer can see it is settled. |
+| `GET /conversations/route?account=&message_id=` | `{held?, state?, later?}`: who answers a message now. `state` is `waiting` with `held`, else `answered`, `passed` or absent. `later` lists what the bot and its owner have said in the message's thread since (`[{id, by: "bot"\|"owner", ts}]`), so that a runtime waiting to answer can see it is settled. With `&link=1`, `link` opens the message in the platform's own app. |
 
 Switchboard records the approval; it does not judge it. Whether a session may
 hold a conversation is for the program with the holding credential to check.
