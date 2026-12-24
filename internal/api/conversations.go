@@ -73,6 +73,16 @@ type ConversationHeld struct {
 type ConversationRoute struct {
 	Held  *connectors.BotHeld `json:"held,omitempty"`
 	State string              `json:"state,omitempty"`
+	// Later is what the account's bot, or its owner, has said in the message's
+	// thread since: whoever is about to answer may find it settled.
+	Later []ConversationLater `json:"later,omitempty"`
+}
+
+// ConversationLater is one such message, By "bot" or "owner".
+type ConversationLater struct {
+	ID string `json:"id"`
+	By string `json:"by"`
+	TS string `json:"ts"`
 }
 
 // ConversationBackend is the daemon's side of these endpoints.

@@ -107,6 +107,33 @@ func TestHeldThreadGoesToItsHolder(t *testing.T) {
 	}
 }
 
+// The route says what the bot and its owner said since in the message's thread,
+// and nobody else's words.
+func TestRouteSaysWhatWasSaidSince(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	say(t, d, "om_root", convBot, "ou_bot", "the report is ready", "", "omt_1")
+	say(t, d, "om_a", convBot, "ou_ann", "which week?", "om_root", "omt_1")
+	if r := route(t, d, "om_a"); len(r.Later) != 0 {
+		t.Fatalf("nothing was said yet: %+v", r)
+	}
+	say(t, d, "om_b", convBot, "ou_cat", "also curious", "om_root", "omt_1")
+	say(t, d, "om_c", "lark:ou_me", "ou_bot", "last week", "om_root", "omt_1")
+	say(t, d, "om_d", convBot, "ou_bot", "elsewhere", "", "omt_2")
+	if r := route(t, d, "om_a"); len(r.Later) != 1 || r.Later[0].ID != "lark:om_c" || r.Later[0].By != "bot" {
+		t.Fatalf("later = %+v", r.Later)
+	}
+	m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_me", ChatID: "lark:oc_group", ChatType: event.ChatGroup,
+		Sender: event.Sender{PlatformUserID: "ou_me", IsSelf: true}, TS: time.Now(), Kind: event.KindText, Text: "I'll look",
+		ThreadID: "omt_1", Source: event.SourceLive, Raw: json.RawMessage(`{}`)}
+	m.SetID("om_e")
+	if _, err := d.pipe.Ingest(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if r := route(t, d, "om_a"); len(r.Later) != 2 || r.Later[1].By != "owner" {
+		t.Fatalf("later = %+v", r.Later)
+	}
+}
+
 // While a session holds a message the runtime cannot answer it; once it is
 // passed, only the runtime's turn comes, and the holder keeps what follows.
 func TestOneAnswerPerMessage(t *testing.T) {

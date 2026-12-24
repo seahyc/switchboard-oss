@@ -64,6 +64,8 @@ type BotSendBody struct {
 	Text   string `json:"text"`
 	Plain  bool   `json:"plain,omitempty"`
 	Card   bool   `json:"card,omitempty"`
+	// Title, with card, is the card's header.
+	Title string `json:"title,omitempty"`
 	// Buttons, with card, are tap targets on it (see connectors.BotSendRequest.Buttons).
 	Buttons  []connectors.BotButton `json:"buttons,omitempty"`
 	ReplyTo  string                 `json:"reply_to,omitempty"`
@@ -74,9 +76,12 @@ type BotSendBody struct {
 }
 
 // BotEditBody is the POST /accounts/<account>/edit request.
+// The card becomes what the body says: without a title or buttons it has none.
 type BotEditBody struct {
-	MessageID string `json:"message_id"`
-	Text      string `json:"text"`
+	MessageID string                 `json:"message_id"`
+	Text      string                 `json:"text"`
+	Title     string                 `json:"title,omitempty"`
+	Buttons   []connectors.BotButton `json:"buttons,omitempty"`
 }
 
 // BotReactBody is the POST /accounts/<account>/react request. ChatID is optional and only
@@ -88,6 +93,9 @@ type BotReactBody struct {
 }
 
 const maxBotText = 30000
+
+// maxBotTitle bounds a card's header, in bytes.
+const maxBotTitle = 300
 
 // maxBotButtons bounds the buttons of one card.
 const maxBotButtons = 8

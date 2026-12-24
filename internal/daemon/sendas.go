@@ -285,7 +285,7 @@ func (d *Daemon) SendAs(ctx context.Context, account string, req connectors.BotS
 }
 
 // EditAs implements api.SendAsBackend: a bot's card.
-func (d *Daemon) EditAs(ctx context.Context, account, msgID, text string) error {
+func (d *Daemon) EditAs(ctx context.Context, account string, req connectors.BotEditRequest) error {
 	t, err := d.sendTargetFor(account)
 	if err != nil {
 		return err
@@ -294,13 +294,13 @@ func (d *Daemon) EditAs(ctx context.Context, account, msgID, text string) error 
 	if !t.bot || !ok {
 		return fmt.Errorf("%w: %s cannot edit", connectors.ErrNoBot, account)
 	}
-	if _, err := d.mayTouchAs(ctx, t, msgID); err != nil {
+	if _, err := d.mayTouchAs(ctx, t, req.MessageID); err != nil {
 		return err
 	}
 	if err := d.take(t); err != nil {
 		return err
 	}
-	return bm.BotEdit(ctx, msgID, text)
+	return bm.BotEdit(ctx, req)
 }
 
 // ReactAs implements api.SendAsBackend.

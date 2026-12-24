@@ -111,7 +111,7 @@ func TestCardContent(t *testing.T) {
 		Config   map[string]bool     `json:"config"`
 		Elements []map[string]string `json:"elements"`
 	}
-	if err := json.Unmarshal([]byte(cardContent("**Task 7**\n- [x] plan")), &card); err != nil {
+	if err := json.Unmarshal([]byte(cardContent("", "**Task 7**\n- [x] plan")), &card); err != nil {
 		t.Fatal(err)
 	}
 	if !card.Config["update_multi"] || len(card.Elements) != 1 || card.Elements[0]["tag"] != "markdown" || card.Elements[0]["content"] != "**Task 7**\n- [x] plan" {
@@ -209,7 +209,7 @@ func TestCardContentWithButtons(t *testing.T) {
 			} `json:"actions"`
 		} `json:"elements"`
 	}
-	raw := cardContent("📥 request", connectors.BotButton{Text: "Approve", Value: map[string]string{"decision": "approve"}, Style: "primary"},
+	raw := cardContent("", "📥 request", connectors.BotButton{Text: "Approve", Value: map[string]string{"decision": "approve"}, Style: "primary"},
 		connectors.BotButton{Text: "Reject", Value: map[string]string{"decision": "reject"}, Style: "danger"},
 		connectors.BotButton{Text: "Odd", Style: "weird"})
 	if err := json.Unmarshal([]byte(raw), &card); err != nil {
@@ -222,6 +222,24 @@ func TestCardContentWithButtons(t *testing.T) {
 	if len(acts) != 3 || acts[0].Tag != "button" || acts[0].Type != "primary" || acts[0].Text["content"] != "Approve" ||
 		acts[0].Val["decision"] != "approve" || acts[1].Type != "danger" || acts[2].Type != "default" || acts[2].Val == nil {
 		t.Fatalf("actions=%+v", acts)
+	}
+}
+
+func TestCardContentHeaderAndDividers(t *testing.T) {
+	var card struct {
+		Header *struct {
+			Title map[string]string `json:"title"`
+		} `json:"header"`
+		Elements []struct{ Tag, Content string } `json:"elements"`
+	}
+	if err := json.Unmarshal([]byte(cardContent("Ann asks", "one\n\n---\n\ntwo")), &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Header == nil || card.Header.Title["content"] != "Ann asks" {
+		t.Fatalf("header = %+v", card.Header)
+	}
+	if e := card.Elements; len(e) != 3 || e[0].Content != "one" || e[1].Tag != "hr" || e[2].Content != "two" {
+		t.Fatalf("elements = %+v", e)
 	}
 }
 

@@ -33,7 +33,8 @@ func (f *fakeAccountBot) SendAs(_ context.Context, account string, req connector
 	f.account, f.sent = account, req
 	return connectors.BotSent{SentID: "lark:om_sent", Format: "markdown"}, f.err
 }
-func (f *fakeAccountBot) EditAs(_ context.Context, _, msgID, text string) error {
+func (f *fakeAccountBot) EditAs(_ context.Context, _ string, req connectors.BotEditRequest) error {
+	msgID, text := req.MessageID, req.Text
 	f.edited = msgID + "=" + text
 	return f.err
 }

@@ -446,7 +446,7 @@ func (c *Connector) BotSend(ctx context.Context, req connectors.BotSendRequest) 
 		return connectors.BotSent{}, errors.New("lark bot send: empty text")
 	}
 	if req.Card {
-		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Text, req.Buttons...), dedupeKey(req.Key, "card"))
+		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Title, req.Text, req.Buttons...), dedupeKey(req.Key, "card"))
 		if err != nil {
 			return connectors.BotSent{}, err
 		}
@@ -523,12 +523,21 @@ func postContent(markdown string) string {
 	return string(b)
 }
 
-// cardContent is a card holding one Markdown block, then the buttons in one
-// row when there are any. update_multi lets the bot edit it for everyone who
+// cardContent is a card: a header when there is a title, the Markdown (a line
+// "---" becomes a divider), then the buttons in one row when there are any. update_multi lets the bot edit it for everyone who
 // sees it (BotEdit). A tap reaches the app as card.action.trigger with the
 // button's value.
-func cardContent(markdown string, buttons ...connectors.BotButton) string {
-	elements := []map[string]any{{"tag": "markdown", "content": markdown}}
+func cardContent(title, markdown string, buttons ...connectors.BotButton) string {
+	var elements []map[string]any
+	for _, part := range strings.Split("\n"+markdown+"\n", "\n---\n") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		if len(elements) > 0 {
+			elements = append(elements, map[string]any{"tag": "hr"})
+		}
+		elements = append(elements, map[string]any{"tag": "markdown", "content": part})
+	}
 	if len(buttons) > 0 {
 		actions := make([]map[string]any, 0, len(buttons))
 		for _, btn := range buttons {
@@ -549,22 +558,29 @@ func cardContent(markdown string, buttons ...connectors.BotButton) string {
 		}
 		elements = append(elements, map[string]any{"tag": "action", "actions": actions})
 	}
-	b, _ := json.Marshal(map[string]any{
+	card := map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true, "update_multi": true},
 		"elements": elements,
-	})
+	}
+	if title != "" {
+		card["header"] = map[string]any{
+			"title":    map[string]string{"tag": "plain_text", "content": title},
+			"template": "blue",
+		}
+	}
+	b, _ := json.Marshal(card)
 	return string(b)
 }
 
-// BotEdit implements connectors.BotMessenger: replaces the Markdown of a card
+// BotEdit implements connectors.BotMessenger: replaces a card
 // the bot sent. Lark lets an app update its cards for 14 days.
-func (c *Connector) BotEdit(ctx context.Context, msgID, text string) error {
-	if strings.TrimSpace(msgID) == "" || strings.TrimSpace(text) == "" {
+func (c *Connector) BotEdit(ctx context.Context, req connectors.BotEditRequest) error {
+	if strings.TrimSpace(req.MessageID) == "" || strings.TrimSpace(req.Text) == "" {
 		return errors.New("lark bot edit: message and text required")
 	}
-	body := larkim.NewPatchMessageReqBodyBuilder().Content(cardContent(text)).Build()
+	body := larkim.NewPatchMessageReqBodyBuilder().Content(cardContent(req.Title, req.Text, req.Buttons...)).Build()
 	resp, err := c.client.Im.Message.Patch(ctx, larkim.NewPatchMessageReqBuilder().
-		MessageId(stripPrefix(msgID)).Body(body).Build())
+		MessageId(stripPrefix(req.MessageID)).Body(body).Build())
 	if err != nil {
 		return fmt.Errorf("lark bot edit: %w", err)
 	}
