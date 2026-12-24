@@ -239,6 +239,12 @@ type BotFileRequest struct {
 	By string
 }
 
+// BotLinker is a bot that can say where a message opens in the platform's own
+// app: at the message, in its thread. Optional.
+type BotLinker interface {
+	MessageLink(ctx context.Context, msgID string) (string, error)
+}
+
 // BotFileSender is a bot that can also send files. Optional: a platform
 // without it answers ErrNoBot for files.
 type BotFileSender interface {

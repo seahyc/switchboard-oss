@@ -25,6 +25,22 @@ func (b *accountBotBackend) ConversationRoute(context.Context, string, string) (
 	return ConversationRoute{}, nil
 }
 
+func (b *accountBotBackend) MessageLinkAs(_ context.Context, _, id string) (string, error) {
+	return "https://chat.example/open?id=" + id, nil
+}
+
+// The link is looked up only when asked for: it costs a call to the platform.
+func TestConversationRouteLink(t *testing.T) {
+	srv := wakeServer(t)
+	at := "/conversations/route?account=lark:ou_bot&message_id=lark:om_1"
+	if got, body := call(t, srv, "GET", at, "rt", ""); got != 200 || body["link"] != nil {
+		t.Errorf("unasked: %d %v", got, body)
+	}
+	if got, body := call(t, srv, "GET", at+"&link=1", "rt", ""); got != 200 || body["link"] != "https://chat.example/open?id=lark:om_1" {
+		t.Errorf("asked: %d %v", got, body)
+	}
+}
+
 // Only a credential that acts as the account may post, hold or release in its
 // conversations; holding needs a target and an approval.
 func TestConversationsThroughTheirCredentials(t *testing.T) {

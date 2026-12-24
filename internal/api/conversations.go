@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -76,6 +77,8 @@ type ConversationRoute struct {
 	// Later is what the account's bot, or its owner, has said in the message's
 	// thread since: whoever is about to answer may find it settled.
 	Later []ConversationLater `json:"later,omitempty"`
+	// Link opens the message in the platform's own app (asked for with link=1).
+	Link string `json:"link,omitempty"`
 }
 
 // ConversationLater is one such message, By "bot" or "owner".
@@ -92,6 +95,7 @@ type ConversationBackend interface {
 	ConversationRelease(ctx context.Context, id int64, note string) error
 	ConversationTurn(ctx context.Context, account, messageID, state string) (bool, error)
 	ConversationRoute(ctx context.Context, account, messageID string) (ConversationRoute, error)
+	MessageLinkAs(ctx context.Context, account, messageID string) (string, error)
 }
 
 // HoldBody is the body of POST /conversations/holds.
@@ -299,6 +303,11 @@ func (s *Server) handleConversationRoute(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		writeErr(w, botStatus(err), err)
 		return
+	}
+	if r.URL.Query().Get("link") == "1" {
+		if route.Link, err = be.MessageLinkAs(r.Context(), account, id); err != nil {
+			slog.Info("message link unavailable", "id", id, "err", err)
+		}
 	}
 	writeJSON(w, route)
 }

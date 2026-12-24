@@ -318,6 +318,23 @@ func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID strin
 	return out, nil
 }
 
+// MessageLinkAs implements api.ConversationBackend: where a message of an
+// archived chat opens in the platform's app; empty when the platform has none.
+func (d *Daemon) MessageLinkAs(ctx context.Context, account, messageID string) (string, error) {
+	if _, _, ok, err := d.store.MessageRef(ctx, messageID); err != nil || !ok {
+		return "", err
+	}
+	t, _, err := d.botAccount(account)
+	if err != nil {
+		return "", err
+	}
+	linker, ok := t.inst.(connectors.BotLinker)
+	if !ok {
+		return "", nil
+	}
+	return linker.MessageLink(ctx, messageID)
+}
+
 // saidLater lists what the bot of account and its owner said after m in m's
 // thread, latest 50, oldest first.
 func (d *Daemon) saidLater(ctx context.Context, account string, m event.Message) ([]api.ConversationLater, error) {
