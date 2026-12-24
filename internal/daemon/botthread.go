@@ -71,12 +71,16 @@ type threadFills struct {
 	at map[string]time.Time
 }
 
-// claim is true when thread was not read from the platform within
-// threadFillGap, and marks it read now.
-func (f *threadFills) claim(thread string, now time.Time) bool {
+// routeFillGap is threadFillGap for a runtime that asks, again and again,
+// whether a message is still open.
+const routeFillGap = 5 * time.Minute
+
+// claim is true when thread was not read from the platform within gap, and
+// marks it read now.
+func (f *threadFills) claim(thread string, gap time.Duration, now time.Time) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if last, ok := f.at[thread]; ok && now.Sub(last) < threadFillGap {
+	if last, ok := f.at[thread]; ok && now.Sub(last) < gap {
 		return false
 	}
 	if f.at == nil || len(f.at) >= threadFillMax {
@@ -89,12 +93,12 @@ func (f *threadFills) claim(thread string, now time.Time) bool {
 // fillThread stores the thread's messages the archive lacks, read from the
 // platform: live events miss some replies (another app's, in a group), and a
 // thread without them misleads whoever reads it. Best effort.
-func (d *Daemon) fillThread(ctx context.Context, item connectors.BotInboxItem) {
+func (d *Daemon) fillThread(ctx context.Context, item connectors.BotInboxItem, gap time.Duration) {
 	if item.ThreadID == "" || d.pipe == nil {
 		return
 	}
 	f, ok := d.connectors[item.Platform].(connectors.ThreadFetcher)
-	if !ok || !d.threadFill.claim(item.Platform+":"+item.ThreadID, time.Now()) {
+	if !ok || !d.threadFill.claim(item.Platform+":"+item.ThreadID, gap, time.Now()) {
 		return
 	}
 	msgs, err := f.FetchThread(ctx, item.ChatID, item.ThreadID)
@@ -124,6 +128,24 @@ func (d *Daemon) fillThread(ctx context.Context, item connectors.BotInboxItem) {
 	}
 }
 
+// fillThreadOf completes the archive's copy of the thread a message is in, or
+// has started since it was archived.
+func (d *Daemon) fillThreadOf(ctx context.Context, m event.Message) {
+	thread := m.ThreadID
+	if thread == "" {
+		f, ok := d.connectors[string(m.Platform)].(connectors.MessageFetcher)
+		if !ok || !d.threadFill.claim(m.ID, routeFillGap, time.Now()) {
+			return
+		}
+		now, err := f.FetchMessages(ctx, m.ChatID, []string{m.ID})
+		if err != nil || len(now) == 0 {
+			return
+		}
+		thread = now[0].ThreadID
+	}
+	d.fillThread(ctx, connectors.BotInboxItem{Platform: string(m.Platform), ChatID: m.ChatID, ChatType: m.ChatType, ThreadID: thread}, routeFillGap)
+}
+
 // messageText is a message's stored text; for a card stored without text (an
 // older archive kept only the header title), the card's readable text.
 func messageText(m event.Message) string {
@@ -139,7 +161,7 @@ func (d *Daemon) botThread(ctx context.Context, item connectors.BotInboxItem, na
 	if ctx.Err() != nil || (item.ThreadID == "" && item.RootID == "") {
 		return nil
 	}
-	d.fillThread(ctx, item)
+	d.fillThread(ctx, item, threadFillGap)
 	before := time.Now()
 	if self, ok, err := d.store.MessageByID(ctx, item.ID); err == nil && ok && !self.TS.IsZero() {
 		before = self.TS
