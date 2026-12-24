@@ -296,8 +296,18 @@ func (d *Daemon) ConversationRoute(ctx context.Context, account, messageID strin
 		return out, nil
 	}
 	h, held, err := d.heldBy(ctx, account, m, time.Now())
-	if err != nil || !held {
+	if err != nil {
 		return out, err
+	}
+	if !held {
+		if h.ID != 0 {
+			state, err := d.store.TurnState(ctx, h.ID, m.ID)
+			if state == store.TurnPassed {
+				out.State = state
+			}
+			return out, err
+		}
+		return out, nil
 	}
 	out.Held = &connectors.BotHeld{Hold: h.ID, Target: h.Target, Session: h.Session, Topic: h.Topic}
 	out.State = store.TurnWaiting

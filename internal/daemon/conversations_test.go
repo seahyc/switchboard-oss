@@ -127,7 +127,7 @@ func TestOneAnswerPerMessage(t *testing.T) {
 	if err := d.routeConversations(ctx, time.Now().Add(16*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if r := route(t, d, "om_a"); r.Held != nil {
+	if r := route(t, d, "om_a"); r.Held != nil || r.State != store.TurnPassed {
 		t.Fatalf("still held after the time to answer: %+v", r)
 	}
 	if _, err := d.SendAs(ctx, convBot, reply); err != nil {
