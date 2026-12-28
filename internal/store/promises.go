@@ -3,9 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
 // Promises: what an agent said, as a bot account, that it would do later
@@ -204,4 +208,99 @@ func (s *Store) PromiseWoken(ctx context.Context, p Promise, now time.Time) erro
 	_, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET reminded = reminded + 1, next_wake = ?, updated_at = ?
 		WHERE id = ? AND state = ? AND reminded = ?`, next, stamp(now), p.ID, PromiseOpen, p.Reminded)
 	return err
+}
+
+func (s *Store) messageRows(ctx context.Context, q string, args ...any) ([]event.Message, []int64, error) {
+	rows, err := s.roDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var out []event.Message
+	var seqs []int64
+	for rows.Next() {
+		var body string
+		var seq int64
+		if err := rows.Scan(&seq, &body); err != nil {
+			return nil, nil, err
+		}
+		var m event.Message
+		if err := json.Unmarshal([]byte(body), &m); err == nil {
+			out, seqs = append(out, m), append(seqs, seq)
+		}
+	}
+	return out, seqs, rows.Err()
+}
+
+// MessageSeq is where the archive's newest message is: what SentBy and
+// ChatSince read after.
+func (s *Store) MessageSeq(ctx context.Context) (int64, error) {
+	var n sql.NullInt64
+	err := s.roDB.QueryRowContext(ctx, `SELECT MAX(rowid) FROM messages`).Scan(&n)
+	return n.Int64, err
+}
+
+// SentBy are the text messages the senders sent that reached the archive after
+// seq (in the order they reached it), with where each is.
+func (s *Store) SentBy(ctx context.Context, senders []string, after int64, limit int) ([]event.Message, []int64, error) {
+	if len(senders) == 0 {
+		return nil, nil, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(senders)), ",")
+	args := []any{}
+	for _, v := range senders {
+		args = append(args, v)
+	}
+	args = append(args, after, limit)
+	return s.messageRows(ctx, `SELECT rowid, body FROM messages WHERE sender_id IN (`+marks+`) AND deleted = 0
+		AND kind IN ('text', 'post') AND rowid > ? ORDER BY rowid LIMIT ?`, args...)
+}
+
+// ChatSince are a chat's text messages that reached the archive after seq.
+func (s *Store) ChatSince(ctx context.Context, chatID string, after int64, limit int) ([]event.Message, []int64, error) {
+	return s.messageRows(ctx, `SELECT rowid, body FROM messages WHERE chat_id = ? AND deleted = 0 AND kind IN ('text', 'post')
+		AND rowid > ? ORDER BY rowid LIMIT ?`, chatID, after, limit)
+}
+
+// HasPromise reports whether any promise, in any state, came from the message.
+func (s *Store) HasPromise(ctx context.Context, messageID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversation_promises WHERE message_id = ?`, messageID).Scan(&n)
+	return n > 0, err
+}
+
+// PostOf is the session's record of a message it sent as the account.
+func (s *Store) PostOf(ctx context.Context, messageID string) (ConversationPost, bool, error) {
+	var p ConversationPost
+	err := s.db.QueryRowContext(ctx, `SELECT message_id, account, chat_id, root_id, target, session, title, about, at
+		FROM conversation_posts WHERE message_id = ?`, messageID).Scan(&p.MessageID, &p.Account, &p.ChatID, &p.RootID,
+		&p.Target, &p.Session, &p.Title, &p.About, &p.At)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, false, nil
+	}
+	return p, err == nil, err
+}
+
+// PromiseCheckedSeq is how far in the archive a promise's chat was read for
+// what settles it (0: not yet).
+func (s *Store) PromiseCheckedSeq(ctx context.Context, id int64) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT checked_seq FROM conversation_promises WHERE id = ?`, id).Scan(&n)
+	return n, err
+}
+
+// PromiseChecked records that.
+func (s *Store) PromiseChecked(ctx context.Context, id, seq int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET checked_seq = ? WHERE id = ?`, seq, id)
+	return err
+}
+
+// MessageSeqOf is where a message is in the archive (0: not there).
+func (s *Store) MessageSeqOf(ctx context.Context, id string) (int64, error) {
+	var n int64
+	err := s.roDB.QueryRowContext(ctx, `SELECT rowid FROM messages WHERE id = ?`, id).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return n, err
 }
