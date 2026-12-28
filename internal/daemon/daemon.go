@@ -103,15 +103,16 @@ type Daemon struct {
 	version       string        // build version (git SHA)
 	apiPolicy     api.Policy
 
-	larkDiscoverMu  sync.Mutex          // guards against overlapping Lark p2p discovery runs (#31)
-	sweepMu         sync.Mutex          // guards against overlapping salience backfill sweeps (#13)
-	botAllow        map[string][]string // platform → allowed senders; nil = unrestricted (bot.go)
-	promiseFallback string
-	botGroupWindow  time.Duration   // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
-	botRequests     BotRequests     // with botAllow, requests from everyone else (botrequests.go)
-	botProof        BotRequestProof // what an approval needs besides the bot credential (botproof.go)
-	sendAs          sendAsRegistry  // per-account send policies (sendas.go)
-	salienceMu      sync.Mutex      // guards against overlapping salience recomputes — tick vs reproject vs on-demand (#59)
+	larkDiscoverMu        sync.Mutex          // guards against overlapping Lark p2p discovery runs (#31)
+	sweepMu               sync.Mutex          // guards against overlapping salience backfill sweeps (#13)
+	botAllow              map[string][]string // platform → allowed senders; nil = unrestricted (bot.go)
+	promiseFallback       string
+	promiseFallbackFields map[string]any
+	botGroupWindow        time.Duration   // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
+	botRequests           BotRequests     // with botAllow, requests from everyone else (botrequests.go)
+	botProof              BotRequestProof // what an approval needs besides the bot credential (botproof.go)
+	sendAs                sendAsRegistry  // per-account send policies (sendas.go)
+	salienceMu            sync.Mutex      // guards against overlapping salience recomputes — tick vs reproject vs on-demand (#59)
 }
 
 // Config configures a Daemon.
@@ -139,6 +140,9 @@ type Config struct {
 	// left open well past the due time (docs/CONVERSATIONS.md, "Promises"):
 	// the bot account's own runtime. Empty: the owner only.
 	PromiseFallback string
+	// PromiseFallbackFields are added to the fallback's wake, which its
+	// runtime reads as one of its events: who the event is for, for example.
+	PromiseFallbackFields map[string]any
 	// BotRequests, with BotAllow, files messages to the bot from anyone not
 	// on the list as requests for the bot's owner to approve (botrequests.go).
 	// Off when its Window is zero.
@@ -338,29 +342,30 @@ func New(cfg Config) (*Daemon, error) {
 	}()
 
 	d := &Daemon{
-		store:           st,
-		pipe:            pipe,
-		hub:             hub,
-		proj:            proj,
-		media:           mediaMgr,
-		log:             logger,
-		qrDir:           cfg.QRDir,
-		apiPolicy:       cfg.APIPolicy,
-		botAllow:        botAllowMap(cfg.BotAllow),
-		botGroupWindow:  cfg.BotGroupWindow,
-		promiseFallback: cfg.PromiseFallback,
-		botRequests:     cfg.BotRequests.withDefaults(),
-		botProof:        cfg.BotRequestProof,
-		events:          make(chan event.Message, 4096), // buffer so the live socket never blocks on projection
-		connectors:      map[string]connectors.Connector{},
-		instances:       map[string]connectors.Connector{},
-		llm:             llmClient,
-		honcho:          honchoHS,
-		reprojectDone:   make(chan struct{}),
-		matchEnabled:    cfg.EnableMatcher,
-		matchInterval:   cfg.MatchInterval,
-		version:         cfg.Version,
-		heal:            heal,
+		store:                 st,
+		pipe:                  pipe,
+		hub:                   hub,
+		proj:                  proj,
+		media:                 mediaMgr,
+		log:                   logger,
+		qrDir:                 cfg.QRDir,
+		apiPolicy:             cfg.APIPolicy,
+		botAllow:              botAllowMap(cfg.BotAllow),
+		botGroupWindow:        cfg.BotGroupWindow,
+		promiseFallback:       cfg.PromiseFallback,
+		promiseFallbackFields: cfg.PromiseFallbackFields,
+		botRequests:           cfg.BotRequests.withDefaults(),
+		botProof:              cfg.BotRequestProof,
+		events:                make(chan event.Message, 4096), // buffer so the live socket never blocks on projection
+		connectors:            map[string]connectors.Connector{},
+		instances:             map[string]connectors.Connector{},
+		llm:                   llmClient,
+		honcho:                honchoHS,
+		reprojectDone:         make(chan struct{}),
+		matchEnabled:          cfg.EnableMatcher,
+		matchInterval:         cfg.MatchInterval,
+		version:               cfg.Version,
+		heal:                  heal,
 	}
 	heal.has = func(ctx context.Context, id string) (bool, error) {
 		_, found, err := st.MessageByID(ctx, id)

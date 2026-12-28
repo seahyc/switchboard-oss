@@ -28,6 +28,18 @@ type PromiseWake struct {
 	Kind    string        `json:"kind"`
 	Promise store.Promise `json:"promise"`
 	Again   bool          `json:"again,omitempty"`
+	// Text says it in a sentence, for a runtime that reads its wakes as events.
+	Text string `json:"text"`
+}
+
+// PromiseText is the sentence of a promise's wake.
+func PromiseText(p store.Promise, again bool) string {
+	late := "10 minutes"
+	if again {
+		late = "40 minutes"
+	}
+	return fmt.Sprintf("Promise %d, made by %s as %s in %s (message %s), is still open %s after it was due at %s: %s",
+		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, p.Due, p.What)
 }
 
 // PromiseBody is the body of POST /conversations/promises.

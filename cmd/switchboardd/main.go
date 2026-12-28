@@ -77,6 +77,7 @@ func main() {
 		botRequestSigners     = flag.String("bot-request-signers", "", "with -bot-request-window, a file of Ed25519 public keys (base64, one per line) whose signature over \"switchboard bot request\\n<id>\\napprove\\n<at>\" also proves an approval (an owner console the bot cannot reach)")
 		botRequestAcksPerChat = flag.Int("bot-request-chat-acks", 3, "with -bot-request-window, the most requests acknowledged in one chat in 24 hours")
 		botRequestAcksPerDay  = flag.Int("bot-request-daily-acks", 20, "with -bot-request-window, the most requests acknowledged in all chats in 24 hours")
+		promiseFallbackFields = flag.String("promise-fallback-fields", "", `JSON object added to the -promise-fallback wake, which that runtime reads as one of its events (e.g. {"userId":1,"chatId":1})`)
 		promiseFallback       = flag.String("promise-fallback", "", "wake target also woken when a promise is still open 40 minutes after it was due (the bot account's runtime, e.g. chris); empty = the promise's owner only")
 		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot account's inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
 		_                     = flag.Int("bot-rate-per-min", 0, "deprecated and ignored: a bot account's sends are capped per account (the accounts file's rate limits)")
@@ -334,33 +335,34 @@ func main() {
 	media.SetMinFree(*mediaMinPct/100, int64(*mediaMinGB*1024*1024*1024))
 
 	d, err := daemon.New(daemon.Config{
-		DataClasses:         dataClasses,
-		DBPath:              *dbPath,
-		BotAllow:            botAllow,
-		BotGroupWindow:      *botGroupWindow,
-		PromiseFallback:     *promiseFallback,
-		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
-		BotRequestProof:     daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
-		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),
-		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
-		SelfIDs:             splitNonEmpty(*selfIDs),
-		GBrain:              gb,
-		QRDir:               *qrDir,
-		Logger:              logger,
-		Version:             Version,
-		MediaRoot:           *mediaRoot,
-		MediaCapBytes:       int64(*mediaCapGB * 1024 * 1024 * 1024),
-		MediaPerFileMax:     int64(*mediaMaxMB) * 1024 * 1024,
-		MediaTypes:          splitNonEmpty(*mediaTypes),
-		MediaEagerPlatforms: splitNonEmpty(*mediaEager),
-		MediaRatePerMin:     *mediaRate,
-		Extract:             extractConfig(logger),
-		ExtractTmp:          filepath.Join(filepath.Dir(*dbPath), "extract-tmp"),
-		EnableMatcher:       *enableMatcher,
-		OllamaURL:           *ollamaURL,
-		OllamaModel:         *ollamaModel,
-		MatchInterval:       *matchInterval,
-		MatchPaceSeconds:    *matchPaceSecs,
+		DataClasses:           dataClasses,
+		DBPath:                *dbPath,
+		BotAllow:              botAllow,
+		BotGroupWindow:        *botGroupWindow,
+		PromiseFallback:       *promiseFallback,
+		PromiseFallbackFields: fallbackFields(*promiseFallbackFields),
+		BotRequests:           daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
+		BotRequestProof:       daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
+		Watch:                 watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),
+		APIPolicy:             api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
+		SelfIDs:               splitNonEmpty(*selfIDs),
+		GBrain:                gb,
+		QRDir:                 *qrDir,
+		Logger:                logger,
+		Version:               Version,
+		MediaRoot:             *mediaRoot,
+		MediaCapBytes:         int64(*mediaCapGB * 1024 * 1024 * 1024),
+		MediaPerFileMax:       int64(*mediaMaxMB) * 1024 * 1024,
+		MediaTypes:            splitNonEmpty(*mediaTypes),
+		MediaEagerPlatforms:   splitNonEmpty(*mediaEager),
+		MediaRatePerMin:       *mediaRate,
+		Extract:               extractConfig(logger),
+		ExtractTmp:            filepath.Join(filepath.Dir(*dbPath), "extract-tmp"),
+		EnableMatcher:         *enableMatcher,
+		OllamaURL:             *ollamaURL,
+		OllamaModel:           *ollamaModel,
+		MatchInterval:         *matchInterval,
+		MatchPaceSeconds:      *matchPaceSecs,
 	})
 	if err != nil {
 		logger.Error("init failed", "err", err)
@@ -763,4 +765,17 @@ func (l larkDocsCaller) Call(ctx context.Context, method, path string, query map
 		return nil, &larkdocs.Refused{Code: ref.Code, Msg: ref.Msg}
 	}
 	return data, err
+}
+
+// fallbackFields reads -promise-fallback-fields; a bad value stops the daemon.
+func fallbackFields(raw string) map[string]any {
+	if raw == "" {
+		return nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		fmt.Fprintf(os.Stderr, "-promise-fallback-fields: %v\n", err)
+		os.Exit(2)
+	}
+	return out
 }
