@@ -103,26 +103,39 @@ budget. The model only picks among typed answers; it never writes the record.
 - Not asked at all: an empty text, a card (the bot's status and approval
   cards), one of the request queue's own posts (Switchboard records the id of
   each acknowledgement it sends with `ack_for`), and a message already read.
-- Asked once: does the message promise something later? At 0.9 it does; below
-  0.4 it does not.
-- For a yes or a maybe, one more call asks each sentence whether it promises
-  something, and whether that waits for the person addressed ("reply go and
-  I'll run it" is an offer, not a promise). Each sentence that promises without
-  waiting (0.5) is a promise of its own, so one message can hold two. A maybe
-  with no such sentence is not a promise.
-- For each promise, one call reads the due time as choices: a day (none,
-  within minutes, today, tomorrow, a weekday, this or next week, a calendar
-  date) and a time of day (none, morning, noon, afternoon, evening, night, a
-  clock time). Code does the calendar in `-promise-zone`. Nothing stated, or
-  a day the model is unsure of (below 0.5), gives 6pm on the next working day,
-  and the promise is marked `due_assumed`; its wake says so. A sure day with an
-  unsure time ends at 6pm.
+- Asked once: may the message promise something later? Below 0.4 it does not.
+- Otherwise one more call asks each sentence whether it promises something,
+  and whether that waits for the person addressed ("send me the link and I'll
+  review it" is an offer, not a promise). The message is a promise if a
+  sentence promises without waiting (0.5). A message is one promise at most:
+  what it promises is those sentences together.
+- One call reads the due time as choices: a day (none, within minutes, within
+  a few hours or "shortly", today, tomorrow, a weekday, this or next week, in
+  some weeks, by the end of the month, a calendar date) and a time of day
+  (none, morning, noon, afternoon, evening, night, a clock time). Code does
+  the calendar in `-promise-zone`. Nothing stated, or a day the model is
+  unsure of (below 0.5), gives 6pm on the next working day, and the promise is
+  marked `due_assumed`; its wake says so. A sure day with an unsure time ends
+  at 6pm; "shortly" with no length is three hours.
 - The owner is the session that recorded the post, else the account's runtime
   (`-promise-fallback`).
 
-If the model cannot answer (down, or over the subscriber's budget), the message
-stays where it is and is read again in 30 seconds; the finder's place in the
-archive is kept across restarts, so no message is skipped.
+If the model cannot answer, the message stays where it is and is read again
+after a pause: a minute at first, doubling to 30 minutes while it keeps
+failing. What a message was already answered is kept, so it makes progress
+call by call, and a failed call does not count against the subscriber's caps.
+Only a request the model refuses as malformed or too large (HTTP 400, 413 or
+422) is passed, with an error in the log; a refused pair while settling is
+passed the same way. The finder's place in the archive is kept from its first
+start and across restarts, so no message is skipped.
+
+With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
+"switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
+"promises"`) when the model has failed for 15 minutes for any reason other
+than a refused request, or at once when a daily budget cap stops it. The wake's
+`text` says what stopped it, since when, and that nothing is dropped. It
+comes again every 6 hours while that lasts, and once more (`recovered: true`)
+when the model answers again.
 
 Each open promise's chat is then read as messages reach the archive. Only the
 promising side's later messages are asked, the bot's or the account owner's:

@@ -82,6 +82,8 @@ func main() {
 		promiseFallbackFields = flag.String("promise-fallback-fields", "", `JSON object added to the -promise-fallback wake, which that runtime reads as one of its events (e.g. {"userId":1,"chatId":1})`)
 		promiseFindAccount    = flag.String("promise-find-account", "", "bot account (e.g. lark:ou_…) whose sends are read for promises by themselves, with the watch broker's judge; empty = off")
 		promiseFindSubscriber = flag.String("promise-find-subscriber", "", "subscriber whose decision-model budget finding promises spends (needs a scope)")
+		promiseAlertTarget    = flag.String("promise-alert-target", "", "wake target told (kind switchboard.alert) when the promise finder's judge keeps failing for 15 minutes or a budget stops it, every 6 hours while it lasts, and when it recovers; empty = no alerts")
+		promiseAlertOwner     = flag.String("promise-alert-owner", "", "who a -promise-alert-target wake is for (its owner field)")
 		promiseZone           = flag.String("promise-zone", "UTC", "time zone in which a promise's \"tomorrow\" or \"6:30pm\" is meant (IANA name)")
 		promiseFallback       = flag.String("promise-fallback", "", "wake target also woken when a promise is still open 40 minutes after it was due (the bot account's runtime, e.g. chris); empty = the promise's owner only")
 		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot account's inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
@@ -346,29 +348,30 @@ func main() {
 		BotGroupWindow:        *botGroupWindow,
 		PromiseFallback:       *promiseFallback,
 		PromiseFallbackFields: fallbackFields(*promiseFallbackFields),
-		PromiseFind:           daemon.PromiseFind{Account: *promiseFindAccount, Subscriber: *promiseFindSubscriber, Zone: zoneOf(*promiseZone)},
-		BotRequests:           daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
-		BotRequestProof:       daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
-		Watch:                 watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *jevPrice, *watchContextDir),
-		APIPolicy:             api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
-		SelfIDs:               splitNonEmpty(*selfIDs),
-		GBrain:                gb,
-		QRDir:                 *qrDir,
-		Logger:                logger,
-		Version:               Version,
-		MediaRoot:             *mediaRoot,
-		MediaCapBytes:         int64(*mediaCapGB * 1024 * 1024 * 1024),
-		MediaPerFileMax:       int64(*mediaMaxMB) * 1024 * 1024,
-		MediaTypes:            splitNonEmpty(*mediaTypes),
-		MediaEagerPlatforms:   splitNonEmpty(*mediaEager),
-		MediaRatePerMin:       *mediaRate,
-		Extract:               extractConfig(logger),
-		ExtractTmp:            filepath.Join(filepath.Dir(*dbPath), "extract-tmp"),
-		EnableMatcher:         *enableMatcher,
-		OllamaURL:             *ollamaURL,
-		OllamaModel:           *ollamaModel,
-		MatchInterval:         *matchInterval,
-		MatchPaceSeconds:      *matchPaceSecs,
+		PromiseFind: daemon.PromiseFind{Account: *promiseFindAccount, Subscriber: *promiseFindSubscriber, Zone: zoneOf(*promiseZone),
+			AlertTarget: *promiseAlertTarget, AlertOwner: *promiseAlertOwner},
+		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
+		BotRequestProof:     daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
+		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *jevPrice, *watchContextDir),
+		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
+		SelfIDs:             splitNonEmpty(*selfIDs),
+		GBrain:              gb,
+		QRDir:               *qrDir,
+		Logger:              logger,
+		Version:             Version,
+		MediaRoot:           *mediaRoot,
+		MediaCapBytes:       int64(*mediaCapGB * 1024 * 1024 * 1024),
+		MediaPerFileMax:     int64(*mediaMaxMB) * 1024 * 1024,
+		MediaTypes:          splitNonEmpty(*mediaTypes),
+		MediaEagerPlatforms: splitNonEmpty(*mediaEager),
+		MediaRatePerMin:     *mediaRate,
+		Extract:             extractConfig(logger),
+		ExtractTmp:          filepath.Join(filepath.Dir(*dbPath), "extract-tmp"),
+		EnableMatcher:       *enableMatcher,
+		OllamaURL:           *ollamaURL,
+		OllamaModel:         *ollamaModel,
+		MatchInterval:       *matchInterval,
+		MatchPaceSeconds:    *matchPaceSecs,
 	})
 	if err != nil {
 		logger.Error("init failed", "err", err)

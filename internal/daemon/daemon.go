@@ -110,6 +110,7 @@ type Daemon struct {
 	promiseFallbackFields map[string]any
 	promiseFind           PromiseFind
 	promiseJudge          promiseAsker
+	promiseHealth         promiseHealth
 	botGroupWindow        time.Duration   // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
 	botRequests           BotRequests     // with botAllow, requests from everyone else (botrequests.go)
 	botProof              BotRequestProof // what an approval needs besides the bot credential (botproof.go)

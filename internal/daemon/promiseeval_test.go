@@ -69,11 +69,9 @@ func (c cachedJudge) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type evalSentence struct {
-	Text    string                  `json:"text"`
-	P       float64                 `json:"p"`
-	Due     string                  `json:"due,omitempty"`
-	Assumed bool                    `json:"assumed,omitempty"`
-	Choices map[string]watch.Answer `json:"choices,omitempty"`
+	Text  string  `json:"text"`
+	P     float64 `json:"p"`
+	Waits float64 `json:"waits"`
 }
 
 type evalOut struct {
@@ -81,7 +79,12 @@ type evalOut struct {
 	P         float64        `json:"p"`
 	Skipped   bool           `json:"skipped,omitempty"`
 	Sentences []evalSentence `json:"sentences,omitempty"`
-	Err       string         `json:"err,omitempty"`
+	// What is what the finder records when the message is a promise (the
+	// sentences that promise without waiting), and Due when that is due.
+	What    string `json:"what,omitempty"`
+	Due     string `json:"due,omitempty"`
+	Assumed bool   `json:"assumed,omitempty"`
+	Err     string `json:"err,omitempty"`
 }
 
 func TestPromiseEval(t *testing.T) {
@@ -141,13 +144,10 @@ func TestPromiseEval(t *testing.T) {
 	f.Close()
 }
 
-// evalOne asks what the finder asks, but for every sentence of every message
-// that is not plainly a no, so thresholds can be swept without asking again.
+// evalOne asks what the finder asks, for every message that is not plainly
+// a no, so the message thresholds can be swept without asking again.
 func evalOne(ctx context.Context, d *Daemon, cfg PromiseFind, m event.Message) evalOut {
-	o := evalOut{ID: m.ID}
-	if m.Kind == event.KindCard {
-		o.Skipped = true
-	}
+	o := evalOut{ID: m.ID, Skipped: m.Kind == event.KindCard}
 	text := clipText(m.Text, 4000)
 	view := map[string]any{"source": m.Platform, "kind": "message", "text": text}
 	a, err := d.ask(ctx, cfg, view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
@@ -160,36 +160,23 @@ func evalOne(ctx context.Context, d *Daemon, cfg PromiseFind, m event.Message) e
 		return o
 	}
 	sentences := splitSentences(text)
-	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
+	scores, err := d.sentenceScores(ctx, cfg, "", view, sentences)
 	if err != nil {
 		o.Err = err.Error()
 		return o
 	}
-	best := 0
-	for i := range scores {
-		if scores[i] > scores[best] {
-			best = i
-		}
-	}
 	for i, s := range sentences {
-		es := evalSentence{Text: s, P: scores[i]}
-		if scores[i] >= 0.3 || i == best {
-			a, err := d.dueAnswers(ctx, cfg, text, s)
-			if err != nil {
-				o.Err = err.Error()
-				return o
-			}
-			due, ok := dueFrom(a, m.TS.In(cfg.Zone))
-			if !ok {
-				due = endOfNextWorkingDay(m.TS.In(cfg.Zone))
-			}
-			es.Due, es.Assumed, es.Choices = due.In(cfg.Zone).Format("2006-01-02 15:04"), !ok, a
-			for k, v := range es.Choices {
-				v.Probs = nil
-				es.Choices[k] = v
-			}
-		}
-		o.Sentences = append(o.Sentences, es)
+		o.Sentences = append(o.Sentences, evalSentence{Text: s, P: scores[i].P, Waits: scores[i].Waits})
 	}
+	o.What = promiseWhat(sentences, scores)
+	if o.What == "" {
+		return o
+	}
+	due, assumed, err := d.readDue(ctx, cfg, "", text, o.What, m.TS)
+	if err != nil {
+		o.Err = err.Error()
+		return o
+	}
+	o.Due, o.Assumed = due.In(cfg.Zone).Format("2006-01-02 15:04"), assumed
 	return o
 }

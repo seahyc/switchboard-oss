@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strconv"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +38,10 @@ func TestDueFrom(t *testing.T) {
 		"31 Dec at 09:00":      {choices("day", "date", "dom", "31", "month", "12", "time", "clock", "hour", "9", "minute", "0"), "2026-12-31 09:00"},
 		"2 January":            {choices("day", "date", "dom", "2", "month", "1", "time", "none"), "2027-01-02 18:00"},
 		"next week":            {choices("day", "next_week", "time", "none"), "2027-01-04 18:00"},
+		"shortly":              {choices("day", "hours", "within", "120"), "2026-12-28 19:29"},
+		"soon, no length":      {choices("day", "hours"), "2026-12-28 20:29"},
+		"in two weeks":         {choices("day", "weeks", "weeks", "2", "time", "none"), "2027-01-11 18:00"},
+		"end of month":         {choices("day", "end_month", "time", "none"), "2026-12-31 18:00"},
 		"monday, said monday":  {choices("day", "monday", "time", "morning"), "2027-01-04 09:00"},
 		"today, said late":     {choices("day", "today", "time", "afternoon"), "2026-12-28 18:29"},
 	} {
@@ -86,22 +90,21 @@ func TestSplitSentences(t *testing.T) {
 }
 
 // fakePromiseJudge answers the finder's questions from the text: a message
-// with "later" in it promises, each sentence with "later" or "nanti" is a
-// promise, "if you want" waits for the addressee, "tomorrow" or "besok" is due
-// tomorrow at 9, and a later "Done:" delivers the summary ("ringkasan"), while
-// "moving the dashboard to Friday" moves the dashboard and "not needed" drops it.
+// with "later" or "nanti" may promise, and so does each such sentence; "if you
+// want" and "send me" wait for the addressee; "tomorrow" or "besok" is due
+// tomorrow at 9. A later "Done:" delivers the summary ("ringkasan"), "moving
+// the dashboard to Friday" moves the dashboard and "not needed" drops it.
+// "malformed" is refused as a bad request; down fails every call, and failOnce
+// fails the first call to a question id with that prefix.
 type fakePromiseJudge struct {
-	asked map[string]int
-	down  bool
+	asked    map[string]int
+	down     bool
+	failOnce string
 }
 
 func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, float64, error) {
-	if f.down {
-		return nil, 0, errors.New("judge down")
-	}
 	text, _ := view["text"].(string)
 	subject, _ := view["subject"].(string)
-	out := map[string]watch.Answer{}
 	has := func(s string, words ...string) bool {
 		for _, w := range words {
 			if strings.Contains(strings.ToLower(s), w) {
@@ -110,8 +113,21 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 		}
 		return false
 	}
-	for id, q := range qs {
+	for id := range qs {
 		f.asked[id+": "+text]++
+		if f.failOnce != "" && strings.HasPrefix(id, f.failOnce) {
+			f.failOnce = ""
+			return nil, 0, errors.New("judge down for a moment")
+		}
+	}
+	if f.down {
+		return nil, 0, errors.New("judge down")
+	}
+	if has(text, "malformed") {
+		return nil, 0, fmt.Errorf("%w: HTTP 400", watch.ErrRejected)
+	}
+	out := map[string]watch.Answer{}
+	for id, q := range qs {
 		_, sentence, _ := strings.Cut(q.Instructions, "The sentence: ")
 		switch {
 		case id == "promise":
@@ -119,7 +135,7 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 		case strings.HasPrefix(id, "p"):
 			out[id] = watch.Answer{P: map[bool]float64{true: 0.97, false: 0.02}[has(sentence, "later", "nanti")]}
 		case strings.HasPrefix(id, "w"):
-			out[id] = watch.Answer{P: map[bool]float64{true: 0.9, false: 0.05}[has(sentence, "if you want")]}
+			out[id] = watch.Answer{P: map[bool]float64{true: 0.9, false: 0.05}[has(sentence, "if you want", "send me")]}
 		case id == "day":
 			day := "none"
 			if has(subject, "tomorrow", "besok") {
@@ -151,10 +167,12 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 }
 
 // The account's sends are read once each; cards, the request queue's own posts
-// and messages already read are never asked. A message may hold two promises;
-// a promise with no time stated is due at the default, marked assumed. A judge
-// that is down leaves the message to be read again. Later messages from the
-// promising side deliver, move or drop a promise.
+// and messages already read are never asked. A message is one promise at most,
+// in the sentences that promise without waiting for the addressee; an offer
+// alone is not one. A promise with no time stated is due at the default,
+// marked assumed. A judge that is down leaves the message to be read again,
+// keeping what it answered; a refused message is passed. Later messages from
+// the promising side deliver, move or drop a promise.
 func TestPromisesFoundAndSettled(t *testing.T) {
 	d, _ := accountBotDaemon(t)
 	d.promiseFallback = "chris"
@@ -171,39 +189,46 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := d.ConversationPost(ctx, store.ConversationPost{Account: "lark:ou_bot", ChatID: "lark:oc_k", MessageID: "lark:om_p",
-		Target: "t3", Session: "t3:lead"}); err != nil {
-		t.Fatal(err)
+	for _, id := range []string{"lark:om_p", "lark:om_v"} {
+		if err := d.ConversationPost(ctx, store.ConversationPost{Account: "lark:ou_bot", ChatID: "lark:oc_k", MessageID: id,
+			Target: "t3", Session: "t3:lead"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := d.store.RecordBotRequestAck(ctx, "lark", "lark:om_req", "lark:oc_k", "lark:om_ack", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	send("om_ack", "ou_bot", event.KindText, "Noted, it's in the queue. I'll keep you posted later.", start)
 	send("om_card", "ou_bot", event.KindCard, "Status card: we'll follow up later.", start.Add(time.Second))
-	send("om_p", "ou_bot", event.KindText, "The data is in. Nanti saya kirim ringkasannya besok. We'll tidy the dashboard later. If you want I can share it later too.",
+	send("om_p", "ou_bot", event.KindText, "The data is in. Nanti saya kirim ringkasannya besok. If you want I can share the chart later too.",
 		start.Add(2*time.Second))
-	send("om_q", "ou_bot", event.KindText, "Yes, the copies are in.", start.Add(3*time.Second))
+	send("om_o", "ou_bot", event.KindText, "Send me the link and I'll review it later today.", start.Add(3*time.Second))
+	send("om_m", "ou_bot", event.KindText, "A malformed one, later.", start.Add(4*time.Second))
+	send("om_v", "ou_bot", event.KindText, "We'll tidy the dashboard later.", start.Add(5*time.Second))
 	cfg := PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC}
 
 	f.down = true
 	cursor, err := d.findPromises(ctx, cfg, 0, time.Now())
-	if err != nil || cursor == 0 {
-		t.Fatalf("cursor %d, %v: the skipped messages are passed", cursor, err)
+	if err != nil || cursor == 0 || !d.promiseHealth.waiting(time.Now()) {
+		t.Fatalf("cursor %d, %v, waiting %v: the skipped messages are passed, and the finder pauses", cursor, err, d.promiseHealth.waiting(time.Now()))
 	}
 	if open, _ := d.store.Promises(ctx, "", false); len(open) != 0 {
 		t.Fatalf("found with the judge down: %+v", open)
 	}
-	f.down = false
-	next, err := d.findPromises(ctx, cfg, cursor, time.Now()) // read again from where it stopped
+	f.down, f.failOnce = false, "p0" // the sentence call fails once: the first answer is kept
+	next, err := d.findPromises(ctx, cfg, cursor, time.Now())
+	if err != nil || next != cursor {
+		t.Fatalf("cursor %d after %d, %v", next, cursor, err)
+	}
+	next, err = d.findPromises(ctx, cfg, cursor, time.Now())
 	if err != nil || next <= cursor {
 		t.Fatalf("cursor %d after %d, %v", next, cursor, err)
 	}
-	// A restart reads on from the kept cursor, so nothing is asked twice.
-	if err := d.store.SetMeta(ctx, promiseCursorKey+cfg.Account, strconv.FormatInt(next, 10)); err != nil {
-		t.Fatal(err)
-	}
-	if kept, err := d.promiseCursor(ctx, cfg.Account); err != nil || kept != next {
-		t.Fatalf("kept cursor %d, %v", kept, err)
+	// The first start keeps its place, so a restart reads on from it.
+	fresh, _ := accountBotDaemon(t)
+	first, err := fresh.promiseCursor(ctx, cfg.Account)
+	if again, err2 := fresh.promiseCursor(ctx, cfg.Account); err != nil || err2 != nil || again != first {
+		t.Fatalf("first cursor not kept: %d then %d (%v %v)", first, again, err, err2)
 	}
 	if again, err := d.findPromises(ctx, cfg, next, time.Now()); err != nil || again != next {
 		t.Fatalf("read on to %d, %v", again, err)
@@ -215,26 +240,30 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	byWhat := map[string]store.Promise{}
 	for _, p := range open {
 		byWhat[p.What] = p
-		if p.MessageID != "lark:om_p" || p.Session != "t3:lead" || p.Target != "t3" {
+		if p.Session != "t3:lead" || p.Target != "t3" {
 			t.Errorf("owner: %+v", p)
 		}
 	}
 	tomorrow, later := byWhat["Nanti saya kirim ringkasannya besok."], byWhat["We'll tidy the dashboard later."]
-	if tomorrow.DueAssumed || !strings.HasSuffix(tomorrow.Due, "T09:00:00Z") || !later.DueAssumed || !strings.HasSuffix(later.Due, "T18:00:00Z") {
-		t.Fatalf("dues: %+v / %+v", tomorrow, later)
+	if tomorrow.MessageID != "lark:om_p" || tomorrow.DueAssumed || !strings.HasSuffix(tomorrow.Due, "T09:00:00Z") ||
+		later.MessageID != "lark:om_v" || !later.DueAssumed || !strings.HasSuffix(later.Due, "T18:00:00Z") {
+		t.Fatalf("promises: %+v / %+v", tomorrow, later)
 	}
+	// The data message: asked while the judge was down, then answered once and
+	// kept while its sentence call failed and was asked again.
 	for k, n := range f.asked {
-		if strings.Contains(k, "queue") || strings.Contains(k, "Status card") || strings.Contains(k, "copies are in") && !strings.HasPrefix(k, "promise: ") ||
-			(strings.HasPrefix(k, "promise: ") && n > 1) {
+		if strings.Contains(k, "queue") || strings.Contains(k, "Status card") ||
+			(strings.HasPrefix(k, "promise: ") && n > 2) || (strings.HasPrefix(k, "promise: The data") && n != 2) {
 			t.Errorf("asked %d times: %s", n, k)
 		}
 	}
 
 	// The other person's posts are never asked; the bot's own posts deliver, move and drop.
 	send("om_r", "ou_ann", event.KindText, "Done: my own summary, not needed from you.", start.Add(time.Minute))
+	send("om_x", "ou_bot", event.KindText, "A malformed note.", start.Add(time.Minute+time.Second))
 	send("om_s", "ou_bot", event.KindText, "Done: here is the summary, 3 items.", start.Add(2*time.Minute))
 	send("om_t", "ou_bot", event.KindText, "Moving the dashboard to Friday instead.", start.Add(3*time.Minute))
-	for range 2 { // a move is acted on once
+	for range 2 { // a move is acted on once; a refused pair is passed
 		if err := d.settlePromises(ctx, cfg, time.Now()); err != nil {
 			t.Fatal(err)
 		}
@@ -259,5 +288,66 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 		if strings.Contains(k, "my own summary") {
 			t.Errorf("asked about another person's post: %s", k)
 		}
+	}
+}
+
+// A judge that keeps failing pauses the finder longer and longer; after 15
+// minutes, or at once for a budget, the alert target is woken, not again
+// within 6 hours, and once more when the judge answers.
+func TestPromiseJudgeAlerts(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	ctx := context.Background()
+	cfg := PromiseFind{Account: "lark:ou_bot", AlertTarget: "ops", AlertOwner: "owner-thread"}
+	h := &d.promiseHealth
+	t0 := time.Date(2026, 12, 29, 1, 0, 0, 0, time.UTC)
+	wakes := func() []string {
+		page, err := d.store.Wakes(ctx, "ops", 0, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, w := range page.Wakes {
+			var e map[string]any
+			json.Unmarshal(w.Event, &e)
+			if e["kind"] != AlertWakeKind || e["owner"] != "owner-thread" || !strings.Contains(e["text"].(string), "since") && !strings.Contains(e["text"].(string), "from") {
+				t.Errorf("alert: %v", e)
+			}
+			out = append(out, w.ID)
+		}
+		return out
+	}
+	down := errors.New("jev: HTTP 503")
+	h.judged(ctx, d, cfg, down, t0)
+	if !h.waiting(t0.Add(59*time.Second)) || h.waiting(t0.Add(61*time.Second)) {
+		t.Fatal("first pause is a minute")
+	}
+	h.judged(ctx, d, cfg, down, t0.Add(2*time.Minute))
+	if !h.waiting(t0.Add(3*time.Minute)) || h.waiting(t0.Add(5*time.Minute)) {
+		t.Fatal("second pause is two minutes")
+	}
+	if len(wakes()) != 0 {
+		t.Fatal("alerted before 15 minutes")
+	}
+	h.judged(ctx, d, cfg, down, t0.Add(16*time.Minute))
+	h.judged(ctx, d, cfg, down, t0.Add(5*time.Hour))
+	if n := len(wakes()); n != 1 {
+		t.Fatalf("%d alerts, want 1 within 6 hours", n)
+	}
+	h.judged(ctx, d, cfg, nil, t0.Add(6*time.Hour))
+	if w := wakes(); len(w) != 2 || !strings.HasSuffix(w[1], "-ok") || h.waiting(t0.Add(6*time.Hour)) {
+		t.Fatalf("recovery: %v", w)
+	}
+	h.judged(ctx, d, cfg, fmt.Errorf("%w: %w: 30 calls", watch.ErrBudget, watch.ErrMinuteCap), t0.Add(6*time.Hour+time.Minute))
+	if n := len(wakes()); n != 2 {
+		t.Fatalf("the minute's cap alerted: %d", n)
+	}
+	h.judged(ctx, d, cfg, nil, t0.Add(6*time.Hour+2*time.Minute))
+	h.judged(ctx, d, cfg, fmt.Errorf("%w: 500 calls today", watch.ErrBudget), t0.Add(7*time.Hour))
+	if n := len(wakes()); n != 3 {
+		t.Fatalf("a budget stop alerts at once: %d", n)
+	}
+	h.judged(ctx, d, cfg, fmt.Errorf("%w: HTTP 422", watch.ErrRejected), t0.Add(8*time.Hour))
+	if n := len(wakes()); n != 4 || h.waiting(t0.Add(8*time.Hour)) {
+		t.Fatalf("a refused request is a working judge: %d alerts", n)
 	}
 }

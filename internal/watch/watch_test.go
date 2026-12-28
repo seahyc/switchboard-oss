@@ -387,12 +387,16 @@ func TestBudgetsAndContextFiles(t *testing.T) {
 	if _, err := b.State(ctx, "nobody", Recipe{}, map[string]any{}); err == nil {
 		t.Fatal("a subscriber with no grant has no scope")
 	}
-	// Two calls a day: the third is refused as a budget, without a call.
+	// Two calls a day: a failed call is not counted, and after two answered
+	// calls the third is refused as a budget, without a call.
 	m := ModelRef{Name: "m", Spec: Model{Instructions: "q"}}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		if _, _, err := b.Judge(ctx, "bot", m, map[string]any{}); err == nil || errors.Is(err, ErrBudget) {
 			t.Fatalf("call %d: %v (the URL fails, but the budget allows it)", i, err)
 		}
+	}
+	if _, _, err := st.AddWatchUsage(ctx, "bot", time.Now().UTC().Format("2006-01-02"), 2, 0); err != nil {
+		t.Fatal(err)
 	}
 	if _, _, err := b.Judge(ctx, "bot", m, map[string]any{}); !errors.Is(err, ErrBudget) {
 		t.Fatalf("third call: %v", err)
@@ -634,29 +638,50 @@ func TestHeldWakeWaitsForTheHolder(t *testing.T) {
 	}
 }
 
-// Ask sends several typed questions in one call; the call is counted at the
-// tokens the judge reports, and a monthly dollar cap stops the next one.
-func TestAskCountsTokensAndMonthlyCap(t *testing.T) {
+// Ask sends several typed questions in one call, and the call is counted at
+// the tokens the judge reports. A call that fails without an answer is not
+// counted against the caps; only a malformed or oversized request is refused
+// for good. Today's usage from before tokens were counted is counted again at
+// the estimate, once.
+func TestAskCountsTokensAndFailures(t *testing.T) {
 	st := openStore(t)
 	ctx := context.Background()
+	day := time.Now().UTC().Format("2006-01-02")
+	if _, _, err := st.AddWatchUsage(ctx, "bot", day, 100, 0.2); err != nil { // 100 calls at the old $0.002
+		t.Fatal(err)
+	}
+	status := 200
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&got)
+		if status != 200 {
+			w.WriteHeader(status)
+			return
+		}
 		io.WriteString(w, `{"answers":{"yes":{"type":"noul","noul":0.8},"day":{"type":"choice","choice":"tomorrow","confidence":0.9,
-			"probabilities":{"tomorrow":0.9,"none":0.1}}},"usage":{"input_tokens":1000000}}`)
+			"probabilities":{"tomorrow":0.9,"none":0.1}}},"usage":{"input_tokens":1000}}`)
 	}))
 	defer srv.Close()
 	key := filepath.Join(t.TempDir(), "key")
 	os.WriteFile(key, []byte("k-test"), 0o600)
-	g := Grant{Scope: &store.Scope{Accounts: []string{"*"}}, Budget: Budget{CallsPerMinute: 100, CallsPerDay: 100, USDPerDay: 10, USDPerMonth: 0.04}}
+	g := Grant{Scope: &store.Scope{Accounts: []string{"*"}}, Budget: Budget{CallsPerMinute: 2, CallsPerDay: 1000, USDPerDay: 0.01}}
 	b, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, JevKeyFile: key, JevURL: srv.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, cost, err := b.Ask(ctx, "bot", "", Recipe{}, map[string]any{"text": "x"}, map[string]Question{
-		"yes": {Instructions: "q", Criteria: &Criteria{True: "t", False: "f"}},
-		"day": {Instructions: "when", Options: map[string]string{"tomorrow": "Tomorrow", "none": "Not stated"}},
-	})
+	if _, cost, _ := st.WatchUsage(ctx, "bot", day); cost > 0.006 {
+		t.Fatalf("old charges still count $%v today", cost)
+	}
+	if _, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, JevKeyFile: key, JevURL: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+	ask := func() (map[string]Answer, float64, error) {
+		return b.Ask(ctx, "bot", "", Recipe{}, map[string]any{"text": "x"}, map[string]Question{
+			"yes": {Instructions: "q", Criteria: &Criteria{True: "t", False: "f"}},
+			"day": {Instructions: "when", Options: map[string]string{"tomorrow": "Tomorrow", "none": "Not stated"}},
+		})
+	}
+	a, cost, err := ask()
 	if err != nil || a["yes"].P != 0.8 || a["day"].Choice != "tomorrow" || a["day"].Confidence != 0.9 {
 		t.Fatalf("answers %+v, %v", a, err)
 	}
@@ -664,10 +689,23 @@ func TestAskCountsTokensAndMonthlyCap(t *testing.T) {
 	if qs["day"].(map[string]any)["type"] != "choice" || qs["yes"].(map[string]any)["type"] != "noul" {
 		t.Fatalf("request: %v", qs)
 	}
-	if cost < 0.0419 || cost > 0.0421 {
-		t.Fatalf("a million tokens counted as $%v", cost)
+	if cost < 0.0000419 || cost > 0.0000421 {
+		t.Fatalf("a thousand tokens counted as $%v", cost)
 	}
-	if _, _, err := b.Ask(ctx, "bot", "", Recipe{}, map[string]any{"text": "x"}, map[string]Question{"yes": {Instructions: "q"}}); !errors.Is(err, ErrBudget) {
-		t.Fatalf("over the monthly cap: %v", err)
+	calls, _, _ := st.WatchUsage(ctx, "bot", day)
+	for _, code := range []int{401, 402, 429, 503, 401, 503} { // more failures than the minute's cap of 2
+		status = code
+		if _, _, err := ask(); err == nil || errors.Is(err, ErrRejected) || errors.Is(err, ErrBudget) {
+			t.Fatalf("HTTP %d: %v", code, err)
+		}
+	}
+	if after, _, _ := st.WatchUsage(ctx, "bot", day); after != calls {
+		t.Fatalf("failed calls counted: %d → %d", calls, after)
+	}
+	for _, code := range []int{400, 413, 422} {
+		status = code
+		if _, _, err := ask(); !errors.Is(err, ErrRejected) {
+			t.Fatalf("HTTP %d not refused for good: %v", code, err)
+		}
 	}
 }

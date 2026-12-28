@@ -28,8 +28,6 @@ type Budget struct {
 	CallsPerMinute int     `json:"calls_per_minute,omitempty"`
 	CallsPerDay    int     `json:"calls_per_day,omitempty"`
 	USDPerDay      float64 `json:"usd_per_day,omitempty"`
-	// USDPerMonth caps the calendar month (UTC); zero: no monthly cap.
-	USDPerMonth float64 `json:"usd_per_month,omitempty"`
 }
 
 // DefaultBudget applies to a subscriber the administrator gave none.
@@ -124,6 +122,14 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 		cfg.Now = time.Now
 	}
 	b := &Broker{cfg: cfg, minute: map[string][]time.Time{}}
+	if cfg.Store != nil {
+		// Calls used to count a flat $0.002; today's rows from then are
+		// counted again at the estimate, once, so they do not spend the
+		// daily dollars on the day this starts.
+		if err := cfg.Store.RecostWatchUsageOnce(context.Background(), b.day(), cfg.CostPerCall); err != nil {
+			return nil, fmt.Errorf("watch usage: %w", err)
+		}
+	}
 	if cfg.JevKeyFile != "" {
 		raw, err := os.ReadFile(cfg.JevKeyFile)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -203,26 +209,21 @@ func (b *Broker) take(ctx context.Context, sub string) error {
 	if cost+b.cfg.CostPerCall > bud.USDPerDay+1e-9 {
 		return fmt.Errorf("%w: $%.3f today (cap $%.2f)", ErrBudget, cost, bud.USDPerDay)
 	}
-	if bud.USDPerMonth > 0 {
-		month, err := b.cfg.Store.WatchCostSince(ctx, sub, b.day()[:8]+"01")
-		if err != nil {
-			return err
-		}
-		if month+b.cfg.CostPerCall > bud.USDPerMonth+1e-9 {
-			return fmt.Errorf("%w: $%.3f this month (cap $%.2f)", ErrBudget, month, bud.USDPerMonth)
-		}
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.recent(sub)) >= bud.CallsPerMinute {
-		return fmt.Errorf("%w: %d calls in the last minute (cap %d)", ErrBudget, bud.CallsPerMinute, bud.CallsPerMinute)
+		return fmt.Errorf("%w: %w: %d calls in the last minute (cap %d)", ErrBudget, ErrMinuteCap, bud.CallsPerMinute, bud.CallsPerMinute)
 	}
 	b.minute[sub] = append(b.minute[sub], b.cfg.Now())
 	return nil
 }
 
-// ErrRejected is the judge refusing the request itself (an HTTP 4xx other
-// than a timeout or a rate limit): asking again will not help.
+// ErrMinuteCap is the per-minute part of ErrBudget: it passes by itself.
+var ErrMinuteCap = errors.New("per-minute cap")
+
+// ErrRejected is the judge refusing the request itself as malformed or too
+// large (HTTP 400, 413 or 422): asking the same again will not help. Every
+// other failure (the key, the account, a rate limit, the server) may pass.
 var ErrRejected = errors.New("the judge rejected the request")
 
 // DefaultUSDPerMTok is Jev's price per million input tokens, and
@@ -232,6 +233,15 @@ const (
 	DefaultUSDPerMTok  = 0.042
 	DefaultCostPerCall = 0.00005
 )
+
+// untake gives back the minute slot take reserved, for a call that failed.
+func (b *Broker) untake(sub string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ts := b.minute[sub]; len(ts) > 0 {
+		b.minute[sub] = ts[:len(ts)-1]
+	}
+}
 
 // Judge implements Judge: it checks the budget, builds the recipe's context
 // within the subscriber's scope, and asks Jev.
@@ -280,11 +290,13 @@ func (b *Broker) Ask(ctx context.Context, sub, model string, r Recipe, view map[
 		model = b.cfg.JevModel
 	}
 	answers, tokens, err := b.ask(ctx, model, state, qs)
+	if err != nil && tokens == 0 {
+		b.untake(sub) // nothing was billed: a failed call does not use the caps
+		return nil, 0, err
+	}
 	cost := b.cfg.CostPerCall
 	if tokens > 0 {
 		cost = float64(tokens) * b.cfg.USDPerMTok / 1e6
-	} else if err != nil {
-		cost = 0 // no answer, nothing billed
 	}
 	if _, _, uerr := b.cfg.Store.AddWatchUsage(ctx, sub, b.day(), 1, cost); uerr != nil && err == nil {
 		err = uerr
@@ -454,7 +466,8 @@ func (b *Broker) ask(ctx context.Context, model string, state map[string]any, qs
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
 		err := fmt.Errorf("jev: HTTP %d %s", res.StatusCode, clip(strings.ReplaceAll(string(data), b.key, "…"), 160))
-		if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
+		switch res.StatusCode {
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
 			err = fmt.Errorf("%w: %v", ErrRejected, err)
 		}
 		return nil, 0, err

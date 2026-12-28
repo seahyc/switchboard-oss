@@ -22,10 +22,12 @@ import (
 // recorded already, the owner, the calendar and the thresholds. What needs
 // reading, in any language, is the decision model's (the watch broker's Jev,
 // under the configured subscriber's budget): whether the message promises
-// something, which sentences hold the promises, when each is due, and later
-// whether a message delivered, moved or dropped it. The model only chooses
-// among typed answers; it never writes the record. A message the model could
-// not be asked about stays where it is and is read again next round.
+// something and in which sentences, when it is due, and later whether a
+// message delivered, moved or dropped it. The model only chooses among typed
+// answers; it never writes the record. One message is one promise at most.
+// A message the model could not be asked about stays where it is and is read
+// again, after a pause that grows while the judge keeps failing; what it
+// answered already is kept, so a message makes progress call by call.
 
 // PromiseFind configures it. Account empty: off.
 type PromiseFind struct {
@@ -35,6 +37,9 @@ type PromiseFind struct {
 	Subscriber string
 	// Zone is where "tomorrow" and "6:30pm" are meant.
 	Zone *time.Location
+	// AlertTarget is woken (kind switchboard.alert) when the judge keeps
+	// failing or a budget stops it, for AlertOwner; empty: no alerts.
+	AlertTarget, AlertOwner string
 }
 
 const (
@@ -43,13 +48,12 @@ const (
 	// session's own record of it (its post) is there first.
 	promiseSettle = time.Minute
 	// Thresholds, chosen on a labelled set of the bot's past messages (see the
-	// pull request that set them). A message is a promise at promiseYes; between
-	// promiseMaybe and promiseYes its sentences decide: it is one only if a
-	// sentence reaches sentenceYes. A due time whose choices are less sure than
-	// dueSure is assumed. A later message ends or moves a promise at settledYes:
+	// pull request that set them). Below promiseMaybe a message is not a
+	// promise. Otherwise its sentences decide: it is one if a sentence promises
+	// without waiting for the addressee (P × (1 − Waits) at sentenceYes). A due
+	// time whose day is less sure than dueSure is assumed. A later message ends or moves a promise at settledYes:
 	// a wrong settle hides a promise, so settling is strict, and the timer still
 	// fires for anything left open.
-	promiseYes   = 0.9
 	promiseMaybe = 0.4
 	sentenceYes  = 0.5
 	dueSure      = 0.5
@@ -79,13 +83,16 @@ var dueQuestions = map[string]watch.Question{
 	"day": {Instructions: "By when does the sender promise the thing in `event.subject`, as stated in `event.text`? Pick the day.",
 		Options: map[string]string{
 			"none":     "No day, date or deadline is stated for it",
-			"minutes":  "Within minutes or a few hours from now: in 20 minutes, a few mins, for the next half hour, right after this",
+			"minutes":  "Within minutes: in 20 minutes, a few mins, for the next half hour, right after this",
+			"hours":    "Within a few hours, no time given: shortly, soon, in a bit, in a couple of hours, later on",
 			"today":    "Later today: this afternoon, this evening, tonight, by end of day",
 			"tomorrow": "Tomorrow", "day_after": "The day after tomorrow",
 			"monday": "On or by Monday", "tuesday": "On or by Tuesday", "wednesday": "On or by Wednesday", "thursday": "On or by Thursday",
 			"friday": "On or by Friday", "saturday": "On or by Saturday", "sunday": "On or by Sunday",
 			"this_week": "By the end of this week, no day given",
 			"next_week": "Next week, no day given",
+			"weeks":     "In two or more weeks, no day given: in two weeks, in a couple of weeks, within a month",
+			"end_month": "By the end of this month",
 			"date":      "A calendar date, such as 31 Dec or 2 January",
 		}},
 	"time": {Instructions: "At what time of day does the sender promise the thing in `event.subject`, as stated in `event.text`?",
@@ -100,6 +107,8 @@ var dueQuestions = map[string]watch.Question{
 		}},
 	"hour":   {Instructions: "If an exact clock time is stated for the thing in `event.subject`, which hour is it, on a 24-hour clock?", Options: numbered(0, 23, "%02d:00")},
 	"minute": {Instructions: "If an exact clock time is stated for the thing in `event.subject`, which minute past the hour is it?", Options: numbered(0, 55, ":%02d", 5)},
+	"weeks": {Instructions: "If the thing in `event.subject` is promised in some weeks from now, in how many?",
+		Options: map[string]string{"2": "about two weeks", "3": "about three weeks", "4": "about a month"}},
 	"within": {Instructions: "If the thing in `event.subject` is promised within minutes or hours from now, within how long?",
 		Options: map[string]string{"5": "about 5 minutes", "10": "about 10 minutes", "15": "about 15 minutes", "20": "about 20 minutes",
 			"30": "about half an hour", "45": "about 45 minutes", "60": "about an hour", "120": "about 2 hours", "180": "about 3 hours",
@@ -156,6 +165,20 @@ func (d *Daemon) asker() promiseAsker {
 
 func (d *Daemon) ask(ctx context.Context, cfg PromiseFind, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, error) {
 	a, _, err := d.asker()(ctx, cfg.Subscriber, "", watch.Recipe{}, view, qs)
+	d.promiseHealth.judged(ctx, d, cfg, err, time.Now())
+	return a, err
+}
+
+// askKept asks, unless the same call for the same message was answered on an
+// earlier try: a message that needs several calls keeps what it got.
+func (d *Daemon) askKept(ctx context.Context, cfg PromiseFind, msg, call string, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, error) {
+	if a, ok := d.promiseHealth.kept(msg, call); ok {
+		return a, nil
+	}
+	a, err := d.ask(ctx, cfg, view, qs)
+	if err == nil {
+		d.promiseHealth.keep(msg, call, a)
+	}
 	return a, err
 }
 
@@ -170,7 +193,7 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 		cfg.Zone = time.UTC
 	}
 	// The cursor is kept, so what came in while the daemon was down is read
-	// after a restart; the first start reads from now.
+	// after a restart; the first start reads from now, and keeps that.
 	cursor, err := d.promiseCursor(ctx, cfg.Account)
 	if err != nil {
 		d.log.Warn("promises: off", "err", err)
@@ -183,6 +206,9 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+		if d.promiseHealth.waiting(time.Now()) {
+			continue // the judge failed: wait before asking again
 		}
 		next, err := d.findPromises(ctx, cfg, cursor, time.Now())
 		if err != nil && ctx.Err() == nil {
@@ -208,7 +234,11 @@ func (d *Daemon) promiseCursor(ctx context.Context, account string) (int64, erro
 	if v != "" {
 		return strconv.ParseInt(v, 10, 64)
 	}
-	return d.store.MessageSeq(ctx)
+	seq, err := d.store.MessageSeq(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return seq, d.store.SetMeta(ctx, promiseCursorKey+account, strconv.FormatInt(seq, 10))
 }
 
 // findPromises reads each text the account sent that reached the archive
@@ -232,6 +262,7 @@ func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64
 		if err != nil || !done {
 			return cursor, err
 		}
+		d.promiseHealth.forget(m.ID)
 		cursor = seqs[i]
 	}
 	return cursor, nil
@@ -256,7 +287,7 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 	if skip, err := d.skipPromise(ctx, m); err != nil || skip {
 		return err == nil, err
 	}
-	found, err := d.readPromises(ctx, cfg, m)
+	found, err := d.readPromise(ctx, cfg, m)
 	if errors.Is(err, watch.ErrRejected) {
 		d.log.Error("promises: the judge refuses this message, passing it", "message", m.ID, "err", err)
 		return true, nil
@@ -265,7 +296,7 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 		d.log.Info("promises: not read, will try again", "message", m.ID, "err", err)
 		return false, nil
 	}
-	if len(found) == 0 {
+	if found == nil {
 		return true, nil
 	}
 	owner := store.Promise{Account: cfg.Account, ChatID: m.ChatID, RootID: firstOf(m.ReplyTo, m.ID), MessageID: m.ID}
@@ -278,80 +309,73 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 	} else {
 		return true, nil
 	}
-	for _, f := range found {
-		p := owner
-		p.What, p.DueAssumed = f.What, f.Assumed
-		got, err := d.store.AddPromise(ctx, p, f.Due, time.Now())
-		if err != nil {
-			return false, err
-		}
-		d.log.Info("promise: found", "promise", got.ID, "message", m.ID, "session", got.Session, "due", got.Due, "assumed", f.Assumed)
+	owner.What, owner.DueAssumed = found.What, found.Assumed
+	got, err := d.store.AddPromise(ctx, owner, found.Due, time.Now())
+	if err != nil {
+		return false, err
 	}
+	d.log.Info("promise: found", "promise", got.ID, "message", m.ID, "session", got.Session, "due", got.Due, "assumed", found.Assumed)
 	return true, nil
 }
 
-// foundPromise is one promise read from a message.
+// foundPromise is the promise read from a message.
 type foundPromise struct {
 	What    string
 	Due     time.Time
 	Assumed bool
 }
 
-// readPromises asks the judge what m promises: first whether it promises
-// anything, then, for a yes or a maybe, which of its sentences do and when
-// each is due. Every answer is needed; an error means read it again later.
-func (d *Daemon) readPromises(ctx context.Context, cfg PromiseFind, m event.Message) ([]foundPromise, error) {
+// sentenceScore is the judge on one sentence: does it promise (P), and does
+// that wait for the addressee (Waits).
+type sentenceScore struct{ P, Waits float64 }
+
+func (s sentenceScore) score() float64 { return s.P * (1 - s.Waits) }
+
+// readPromise asks the judge what m promises: whether it may promise anything,
+// then which of its sentences do, and when that is due.
+// nil: no promise. An error means read it again later.
+func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Message) (*foundPromise, error) {
 	text := clipText(strings.TrimSpace(m.Text), 4000)
 	view := map[string]any{"source": m.Platform, "kind": "message", "text": text, "chat_type": m.ChatType}
-	a, err := d.ask(ctx, cfg, view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
+	a, err := d.askKept(ctx, cfg, m.ID, "promise", view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
 	if err != nil {
 		return nil, err
 	}
-	p := a["promise"].P
-	if p < promiseMaybe {
+	if a["promise"].P < promiseMaybe {
 		return nil, nil
 	}
 	sentences := splitSentences(text)
-	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
+	scores, err := d.sentenceScores(ctx, cfg, m.ID, view, sentences)
 	if err != nil {
 		return nil, err
 	}
-	picked := pickSentences(p, scores)
-	var out []foundPromise
-	for _, i := range picked {
-		due, assumed, err := d.readDue(ctx, cfg, text, sentences[i], m.TS)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, foundPromise{What: clipText(sentences[i], 300), Due: due, Assumed: assumed})
+	what := promiseWhat(sentences, scores)
+	if what == "" {
+		return nil, nil
 	}
-	return out, nil
+	due, assumed, err := d.readDue(ctx, cfg, m.ID, text, what, m.TS)
+	if err != nil {
+		return nil, err
+	}
+	return &foundPromise{What: what, Due: due, Assumed: assumed}, nil
 }
 
-// pickSentences chooses the promising sentences: those at sentenceYes. A
-// message sure to promise (promiseYes) with none there has its likeliest one.
-func pickSentences(p float64, scores []float64) []int {
-	var out []int
-	best := 0
+// promiseWhat is what a message promises, in its own sentences: those that
+// promise without waiting for the addressee. "": none.
+func promiseWhat(sentences []string, scores []sentenceScore) string {
+	var picked []string
 	for i, s := range scores {
-		if s >= sentenceYes {
-			out = append(out, i)
-		}
-		if s > scores[best] {
-			best = i
+		if s.score() >= sentenceYes {
+			picked = append(picked, sentences[i])
 		}
 	}
-	if len(out) == 0 && p >= promiseYes && len(scores) > 0 {
-		out = []int{best}
-	}
-	return out
+	return clipText(strings.Join(picked, " "), 300)
 }
 
 // sentenceScores asks, for each sentence, whether it promises something and
-// whether that waits for the addressee; its score is the chance of a promise
-// that does not wait.
-func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, view map[string]any, sentences []string) ([]float64, error) {
-	scores := make([]float64, len(sentences))
+// whether that waits for the addressee.
+func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, msg string, view map[string]any, sentences []string) ([]sentenceScore, error) {
+	scores := make([]sentenceScore, len(sentences))
 	for start := 0; start < len(sentences); start += maxSentences {
 		qs := map[string]watch.Question{}
 		for i := start; i < min(start+maxSentences, len(sentences)); i++ {
@@ -359,12 +383,12 @@ func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, view map[s
 			qs["p"+strconv.Itoa(i)] = watch.Question{Instructions: sentenceQuestion + quoted, Criteria: promiseCriteria}
 			qs["w"+strconv.Itoa(i)] = watch.Question{Instructions: waitsQuestion + quoted, Criteria: waitsCriteria}
 		}
-		a, err := d.ask(ctx, cfg, view, qs)
+		a, err := d.askKept(ctx, cfg, msg, "sentences:"+strconv.Itoa(start), view, qs)
 		if err != nil {
 			return nil, err
 		}
 		for i := start; i < min(start+maxSentences, len(sentences)); i++ {
-			scores[i] = a["p"+strconv.Itoa(i)].P * (1 - a["w"+strconv.Itoa(i)].P)
+			scores[i] = sentenceScore{P: a["p"+strconv.Itoa(i)].P, Waits: a["w"+strconv.Itoa(i)].P}
 		}
 	}
 	return scores, nil
@@ -403,8 +427,8 @@ func splitSentences(text string) []string {
 // readDue asks when the promise in sentence is due, and works out the time in
 // cfg.Zone. With nothing stated, or answers that are not sure, it is the end of
 // the next working day, assumed.
-func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence string, sent time.Time) (time.Time, bool, error) {
-	a, err := d.dueAnswers(ctx, cfg, text, sentence)
+func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, msg, text, sentence string, sent time.Time) (time.Time, bool, error) {
+	a, err := d.askKept(ctx, cfg, msg, "due", map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -415,12 +439,12 @@ func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence st
 	return due, false, nil
 }
 
-func (d *Daemon) dueAnswers(ctx context.Context, cfg PromiseFind, text, sentence string) (map[string]watch.Answer, error) {
-	return d.ask(ctx, cfg, map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
-}
-
-// endOfDay is when a day ends for a promise: 6pm.
-const endOfDay = 18
+// endOfDay is when a day ends for a promise: 6pm. soon is "shortly" or "in a
+// bit" with no time given.
+const (
+	endOfDay = 18
+	soon     = 3 * time.Hour
+)
 
 var dayTimes = map[string]int{"morning": 9, "noon": 12, "afternoon": 15, "evening": endOfDay, "night": 21}
 
@@ -432,13 +456,17 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	if day == "minutes" {
+	switch day {
+	case "minutes", "hours":
 		n, ok := sure("within")
 		mins, err := strconv.Atoi(n)
-		if !ok || err != nil {
-			return time.Time{}, false
+		switch {
+		case ok && err == nil:
+			return now.Add(time.Duration(mins) * time.Minute), true
+		case day == "hours":
+			return now.Add(soon), true // "shortly": a few hours
 		}
-		return now.Add(time.Duration(mins) * time.Minute), true
+		return time.Time{}, false
 	}
 	// A sure day with an unsure time of day ends at endOfDay, as a day with
 	// no time does.
@@ -491,6 +519,15 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 			ahead = 7
 		}
 		due = at(now.AddDate(0, 0, ahead))
+	case "weeks":
+		n, ok := sure("weeks")
+		weeks, err := strconv.Atoi(n)
+		if !ok || err != nil {
+			return time.Time{}, false
+		}
+		due = at(now.AddDate(0, 0, 7*weeks))
+	case "end_month":
+		due = at(time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, now.Location()))
 	case "date":
 		dn, okd := sure("dom")
 		mn, okm := sure("month")
@@ -572,8 +609,16 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 				checked = seqs[i]
 				continue
 			}
-			if closed, err = d.settlePromise(ctx, cfg, p, m, now); err != nil {
-				break // read it again next round
+			closed, err = d.settlePromise(ctx, cfg, p, m, now)
+			if errors.Is(err, watch.ErrRejected) {
+				d.log.Error("promises: the judge refuses this pair, passing it", "promise", p.ID, "message", m.ID, "err", err)
+				closed, err = false, nil
+			}
+			if err != nil {
+				if checked != from {
+					_ = d.store.PromiseChecked(ctx, p.ID, checked)
+				}
+				return err // the judge failed: the round stops, and this message is read again
 			}
 			checked = seqs[i]
 			if closed {
@@ -609,7 +654,7 @@ func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Pro
 	case "dropped":
 		err = d.store.EndPromise(ctx, p.ID, store.PromiseDropped, reason, now)
 	case "moved":
-		due, assumed, derr := d.readDue(ctx, cfg, m.Text, p.What, m.TS)
+		due, assumed, derr := d.readDue(ctx, cfg, "", m.Text, p.What, m.TS)
 		if derr != nil {
 			return false, derr
 		}
