@@ -69,7 +69,7 @@ func TestPromiseWakesItsOwner(t *testing.T) {
 	}
 	// Moved: it wakes again at the new time, as if new.
 	later := due.Add(24 * time.Hour)
-	if err := d.store.MovePromise(ctx, p.ID, later, "Kamran asked for tomorrow", due.Add(3*time.Hour)); err != nil {
+	if err := d.store.MovePromise(ctx, p.ID, later, "they asked for tomorrow", due.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.wakePromises(ctx, later.Add(store.PromiseGrace)); err != nil {
