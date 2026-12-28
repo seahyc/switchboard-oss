@@ -29,7 +29,7 @@ import (
 //     the owner's account. On Lark the owner's tap on a button of that
 //     message counts the same when the button's value says approve in
 //     "decision": Lark reports who tapped, and only the owner's account is
-//     is_self; or
+//     is_self. Words typed in the card's text box make it no approval; or
 //   - an Ed25519 signature by one of Signers over
 //     "switchboard bot request\n<message id>\napprove\n<at>", with at (RFC 3339)
 //     no older than ProofWindow and at most a minute ahead: a signer outside
@@ -180,13 +180,18 @@ func (d *Daemon) ownerApproved(ctx context.Context, m event.Message, chat, reque
 }
 
 // tapApproves says whether a card tap's button value approves: a "decision"
-// that isApproval accepts.
+// that isApproval accepts, with nothing typed in the card's text box (words say
+// what should change, so they never approve).
 func tapApproves(m event.Message) bool {
 	for _, b := range m.UI.Buttons {
 		var action struct {
 			Value map[string]any `json:"value"`
+			Form  map[string]any `json:"form_value"`
 		}
 		if json.Unmarshal(b, &action) != nil {
+			continue
+		}
+		if words, _ := action.Form[connectors.BotInputKey].(string); strings.TrimSpace(words) != "" {
 			continue
 		}
 		if decision, ok := action.Value["decision"].(string); ok && isApproval(decision) {

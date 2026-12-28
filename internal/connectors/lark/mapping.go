@@ -273,9 +273,16 @@ func mapCardAction(ev *callback.CardActionTriggerEvent, selfOpenID string, now t
 		chatID = d.Context.OpenChatID
 	}
 
+	// Each tap is an event of its own: feedback on a card, then "send" on the
+	// same card. A redelivered event keeps its id.
+	tap := ""
+	if ev.EventV2Base != nil && ev.EventV2Base.Header != nil && ev.EventV2Base.Header.EventID != "" {
+		tap = ":" + ev.EventV2Base.Header.EventID
+	}
+
 	raw, _ := json.Marshal(d)
 	m := event.Message{
-		ID:        event.MakeID(event.PlatformLark, msgID+":action:"+by),
+		ID:        event.MakeID(event.PlatformLark, msgID+":action:"+by+tap),
 		Platform:  event.PlatformLark,
 		AccountID: event.PlatformLark + ":" + selfOpenID,
 		ChatID:    canonChatID(chatID),

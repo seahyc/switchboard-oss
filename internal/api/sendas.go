@@ -165,9 +165,13 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("at most %d buttons", maxBotButtons))
 			return
 		}
+		if err := checkBotInput(body.Input, len(body.Buttons)); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		sent, err := be.SendAs(ctx, account, connectors.BotSendRequest{
 			ChatID: body.ChatID, Text: body.Text, Plain: body.Plain, Card: body.Card, ReplyTo: body.ReplyTo, InThread: body.InThread, Key: body.Key,
-			AckFor: body.AckFor, Title: body.Title, Buttons: body.Buttons, By: principalOf(r).WakeTarget,
+			AckFor: body.AckFor, Title: body.Title, Buttons: body.Buttons, Input: body.Input, By: principalOf(r).WakeTarget,
 		})
 		if err != nil {
 			writeErr(w, botStatus(err), err)
@@ -188,8 +192,12 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("title at most %d bytes, at most %d buttons", maxBotTitle, maxBotButtons))
 			return
 		}
+		if err := checkBotInput(body.Input, len(body.Buttons)); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		if err := be.EditAs(ctx, account, connectors.BotEditRequest{
-			MessageID: body.MessageID, Text: body.Text, Title: body.Title, Buttons: body.Buttons,
+			MessageID: body.MessageID, Text: body.Text, Title: body.Title, Buttons: body.Buttons, Input: body.Input,
 		}); err != nil {
 			writeErr(w, botStatus(err), err)
 			return

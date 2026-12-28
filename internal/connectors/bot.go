@@ -188,6 +188,9 @@ type BotSendRequest struct {
 	// tapped, its text the button's Value as JSON. Editing the card (BotEdit)
 	// replaces them.
 	Buttons []BotButton
+	// Input, with Card, is a text box above the buttons. A tap on any of them
+	// then also reports what the person typed (see BotInput).
+	Input *BotInput
 	// ReplyTo is the canonical id of the message to reply to (optional).
 	ReplyTo string
 	// InThread posts the reply in the replied-to message's thread.
@@ -205,20 +208,38 @@ type BotSendRequest struct {
 }
 
 // BotButton is one button of a bot's card: its label, what a tap reports
-// (Value, a flat string map) and its look ("primary", "danger" or default).
+// (Value, a flat string map) and its look ("primary", "danger", "text" or default).
 type BotButton struct {
 	Text  string            `json:"text"`
 	Value map[string]string `json:"value"`
 	Style string            `json:"style,omitempty"`
 }
 
-// BotEditRequest replaces a card the bot sent: its text, header and buttons
+// BotInput is a text box on a bot's card. What was typed comes back with the
+// tap: the inbox item's text is the button's value with the words added under
+// BotInputKey. An approving button tapped while the box holds words is not the
+// owner's approval (docs/SELF_HOSTING.md): words say what should change.
+type BotInput struct {
+	Label       string `json:"label,omitempty"`
+	Placeholder string `json:"placeholder,omitempty"`
+	// Value is what the box holds at first, such as words that could not be used.
+	Value string `json:"value,omitempty"`
+}
+
+// BotInputKey is the key of the typed words in a card_action item's text.
+const BotInputKey = "input"
+
+// MaxBotInput bounds a BotInput's value, in characters: Lark's own limit.
+const MaxBotInput = 1000
+
+// BotEditRequest replaces a card the bot sent: its text, header, input and buttons
 // (none unless given). A line "---" in the text divides it.
 type BotEditRequest struct {
 	MessageID string
 	Text      string
 	Title     string
 	Buttons   []BotButton
+	Input     *BotInput
 }
 
 // MsgTypeCardAction is a bot inbox item's MsgType for a tap on a button of a

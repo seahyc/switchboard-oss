@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
@@ -344,6 +345,15 @@ func TestMapCardAction(t *testing.T) {
 	}
 	if action["name"] != "approve" {
 		t.Errorf("button name = %v", action["name"])
+	}
+	// Two taps on one card are two events; the same tap delivered twice is one.
+	tapped := func(eventID string) string {
+		ev.EventV2Base = &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: eventID}}
+		m, _ := mapCardAction(ev, selfOpen, testNow)
+		return m.ID
+	}
+	if a, b := tapped("e1"), tapped("e2"); a == b || a != tapped("e1") || a == m.ID {
+		t.Errorf("tap ids %q %q", a, b)
 	}
 }
 

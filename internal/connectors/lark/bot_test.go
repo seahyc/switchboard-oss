@@ -111,7 +111,7 @@ func TestCardContent(t *testing.T) {
 		Config   map[string]bool     `json:"config"`
 		Elements []map[string]string `json:"elements"`
 	}
-	if err := json.Unmarshal([]byte(cardContent("", "**Task 7**\n- [x] plan")), &card); err != nil {
+	if err := json.Unmarshal([]byte(cardContent("", "**Task 7**\n- [x] plan", nil)), &card); err != nil {
 		t.Fatal(err)
 	}
 	if !card.Config["update_multi"] || len(card.Elements) != 1 || card.Elements[0]["tag"] != "markdown" || card.Elements[0]["content"] != "**Task 7**\n- [x] plan" {
@@ -209,7 +209,7 @@ func TestCardContentWithButtons(t *testing.T) {
 			} `json:"actions"`
 		} `json:"elements"`
 	}
-	raw := cardContent("", "📥 request", connectors.BotButton{Text: "Approve", Value: map[string]string{"decision": "approve"}, Style: "primary"},
+	raw := cardContent("", "📥 request", nil, connectors.BotButton{Text: "Approve", Value: map[string]string{"decision": "approve"}, Style: "primary"},
 		connectors.BotButton{Text: "Reject", Value: map[string]string{"decision": "reject"}, Style: "danger"},
 		connectors.BotButton{Text: "Odd", Style: "weird"})
 	if err := json.Unmarshal([]byte(raw), &card); err != nil {
@@ -232,7 +232,7 @@ func TestCardContentHeaderAndDividers(t *testing.T) {
 		} `json:"header"`
 		Elements []struct{ Tag, Content string } `json:"elements"`
 	}
-	if err := json.Unmarshal([]byte(cardContent("Ann asks", "one\n\n---\n\ntwo")), &card); err != nil {
+	if err := json.Unmarshal([]byte(cardContent("Ann asks", "one\n\n---\n\ntwo", nil)), &card); err != nil {
 		t.Fatal(err)
 	}
 	if card.Header == nil || card.Header.Title["content"] != "Ann asks" {
@@ -268,5 +268,44 @@ func TestBotThreadIsInTheItemJSON(t *testing.T) {
 	b, _ = json.Marshal(connectors.BotInboxItem{ID: "lark:om_1"})
 	if strings.Contains(string(b), "bot_thread") {
 		t.Fatalf("absent when false: %s", b)
+	}
+}
+
+func TestCardInput(t *testing.T) {
+	type element struct {
+		Tag, Name  string
+		ActionType string            `json:"action_type"`
+		Default    string            `json:"default_value"`
+		Label      map[string]string `json:"label"`
+		Value      map[string]string `json:"value"`
+		Elements   []element         `json:"elements"`
+		Columns    []element         `json:"columns"`
+	}
+	var card struct {
+		Elements []element `json:"elements"`
+	}
+	raw := cardContent("", "I'd reply", &connectors.BotInput{Label: "Feedback", Value: "shorter"},
+		connectors.BotButton{Text: "Send message", Value: map[string]string{"decision": "approve"}, Style: "primary"},
+		connectors.BotButton{Text: "Share feedback", Value: map[string]string{"decision": "feedback"}})
+	if err := json.Unmarshal([]byte(raw), &card); err != nil {
+		t.Fatal(err)
+	}
+	if len(card.Elements) != 3 || card.Elements[2].Tag != "form" || len(card.Elements[2].Elements) != 2 {
+		t.Fatalf("card=%s", raw)
+	}
+	box, row := card.Elements[2].Elements[0], card.Elements[2].Elements[1]
+	if box.Tag != "input" || box.Name != connectors.BotInputKey || box.Default != "shorter" || box.Label["content"] != "Feedback" {
+		t.Fatalf("box=%+v", box)
+	}
+	names := map[string]bool{}
+	for _, c := range row.Columns {
+		b := c.Elements[0]
+		if b.ActionType != "form_submit" || b.Value["decision"] == "" || names[b.Name] {
+			t.Fatalf("button=%+v", b)
+		}
+		names[b.Name] = true
+	}
+	if len(names) != 2 {
+		t.Fatalf("row=%+v", row)
 	}
 }
