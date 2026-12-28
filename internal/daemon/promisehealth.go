@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -16,45 +15,47 @@ import (
 // themselves"), taken per round. A round in which a call failed pauses the
 // finder for judgePause; a round with no failure (even one with no calls)
 // clears it, and one stopped only by the per-minute cap changes nothing. A
-// refused request (HTTP 400, 413 or 422) is the request's fault only if some
-// call was answered within judgeAnsweredWithin; otherwise it is a failure, as
-// when every request is refused. When rounds have failed for 15 minutes, or
-// at once for a daily budget cap or refusals with nothing answered, the alert
-// target is woken, again every 6 hours while it lasts, and once more when a
-// round passes. An open alert is kept in the store, so a restart still sends
-// that.
+// refused request (HTTP 400, 413 or 422) is that request's own fault if a
+// fixed test question is answered (see refusedAlone); if that is refused too,
+// every request is: a failure. When rounds have failed for 15 minutes, or at
+// once for a daily budget cap or every request refused, the alert target is
+// woken, again every 6 hours while it lasts, and once more when a round
+// passes. An open alert is kept in the store, so a restart still sends that.
 
 const (
-	judgePause          = 2 * time.Minute
-	judgeAnsweredWithin = 5 * time.Minute
-	judgeAlertAfter     = 15 * time.Minute
-	judgeAlertEvery     = 6 * time.Hour
-	// stuckAfter is how long one message is read again, in rounds that each
-	// answered other calls, before it is skipped.
-	stuckAfter = 6 * time.Hour
-	// AlertWakeKind marks the wake that says the promise finder is stopped.
+	judgePause      = 2 * time.Minute
+	judgeAlertAfter = 15 * time.Minute
+	judgeAlertEvery = 6 * time.Hour
+	// probeEvery is how long an answered test question counts.
+	probeEvery = 5 * time.Minute
+	// sentenceTries is how many times the sentence call of a message that may
+	// promise fails before the message is recorded whole.
+	sentenceTries = 3
+	// AlertWakeKind marks the wake that says the promise finder is stopped,
+	// or passed a message.
 	AlertWakeKind   = "switchboard.alert"
 	promiseAlertKey = "promise_alert:"
 )
 
+// errAllRefused: the test question is refused too.
+var errAllRefused = errors.New("every request is refused, even a fixed test question: check -jev-model or the request")
+
 type promiseHealth struct {
 	mu sync.Mutex
-	// This round: its first failure, whether a call was answered, and
-	// whether the per-minute cap stopped one.
-	failed        error
-	roundAnswered bool
-	capped        bool
+	// This round: its first failure, and whether the per-minute cap stopped a
+	// call.
+	failed error
+	capped bool
 	// Across rounds.
-	answered   time.Time
-	until      time.Time
-	since      time.Time // when rounds began failing (zero: they pass)
-	reason     string
-	alerted    time.Time
-	n          int
-	stuck      string // the message read again and again, since stuckSince
-	stuckSince time.Time
-	skipped    []string
-	loaded     bool
+	until   time.Time
+	since   time.Time // when rounds began failing (zero: they pass)
+	reason  string
+	alerted time.Time
+	n       int
+	loaded  bool
+	probed  time.Time // when the test question was last answered
+	tryMsg  string    // the message whose sentence call failed tries times
+	tries   int
 }
 
 // waiting reports whether the finder pauses after a failed round.
@@ -64,56 +65,29 @@ func (h *promiseHealth) waiting(now time.Time) bool {
 	return now.Before(h.until)
 }
 
-// mayPass: a call was answered lately, so a refused request is the request's
-// own fault and its message (or settle pair) may be passed.
-func (h *promiseHealth) mayPass(now time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.passable(now)
-}
-
-func (h *promiseHealth) passable(now time.Time) bool {
-	return !h.answered.IsZero() && now.Sub(h.answered) < judgeAnsweredWithin
-}
-
-// judged records how one call went.
+// judged records how one call went. A refusal is neither: refusedAlone
+// decides what it means.
 func (h *promiseHealth) judged(err error, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch {
-	case err == nil:
-		h.answered, h.roundAnswered = now, true
+	case err == nil, errors.Is(err, watch.ErrRejected) && !errors.Is(err, errAllRefused):
 	case errors.Is(err, watch.ErrMinuteCap):
 		h.capped = true
-	case errors.Is(err, watch.ErrRejected) && h.passable(now):
 	case h.failed == nil:
 		h.failed = err
 	}
 }
 
-// notRead records that msg could not be read this round, and answers whether
-// to skip it: it has been read again for stuckAfter.
-func (h *promiseHealth) notRead(msg string, now time.Time) bool {
+// tried counts a failed sentence call for msg and answers how many in a row.
+func (h *promiseHealth) tried(msg string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.stuck != msg {
-		h.stuck, h.stuckSince = msg, now
-		return false
+	if h.tryMsg != msg {
+		h.tryMsg, h.tries = msg, 0
 	}
-	if now.Sub(h.stuckSince) < stuckAfter {
-		return false
-	}
-	h.skipped, h.stuck = append(h.skipped, msg), ""
-	return true
-}
-
-// read records that msg was dealt with.
-func (h *promiseHealth) read(msg string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stuck == msg {
-		h.stuck = ""
-	}
+	h.tries++
+	return h.tries
 }
 
 // openAlert is an alert not yet cleared, as kept in the store.
@@ -134,11 +108,8 @@ func (h *promiseHealth) roundDone(ctx context.Context, d *Daemon, cfg PromiseFin
 			h.since, h.n, h.alerted, h.reason = open.Since, open.N, now, "stopped before a restart"
 		}
 	}
-	failed, answered, capped := h.failed, h.roundAnswered, h.capped
-	h.failed, h.roundAnswered, h.capped = nil, false, false
-	if !answered {
-		h.stuckSince = now // the stuck clock runs only while other calls are answered
-	}
+	failed, capped := h.failed, h.capped
+	h.failed, h.capped = nil, false
 	switch {
 	case failed == nil && capped:
 		return // the minute's cap only delays
@@ -149,21 +120,17 @@ func (h *promiseHealth) roundDone(ctx context.Context, d *Daemon, cfg PromiseFin
 				d.log.Warn("promises: alert state not kept", "err", err)
 			}
 		}
-		h.until, h.since, h.reason, h.alerted, h.skipped = time.Time{}, time.Time{}, "", time.Time{}, nil
+		h.until, h.since, h.reason, h.alerted = time.Time{}, time.Time{}, "", time.Time{}
 		return
 	}
 	h.until, h.reason = now.Add(judgePause), failed.Error()
-	if errors.Is(failed, watch.ErrRejected) {
-		h.reason = "every request is refused, with nothing answered for " + judgeAnsweredWithin.String() +
-			": check -jev-model or the request (" + failed.Error() + ")"
-	}
 	if h.since.IsZero() {
 		h.since = now
 	}
 	d.log.Info("promises: the judge failed, waiting", "for", judgePause, "err", h.reason)
 	// Refusals and a daily cap alert at once; other failures once they have
 	// lasted judgeAlertAfter.
-	atOnce := errors.Is(failed, watch.ErrRejected) || errors.Is(failed, watch.ErrBudget)
+	atOnce := errors.Is(failed, errAllRefused) || errors.Is(failed, watch.ErrBudget)
 	if (atOnce || now.Sub(h.since) >= judgeAlertAfter) && (h.alerted.IsZero() || now.Sub(h.alerted) >= judgeAlertEvery) {
 		h.alert(ctx, d, cfg, now, false)
 		h.alerted = now
@@ -184,21 +151,59 @@ func (h *promiseHealth) alert(ctx context.Context, d *Daemon, cfg PromiseFind, n
 	id := fmt.Sprintf("promise-alert-%d-%d", h.since.Unix(), h.n)
 	text := fmt.Sprintf("Switchboard's promise finder for %s has been stopped since %s: %s. Nothing is dropped: "+
 		"the messages wait and are read when the judge answers again.", cfg.Account, since, h.reason)
-	if h.stuck != "" {
-		text += fmt.Sprintf(" The message %s has been read again since %s; it is skipped after %s of rounds that answer other calls.",
-			h.stuck, h.stuckSince.UTC().Format(time.RFC3339), stuckAfter)
-	}
 	if recovered {
 		id = fmt.Sprintf("promise-alert-%d-ok", h.since.Unix())
 		text = fmt.Sprintf("Switchboard's promise finder for %s is reading again; it was stopped from %s until %s. "+
 			"The messages that waited are being read now.", cfg.Account, since, now.UTC().Format(time.RFC3339))
 	}
-	if len(h.skipped) > 0 {
-		text += " Skipped after " + stuckAfter.String() + " of failures: " + strings.Join(h.skipped, ", ") + "."
-	}
 	body, _ := json.Marshal(map[string]any{"id": id, "kind": AlertWakeKind, "source": "promises", "owner": cfg.AlertOwner,
-		"text": text, "since": since, "reason": h.reason, "recovered": recovered, "skipped": h.skipped})
+		"text": text, "since": since, "reason": h.reason, "recovered": recovered})
 	if _, err := d.store.AppendWake(ctx, cfg.AlertTarget, id, "switchboard", body, now); err != nil {
 		d.log.Warn("promises: alert not sent", "err", err)
+	}
+}
+
+// probeQuestion is the fixed test question: any working judge answers it.
+var probeQuestion = map[string]watch.Question{"probe": {Instructions: "Is this text a greeting?",
+	Criteria: &watch.Criteria{True: "A greeting such as hello", False: "Anything else"}}}
+
+// refusedAlone answers whether a refused request was refused for its own
+// sake: the test question is answered (or was, within probeEvery). If it is
+// refused too, every request is, and that is recorded as the round's failure.
+func (d *Daemon) refusedAlone(ctx context.Context, cfg PromiseFind) bool {
+	h := &d.promiseHealth
+	h.mu.Lock()
+	fresh := time.Since(h.probed) < probeEvery
+	h.mu.Unlock()
+	if fresh {
+		return true
+	}
+	_, _, err := d.asker()(ctx, cfg.Subscriber, "", watch.Recipe{}, map[string]any{"text": "hello"}, probeQuestion)
+	if errors.Is(err, watch.ErrRejected) {
+		err = fmt.Errorf("%w (%w)", errAllRefused, err)
+	}
+	h.judged(err, time.Now())
+	if err != nil {
+		return false
+	}
+	h.mu.Lock()
+	h.probed = time.Now()
+	h.mu.Unlock()
+	return true
+}
+
+// promiseNotice tells the alert target that the finder passed a message or
+// settle pair, or recorded a message whole, and why: once per key.
+func (d *Daemon) promiseNotice(ctx context.Context, cfg PromiseFind, key, msg, did, why string) {
+	d.log.Error("promises: "+did, "message", msg, "why", why)
+	if cfg.AlertTarget == "" {
+		return
+	}
+	id := "promise-notice-" + wakeSafe(key)
+	text := fmt.Sprintf("Switchboard's promise finder for %s %s: message %s, because %s.", cfg.Account, did, msg, why)
+	body, _ := json.Marshal(map[string]any{"id": id, "kind": AlertWakeKind, "source": "promises", "owner": cfg.AlertOwner,
+		"text": text, "message": msg})
+	if _, err := d.store.AppendWake(ctx, cfg.AlertTarget, id, "switchboard", body, time.Now()); err != nil {
+		d.log.Warn("promises: notice not sent", "err", err)
 	}
 }

@@ -133,24 +133,24 @@ from its first question, in a later round. A round (every 30 seconds) in which
 any call failed pauses the finder for two minutes; a round with no failure,
 even one with no calls, clears it, and a round stopped only by the per-minute
 cap changes nothing. A failed call is not counted against the subscriber's
-daily caps. A request the model refuses as malformed or too large (HTTP 400,
-413 or 422) is that request's own fault only if some other call was answered
-in the last five minutes: then the message, or the settle pair, is passed with
-an error in the log. Otherwise every request is being refused (a wrong
-`-jev-model`, say) and the message is kept. A message that may promise (0.4)
-is never passed: if its sentences are refused, it is recorded with its last
-sentences as what it promises, due at the default; a refused due time is the
-default too. One message that cannot be read for 6 hours of rounds that each
-answered other calls is skipped, with an error in the log, and named in the
-alert. The finder's place in the archive is kept from its first start and
+daily caps. When the model refuses a request as malformed or too large (HTTP
+400, 413 or 422), Switchboard asks it a fixed test question (an answer counts
+for five minutes). Answered, the refusal is that request's own: the message,
+or the settle pair, is passed, or, if the message may promise (0.4), it is
+recorded with its last sentences as what it promises, due at the default; a
+refused due time is the default too. The alert target is told of each message
+passed or recorded whole (`kind: "switchboard.alert"`, id
+`promise-notice-…`). If the test question is refused too, every request is (a
+wrong `-jev-model`, say): the message is kept and the alert comes at once. A
+message that may promise whose sentence call fails three times is recorded
+whole the same way. The finder's place in the archive is kept from its first start and
 across restarts.
 
 With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
 "switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
 "promises"`) when rounds have failed for 15 minutes, or at once when a daily
-budget cap stops the model or it refuses requests with nothing answered. The
-wake's `text` says what stopped it, since when, that nothing is dropped, and
-any message skipped. It comes again every 6 hours while that lasts, and once
+budget cap stops the model or it refuses even the test question. The
+wake's `text` says what stopped it, since when, and that nothing is dropped. It comes again every 6 hours while that lasts, and once
 more (`recovered: true`) after the first round with no failure. An alert not
 yet cleared is kept in the store, so the recovery comes even after a restart.
 

@@ -26,8 +26,8 @@ import (
 // message delivered, moved or dropped it. The model only chooses among typed
 // answers; it never writes the record. One message is one promise at most.
 // A message the model could not be asked about stays where it is and is read
-// again, after a pause that grows while the judge keeps failing; what it
-// answered already is kept, so a message makes progress call by call.
+// again from its first question after a pause (promisehealth.go). One the
+// model refuses on its own is passed, or, if it may promise, recorded whole.
 
 // PromiseFind configures it. Account empty: off.
 type PromiseFind struct {
@@ -237,9 +237,7 @@ func (d *Daemon) promiseCursor(ctx context.Context, account string) (int64, erro
 // findPromises reads each text the account sent that reached the archive
 // after cursor, once it is promiseSettle old; it answers how far it got. It
 // stops at the first message it could not read (the judge was down or over
-// its budget), so that message is read again next round. Only a message read
-// again for stuckAfter while other calls were answered is skipped, and named
-// in the alert.
+// its budget), so that message is read again next round.
 func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64, now time.Time) (int64, error) {
 	senders, err := d.botSenderIDs(ctx, cfg.Account)
 	if err != nil {
@@ -254,16 +252,9 @@ func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64
 			break // its session's post may not be recorded yet
 		}
 		done, err := d.findPromise(ctx, cfg, m)
-		if err != nil {
+		if err != nil || !done {
 			return cursor, err
 		}
-		if !done && !d.promiseHealth.notRead(m.ID, now) {
-			return cursor, nil
-		}
-		if !done {
-			d.log.Error("promises: not read for hours while the judge answers other calls, skipping it", "message", m.ID)
-		}
-		d.promiseHealth.read(m.ID)
 		cursor = seqs[i]
 	}
 	return cursor, nil
@@ -289,10 +280,6 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 		return err == nil, err
 	}
 	found, err := d.readPromise(ctx, cfg, m)
-	if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
-		d.log.Error("promises: the judge refuses this message, passing it", "message", m.ID, "err", err)
-		return true, nil
-	}
 	if err != nil {
 		d.log.Info("promises: not read, will try again", "message", m.ID, "err", err)
 		return false, nil
@@ -334,11 +321,16 @@ func (s sentenceScore) score() float64 { return s.P * (1 - s.Waits) }
 
 // readPromise asks the judge what m promises: whether it may promise anything,
 // then which of its sentences do, and when that is due.
-// nil: no promise. An error means read it again later.
+// nil: no promise, or a message the judge refuses on its own (passed, with a
+// notice). An error means read it again later.
 func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Message) (*foundPromise, error) {
 	text := clipText(strings.TrimSpace(m.Text), 4000)
 	view := map[string]any{"source": m.Platform, "kind": "message", "text": text, "chat_type": m.ChatType}
 	a, err := d.ask(ctx, cfg, view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
+	if errors.Is(err, watch.ErrRejected) && d.refusedAlone(ctx, cfg) {
+		d.promiseNotice(ctx, cfg, m.ID, m.ID, "passed a message", "the judge refuses it ("+err.Error()+")")
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -348,15 +340,22 @@ func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 	sentences := splitSentences(text)
 	sentences = sentences[max(0, len(sentences)-maxSentences):]
 	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
-	if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
-		// It may promise, and the judge will not read it further: a promise
-		// not fully read is still one, recorded whole at the default.
-		d.log.Error("promises: the judge refuses this message's sentences, recording it whole", "message", m.ID, "err", err)
+	if err != nil {
+		// It may promise, and the judge will not read it further (it refuses
+		// the sentences, or fails on them sentenceTries times): a promise not
+		// fully read is still one, recorded whole at the default.
+		why := ""
+		switch {
+		case errors.Is(err, watch.ErrRejected) && d.refusedAlone(ctx, cfg):
+			why = "the judge refuses its sentences (" + err.Error() + ")"
+		case !errors.Is(err, watch.ErrRejected) && !errors.Is(err, watch.ErrBudget) && d.promiseHealth.tried(m.ID) >= sentenceTries:
+			why = fmt.Sprintf("the judge failed on its sentences %d times (%v)", sentenceTries, err)
+		default:
+			return nil, err
+		}
+		d.promiseNotice(ctx, cfg, m.ID, m.ID, "recorded a message whole, due at the default", why)
 		return &foundPromise{What: clipText(strings.Join(sentences[max(0, len(sentences)-3):], " "), 300),
 			Due: endOfNextWorkingDay(m.TS.In(cfg.Zone)), Assumed: true}, nil
-	}
-	if err != nil {
-		return nil, err
 	}
 	what := promiseWhat(sentences, scores)
 	if what == "" {
@@ -436,7 +435,7 @@ func splitSentences(text string) []string {
 // the next working day, assumed.
 func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence string, sent time.Time) (time.Time, bool, error) {
 	a, err := d.ask(ctx, cfg, map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
-	if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
+	if errors.Is(err, watch.ErrRejected) && d.refusedAlone(ctx, cfg) {
 		a, err = nil, nil // refused alone: as if nothing were stated
 	}
 	if err != nil {
@@ -624,8 +623,9 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 				continue
 			}
 			closed, err = d.settlePromise(ctx, cfg, p, m, now)
-			if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
-				d.log.Error("promises: the judge refuses this pair, passing it", "promise", p.ID, "message", m.ID, "err", err)
+			if errors.Is(err, watch.ErrRejected) && d.refusedAlone(ctx, cfg) {
+				d.promiseNotice(ctx, cfg, fmt.Sprintf("%d-%s", p.ID, m.ID), m.ID,
+					fmt.Sprintf("passed a later message for promise %d", p.ID), "the judge refuses the pair ("+err.Error()+")")
 				closed, err = false, nil
 			}
 			if err != nil {
