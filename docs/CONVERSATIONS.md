@@ -126,7 +126,9 @@ budget. The model only picks among typed answers; it never writes the record.
   unsure time ends at 6pm; "shortly" with no length is three hours, "in a few
   minutes" thirty minutes.
 - The owner is the session that recorded the post, else the account's runtime
-  (`-promise-fallback`).
+  (`-promise-fallback`). A message with neither is not asked.
+- "By the end of this week" is Friday; said at the weekend, the next working
+  day.
 
 A message stays unread until every question it needs has an answer. Any
 failure (a refusal, a timeout, a server error, no answer, a budget cap)
@@ -137,7 +139,9 @@ first start and across restarts.
 
 With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
 "switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
-"promises"`) when the oldest unread message is over an hour old. The wake's
+"promises"`) when the oldest unread message is over an hour old (counted from
+no earlier than the daemon's start, so a backlog after a restart waits its
+hour). The wake's
 `text` names the message, says why it is not read, and that nothing is
 dropped. It comes again every 6 hours while that lasts, and once more
 (`recovered: true`) when the message is read, also after a restart.
@@ -147,7 +151,9 @@ promising side's later messages are asked, the bot's or the account owner's:
 another person's post on the same subject is their own news. The model picks
 what the message does to the promise: delivers it, moves it, drops it, or none
 of these. Only a sure answer (0.8) is acted on; a pair with no answer is
-asked again next time, and its promise stays open, its timers running. Delivered ends the promise as
+asked again next time, and its promise stays open, its timers running. A
+stuck pair holds only its own promise, and a message that holds finding does
+not stop settling. Delivered ends the promise as
 `done` and dropped as `dropped`, with that message in the reason. Moved reads
 the new due time from that message and moves the promise; a move to no stated
 time leaves it as it was. In a thread, only the thread is read. Settling is

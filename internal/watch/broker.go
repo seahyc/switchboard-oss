@@ -204,19 +204,11 @@ func (b *Broker) take(ctx context.Context, sub string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.recent(sub)) >= bud.CallsPerMinute {
-		return fmt.Errorf("%w: %w: %d calls in the last minute (cap %d)", ErrBudget, ErrMinuteCap, bud.CallsPerMinute, bud.CallsPerMinute)
+		return fmt.Errorf("%w: %d calls in the last minute (cap %d)", ErrBudget, bud.CallsPerMinute, bud.CallsPerMinute)
 	}
 	b.minute[sub] = append(b.minute[sub], b.cfg.Now())
 	return nil
 }
-
-// ErrMinuteCap is the per-minute part of ErrBudget: it passes by itself.
-var ErrMinuteCap = errors.New("per-minute cap")
-
-// ErrRejected is the judge refusing the request itself as malformed or too
-// large (HTTP 400, 413 or 422): asking the same again will not help. Every
-// other failure (the key, the account, a rate limit, the server) may pass.
-var ErrRejected = errors.New("the judge rejected the request")
 
 // DefaultUSDPerMTok is Jev's price per million input tokens, and
 // DefaultCostPerCall a call of about 1,200 tokens: the estimate a call is
@@ -449,12 +441,7 @@ func (b *Broker) ask(ctx context.Context, model string, state map[string]any, qs
 	defer res.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
-		err := fmt.Errorf("jev: HTTP %d %s", res.StatusCode, clip(strings.ReplaceAll(string(data), b.key, "…"), 160))
-		switch res.StatusCode {
-		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-			err = fmt.Errorf("%w: %v", ErrRejected, err)
-		}
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("jev: HTTP %d %s", res.StatusCode, clip(strings.ReplaceAll(string(data), b.key, "…"), 160))
 	}
 	var out struct {
 		Answers map[string]struct {

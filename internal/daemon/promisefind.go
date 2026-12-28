@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -170,15 +171,12 @@ var waitsCriteria = &watch.Criteria{
 // promiseAsker asks the judge; tests replace it.
 type promiseAsker func(ctx context.Context, sub, model string, r watch.Recipe, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, float64, error)
 
-func (d *Daemon) asker() promiseAsker {
-	if d.promiseJudge != nil {
-		return d.promiseJudge
-	}
-	return d.watch.Broker().Ask
-}
-
 func (d *Daemon) ask(ctx context.Context, cfg PromiseFind, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, error) {
-	a, _, err := d.asker()(ctx, cfg.Subscriber, "", watch.Recipe{}, view, qs)
+	judge := d.promiseJudge
+	if judge == nil {
+		judge = d.watch.Broker().Ask
+	}
+	a, _, err := judge(ctx, cfg.Subscriber, "", watch.Recipe{}, view, qs)
 	return a, err
 }
 
@@ -202,6 +200,7 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 	t := time.NewTicker(promiseFindEvery)
 	defer t.Stop()
 	var retryAt time.Time
+	started := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -217,15 +216,16 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 					d.log.Warn("promises: cursor not kept", "err", err)
 				}
 			}
-			err := findErr
-			if err == nil {
-				err = d.settlePromises(ctx, cfg, now)
+			// A message that holds finding does not hold settling.
+			err := d.settlePromises(ctx, cfg, now)
+			if findErr != nil {
+				err = findErr
 			}
 			if err != nil && ctx.Err() == nil {
 				d.log.Warn("promises: will try again", "in", promiseRetry, "err", err)
 				retryAt = now.Add(promiseRetry)
 			}
-			d.promiseAlert(ctx, cfg, unread, findErr, now)
+			d.promiseAlert(ctx, cfg, unread, findErr, started, now)
 		}
 	}
 }
@@ -270,30 +270,21 @@ func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64
 	return cursor, nil, nil
 }
 
-// skipPromise is what is known without reading: nothing to read, a card (the
-// bot's status and approval cards), one of the request queue's own posts, or a
-// message read already.
-func (d *Daemon) skipPromise(ctx context.Context, m event.Message) (bool, error) {
-	if strings.TrimSpace(m.Text) == "" || m.Kind == event.KindCard {
-		return true, nil
-	}
-	if queue, err := d.store.IsBotRequestPost(ctx, m.ID); err != nil || queue {
-		return queue, err
-	}
-	return d.store.HasPromise(ctx, m.ID)
-}
-
 // findPromise reads m and records what it promises; an error leaves it
-// unread.
+// unread. Not asked: nothing to read, a card (the bot's status and approval
+// cards), one of the request queue's own posts, a message read already, or one
+// with no owner (no session's post and no fallback).
 func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Message) error {
-	if skip, err := d.skipPromise(ctx, m); err != nil || skip {
+	if strings.TrimSpace(m.Text) == "" || m.Kind == event.KindCard {
+		return nil
+	}
+	if skip, err := d.store.IsBotRequestPost(ctx, m.ID); err != nil || skip {
 		return err
 	}
-	found, err := d.readPromise(ctx, cfg, m)
-	if err != nil || found == nil {
+	if skip, err := d.store.HasPromise(ctx, m.ID); err != nil || skip {
 		return err
 	}
-	owner := store.Promise{Account: cfg.Account, ChatID: m.ChatID, RootID: firstOf(m.ReplyTo, m.ID), MessageID: m.ID}
+	owner := store.Promise{Account: cfg.Account, ChatID: m.ChatID, RootID: cmp.Or(m.ReplyTo, m.ID), MessageID: m.ID}
 	if post, ok, err := d.store.PostOf(ctx, m.ID); err != nil {
 		return err
 	} else if ok {
@@ -303,70 +294,37 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 	} else {
 		return nil
 	}
-	owner.What, owner.DueAssumed = found.What, found.Assumed
-	got, err := d.store.AddPromise(ctx, owner, found.Due, time.Now())
-	if err != nil {
-		return err
-	}
-	d.log.Info("promise: found", "promise", got.ID, "message", m.ID, "session", got.Session, "due", got.Due, "assumed", found.Assumed)
-	return nil
-}
-
-// foundPromise is the promise read from a message.
-type foundPromise struct {
-	What    string
-	Due     time.Time
-	Assumed bool
-}
-
-// sentenceScore is the judge on one sentence: does it promise (P), and does
-// that wait for the addressee (Waits).
-type sentenceScore struct{ P, Waits float64 }
-
-func (s sentenceScore) score() float64 { return s.P * (1 - s.Waits) }
-
-// readPromise asks the judge what m promises: whether it may promise anything,
-// then which of its sentences do, and when that is due.
-// nil: no promise. An error means read it again later.
-func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Message) (*foundPromise, error) {
+	// Whether it may promise anything, then which of its sentences do, and
+	// when that is due.
 	text := clipText(strings.TrimSpace(m.Text), 4000)
 	view := map[string]any{"source": m.Platform, "kind": "message", "text": text, "chat_type": m.ChatType}
 	a, err := d.ask(ctx, cfg, view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
 	if err != nil || a["promise"].P < promiseMaybe {
-		return nil, err
+		return err
 	}
 	sentences := splitSentences(text)
-	sentences = sentences[max(0, len(sentences)-maxSentences):]
-	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
-	if err != nil {
-		return nil, err
-	}
-	what := promiseWhat(sentences, scores)
-	if what == "" {
-		return nil, nil
+	what, _, _, err := d.promiseWhat(ctx, cfg, view, sentences[max(0, len(sentences)-maxSentences):])
+	if err != nil || what == "" {
+		return err
 	}
 	due, assumed, err := d.readDue(ctx, cfg, text, what, m.TS)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &foundPromise{What: what, Due: due, Assumed: assumed}, nil
+	owner.What, owner.DueAssumed = what, assumed
+	got, err := d.store.AddPromise(ctx, owner, due, time.Now())
+	if err != nil {
+		return err
+	}
+	d.log.Info("promise: found", "promise", got.ID, "message", m.ID, "session", got.Session, "due", got.Due, "assumed", assumed)
+	return nil
 }
 
-// promiseWhat is what a message promises, in its own sentences: those that
-// promise without waiting for the addressee. "": none.
-func promiseWhat(sentences []string, scores []sentenceScore) string {
-	var picked []string
-	for i, s := range scores {
-		if s.score() >= sentenceYes {
-			picked = append(picked, sentences[i])
-		}
-	}
-	return clipText(strings.Join(picked, " "), 300)
-}
-
-// sentenceScores asks, in one call, whether each sentence promises something
-// and whether that waits for the addressee.
-func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, view map[string]any, sentences []string) ([]sentenceScore, error) {
+// promiseWhat asks, in one call, whether each sentence promises something (p)
+// and whether that waits for the addressee (waits). What the message promises
+// is the sentences that promise without waiting: p × (1 − waits) at
+// sentenceYes. "": none.
+func (d *Daemon) promiseWhat(ctx context.Context, cfg PromiseFind, view map[string]any, sentences []string) (string, []float64, []float64, error) {
 	qs := map[string]watch.Question{}
 	for i, s := range sentences {
 		quoted := strconv.Quote(s)
@@ -375,13 +333,17 @@ func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, view map[s
 	}
 	a, err := d.ask(ctx, cfg, view, qs)
 	if err != nil {
-		return nil, err
+		return "", nil, nil, err
 	}
-	scores := make([]sentenceScore, len(sentences))
-	for i := range sentences {
-		scores[i] = sentenceScore{P: a["p"+strconv.Itoa(i)].P, Waits: a["w"+strconv.Itoa(i)].P}
+	var picked []string
+	p, waits := make([]float64, len(sentences)), make([]float64, len(sentences))
+	for i, s := range sentences {
+		p[i], waits[i] = a["p"+strconv.Itoa(i)].P, a["w"+strconv.Itoa(i)].P
+		if p[i]*(1-waits[i]) >= sentenceYes {
+			picked = append(picked, s)
+		}
 	}
-	return scores, nil
+	return clipText(strings.Join(picked, " "), 300), p, waits, nil
 }
 
 // sentenceEnd is a sentence with its end: a line break, 。！？, or .!? before
@@ -485,8 +447,12 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 		due = at(mo, d+1)
 	case "day_after":
 		due = at(mo, d+2)
-	case "this_week":
-		due = at(mo, d+ahead(time.Friday, 0))
+	case "this_week": // Friday; said at the weekend, the next working day
+		n := ahead(time.Friday, 0)
+		if n > 4 {
+			n = ahead(time.Monday, 7)
+		}
+		due = at(mo, d+n)
 	case "next_week":
 		due = at(mo, d+ahead(time.Monday, 7))
 	case "end_month":
@@ -545,6 +511,7 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 		return err
 	}
 	ours := func(m event.Message) bool { return m.Sender.IsSelf || slices.Contains(bots, m.Sender.PlatformUserID) }
+	var stuck error // a pair with no answer holds only its own promise
 	for _, p := range open {
 		from, err := d.store.PromiseCheckedSeq(ctx, p.ID)
 		if err != nil {
@@ -569,12 +536,9 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 				checked = seqs[i]
 				continue
 			}
-			closed, err = d.settlePromise(ctx, cfg, p, m, now)
-			if err != nil {
-				if checked != from {
-					_ = d.store.PromiseChecked(ctx, p.ID, checked)
-				}
-				return err // no answer: the round stops, and this pair is asked again
+			if closed, err = d.settlePromise(ctx, cfg, p, m, now); err != nil {
+				stuck = cmp.Or(stuck, fmt.Errorf("promise %d, message %s: %w", p.ID, m.ID, err))
+				break // asked again next time
 			}
 			checked = seqs[i]
 			if closed {
@@ -587,7 +551,7 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 			}
 		}
 	}
-	return nil
+	return stuck
 }
 
 // settlePromise asks what m does to p and acts on a sure answer; closed is
@@ -626,15 +590,6 @@ func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Pro
 	return what != "moved", nil
 }
 
-func firstOf(v ...string) string {
-	for _, s := range v {
-		if s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
 // clipText keeps at most n bytes of s, without cutting a character.
 func clipText(s string, n int) string {
 	if len(s) <= n {
@@ -646,46 +601,44 @@ func clipText(s string, n int) string {
 	return s[:n]
 }
 
-// openAlert is the alert sent and not yet cleared, kept in the store so a
-// restart still sends its recovery.
-type openAlert struct{ Since, Last time.Time }
-
 // promiseAlert wakes the alert target when the oldest unread message (unread,
-// stopped by err) is over promiseStale old: once, again every
-// promiseAlertEvery while that lasts, and once more when it is read.
-func (d *Daemon) promiseAlert(ctx context.Context, cfg PromiseFind, unread *event.Message, err error, now time.Time) {
-	key := promiseAlertKey + cfg.Account
-	var open openAlert
-	if v, _ := d.store.GetMeta(ctx, key); v != "" {
-		_ = json.Unmarshal([]byte(v), &open)
-	}
-	alerted := !open.Last.IsZero()
-	var id, text string
-	switch {
-	case cfg.AlertTarget == "" || ctx.Err() != nil:
+// stopped by err) is over promiseStale old, counted from no earlier than the
+// finder's start: once, again every promiseAlertEvery while that lasts, and
+// once more when it is read. When the last alert went is kept in the store,
+// so a restart still sends the recovery.
+func (d *Daemon) promiseAlert(ctx context.Context, cfg PromiseFind, unread *event.Message, err error, started, now time.Time) {
+	if cfg.AlertTarget == "" || ctx.Err() != nil {
 		return
-	case unread != nil && now.Sub(unread.TS) >= promiseStale && (!alerted || now.Sub(open.Last) >= promiseAlertEvery):
-		if !alerted {
-			open.Since = unread.TS
-		}
-		open.Last = now
-		id = fmt.Sprintf("promise-alert-%d-%d", open.Since.Unix(), now.Unix())
+	}
+	key := promiseAlertKey + cfg.Account
+	v, _ := d.store.GetMeta(ctx, key)
+	last, _ := strconv.ParseInt(v, 10, 64)
+	var id, text, state string
+	switch {
+	case unread != nil && now.Sub(later(unread.TS, started)) >= promiseStale && (last == 0 || now.Sub(time.Unix(last, 0)) >= promiseAlertEvery):
+		id, state = fmt.Sprintf("promise-alert-%d", now.Unix()), strconv.FormatInt(now.Unix(), 10)
 		text = fmt.Sprintf("Switchboard's promise finder for %s cannot read message %s, sent %s: %v. Nothing is dropped: "+
 			"it and the messages after it wait, and are read when the judge answers.", cfg.Account, unread.ID,
 			unread.TS.UTC().Format(time.RFC3339), err)
-	case unread == nil && err == nil && alerted:
-		id = fmt.Sprintf("promise-alert-%d-ok", open.Since.Unix())
+	case unread == nil && err == nil && last != 0:
+		id = fmt.Sprintf("promise-alert-%d-ok", last)
 		text = fmt.Sprintf("Switchboard's promise finder for %s is reading again; the messages that waited are read.", cfg.Account)
-		open = openAlert{}
 	default:
 		return
 	}
 	body, _ := json.Marshal(map[string]any{"id": id, "kind": AlertWakeKind, "source": "promises", "owner": cfg.AlertOwner,
-		"text": text, "recovered": open.Last.IsZero()})
-	state, _ := json.Marshal(open)
+		"text": text, "recovered": state == ""})
 	if _, err := d.store.AppendWake(ctx, cfg.AlertTarget, id, "switchboard", body, now); err != nil {
 		d.log.Warn("promises: alert not sent", "err", err)
-	} else if err := d.store.SetMeta(ctx, key, string(state)); err != nil {
+	} else if err := d.store.SetMeta(ctx, key, state); err != nil {
 		d.log.Warn("promises: alert state not kept", "err", err)
 	}
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+
 }

@@ -161,15 +161,15 @@ func evalOne(ctx context.Context, d *Daemon, cfg PromiseFind, m event.Message) e
 	}
 	sentences := splitSentences(text)
 	sentences = sentences[max(0, len(sentences)-maxSentences):]
-	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
+	what, p, waits, err := d.promiseWhat(ctx, cfg, view, sentences)
 	if err != nil {
 		o.Err = err.Error()
 		return o
 	}
 	for i, s := range sentences {
-		o.Sentences = append(o.Sentences, evalSentence{Text: s, P: scores[i].P, Waits: scores[i].Waits})
+		o.Sentences = append(o.Sentences, evalSentence{Text: s, P: p[i], Waits: waits[i]})
 	}
-	o.What = promiseWhat(sentences, scores)
+	o.What = what
 	if o.What == "" {
 		return o
 	}

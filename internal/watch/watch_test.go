@@ -685,23 +685,16 @@ func TestAskCountsTokensAndFailures(t *testing.T) {
 		t.Fatalf("a thousand tokens counted as $%v", cost)
 	}
 	calls, _, _ := st.WatchUsage(ctx, "bot", day)
-	for _, code := range []int{401, 402, 429, 503} {
+	for _, code := range []int{400, 402, 429, 503} {
 		status = code
-		if _, _, err := ask(); err == nil || errors.Is(err, ErrRejected) || errors.Is(err, ErrBudget) {
+		if _, _, err := ask(); err == nil || errors.Is(err, ErrBudget) {
 			t.Fatalf("HTTP %d: %v", code, err)
 		}
 	}
 	if after, _, _ := st.WatchUsage(ctx, "bot", day); after != calls {
 		t.Fatalf("failed calls counted: %d → %d", calls, after)
 	}
-	if _, _, err := ask(); !errors.Is(err, ErrMinuteCap) { // the sixth call in the minute, in an outage
+	if _, _, err := ask(); !errors.Is(err, ErrBudget) { // the sixth call in the minute, in an outage
 		t.Fatalf("the minute's cap did not hold: %v", err)
-	}
-	now = now.Add(time.Minute + time.Second)
-	for _, code := range []int{400, 413, 422} {
-		status = code
-		if _, _, err := ask(); !errors.Is(err, ErrRejected) {
-			t.Fatalf("HTTP %d not refused for good: %v", code, err)
-		}
 	}
 }

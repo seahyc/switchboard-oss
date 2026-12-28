@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +51,13 @@ func TestDueFrom(t *testing.T) {
 		}
 		if !ok || got.Format("2006-01-02 15:04") != c.want {
 			t.Errorf("%s: %v %s, want %s", name, ok, got.Format("2006-01-02 15:04"), c.want)
+		}
+	}
+	// "By the end of this week" said at the weekend: the next working day.
+	for at, want := range map[time.Time]string{now.AddDate(0, 0, 3): "2027-01-01 18:00", now.AddDate(0, 0, 5): "2027-01-04 18:00",
+		now.AddDate(0, 0, 6): "2027-01-04 18:00"} {
+		if got, _ := dueFrom(choices("day", "this_week", "time", "none"), at); got.Format("2006-01-02 15:04") != want {
+			t.Errorf("this week, said %s: %s, want %s", at.Weekday(), got.Format("2006-01-02 15:04"), want)
 		}
 	}
 	unsureTime := choices("day", "tomorrow", "time", "afternoon")
@@ -130,7 +136,7 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 		return nil, 0, errors.New("judge down")
 	}
 	if has(text, "malformed") && !f.fixed {
-		return nil, 0, fmt.Errorf("%w: HTTP 400", watch.ErrRejected)
+		return nil, 0, errors.New("jev: HTTP 400 malformed")
 	}
 	out := map[string]watch.Answer{}
 	for id, q := range qs {
@@ -335,17 +341,24 @@ func TestPromiseUnreadAlert(t *testing.T) {
 	cfg := PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC, AlertTarget: "ops", AlertOwner: "owner-thread"}
 	send("om_m", "A malformed one, later.", now.Add(-30*time.Minute))
 	send("om_v", "We'll tidy the dashboard later.", now.Add(-29*time.Minute))
+	started := now.Add(-2 * time.Hour)
 	round := func(at time.Time) (int64, error) {
 		cursor, unread, err := d.findPromises(ctx, cfg, 0, at)
-		d.promiseAlert(ctx, cfg, unread, err, at)
+		d.promiseAlert(ctx, cfg, unread, err, started, at)
 		return cursor, err
 	}
-	if cursor, err := round(now); !errors.Is(err, watch.ErrRejected) || cursor != 0 || len(alerts()) != 0 {
+	if cursor, err := round(now); err == nil || cursor != 0 || len(alerts()) != 0 {
 		t.Fatalf("a refused message: cursor %d, %v, alerts %v", cursor, err, alerts())
 	}
 	if open, _ := d.store.Promises(ctx, "", false); len(open) != 0 {
 		t.Fatalf("read past a refused message: %+v", open)
 	}
+	started = now // a restart: its backlog is not an hour old yet
+	round(now.Add(31 * time.Minute))
+	if a := alerts(); len(a) != 0 {
+		t.Fatalf("alerted at once after a restart: %v", a)
+	}
+	started = now.Add(-2 * time.Hour)
 	round(now.Add(31 * time.Minute)) // over an hour old
 	if a := alerts(); len(a) != 1 || !strings.Contains(texts[0], "lark:om_m") || !strings.Contains(texts[0], "Nothing is dropped") {
 		t.Fatalf("alert: %v %q", a, texts)
@@ -369,23 +382,36 @@ func TestPromiseUnreadAlert(t *testing.T) {
 	if a := alerts(); len(a) != 3 {
 		t.Fatalf("recovered twice: %v", a)
 	}
-	// Settling: a refused pair is asked again next time; its promise stays open.
+	// Settling: a refused pair is asked again next time, and its promise stays
+	// open; it holds no other promise.
 	open, _ := d.store.Promises(ctx, "", false)
 	if len(open) != 2 {
 		t.Fatalf("open: %+v", open)
 	}
 	f.fixed = false
-	send("om_x", "A malformed reply.", now.Add(-time.Minute))
+	send("om_u", "The dashboard is not needed any more.", now.Add(-time.Minute))
 	for range 2 {
-		if err := d.settlePromises(ctx, cfg, time.Now()); !errors.Is(err, watch.ErrRejected) {
-			t.Fatalf("a refused pair: %v", err)
+		if err := d.settlePromises(ctx, cfg, time.Now()); err == nil {
+			t.Fatal("a refused pair: no error")
 		}
 	}
-	if again, _ := d.store.Promises(ctx, "", false); len(again) != 2 {
-		t.Fatalf("a refused pair closed a promise: %+v", again)
+	again, _ := d.store.Promises(ctx, "", false)
+	if len(again) != 1 || again[0].MessageID != "lark:om_m" {
+		t.Fatalf("a refused pair closed its promise, or held the other: %+v", again)
 	}
 	f.fixed = true
 	if err := d.settlePromises(ctx, cfg, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	// A message nobody would own is not asked at all.
+	d.promiseFallback = ""
+	send("om_n", "We'll send the notes later.", now.Add(-2*time.Minute))
+	if _, _, err := d.findPromises(ctx, cfg, 0, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for k := range f.asked {
+		if strings.Contains(k, "send the notes") {
+			t.Fatalf("asked about a message with no owner: %s", k)
+		}
 	}
 }
