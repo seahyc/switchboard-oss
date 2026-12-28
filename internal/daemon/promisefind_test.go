@@ -91,14 +91,14 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 		}
 	}
 	// The other person's unrelated reply settles nothing; the bot's post with the counts does.
-	send("om_r", "ou_kam", "ok thanks", start.Add(time.Minute))
+	send("om_r", "ou_ann", "ok thanks", start.Add(time.Minute))
 	if err := d.settlePromises(ctx, cfg, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if open, _ := d.store.Promises(ctx, "", false); len(open) != 1 {
 		t.Fatalf("settled too early: %+v", open)
 	}
-	send("om_s", "ou_bot", "Before: 25 Hot Jobs. After: 24.", start.Add(2*time.Minute))
+	send("om_s", "ou_bot", "Before: 25 rows. After: 24.", start.Add(2*time.Minute))
 	if err := d.settlePromises(ctx, cfg, time.Now()); err != nil {
 		t.Fatal(err)
 	}
