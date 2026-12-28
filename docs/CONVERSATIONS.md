@@ -82,7 +82,11 @@ machine that was off. If the promise is still open 10 minutes after the due
 time, Switchboard wakes the session's target (`kind: "conversation.promise"`, id
 `promise-<id>-1`). If it is still open 30 minutes after that, it wakes the
 target again, and with `-promise-fallback` the bot account's runtime too
-(`again: true`, id `promise-<id>-2`). A promise stays open until the session
+(`again: true`, id `promise-<id>-2`). Every promise wake carries `text`, the
+promise in a sentence. The runtime's copy also carries the fields of
+`-promise-fallback-fields` (who the event is for, in the runtime's terms), its
+id as `id` and `source: "promises"`, so a runtime that reads its wakes as events
+can take it as one. A promise stays open until the session
 marks it `done` or `dropped`, or moves it, each with a reason. A move starts the
 timer again from the new due time. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise

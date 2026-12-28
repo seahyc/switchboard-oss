@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 // A promise still open after its owner's own scheduler had its chance wakes
 // the owner, then the owner and the runtime, and never once it is kept.
 func TestPromiseWakesItsOwner(t *testing.T) {
-	d, err := New(Config{DBPath: ":memory:", PromiseFallback: "chris"})
+	d, err := New(Config{DBPath: ":memory:", PromiseFallback: "chris", PromiseFallbackFields: map[string]any{"userId": 7, "chatId": 7}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +65,17 @@ func TestPromiseWakesItsOwner(t *testing.T) {
 		got[0].Kind != api.PromiseWakeKind || got[0].Promise.What != "post the before and after numbers" {
 		t.Fatalf("wakes: %+v", got)
 	}
-	if page, _ := d.store.Wakes(ctx, "chris", 0, 100); len(page.Wakes) != 1 || page.Wakes[0].ID != "promise-1-2" {
+	page, _ := d.store.Wakes(ctx, "chris", 0, 100)
+	if len(page.Wakes) != 1 || page.Wakes[0].ID != "promise-1-2" {
 		t.Fatalf("the runtime got %+v, want only the second wake", page.Wakes)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(page.Wakes[0].Event, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event["userId"] != float64(7) || event["source"] != "promises" || event["id"] != "promise-1-2" ||
+		!strings.Contains(event["text"].(string), "post the before and after numbers") {
+		t.Fatalf("the runtime's event: %v", event)
 	}
 	// Moved: it wakes again at the new time, as if new.
 	later := due.Add(24 * time.Hour)

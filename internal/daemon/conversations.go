@@ -201,18 +201,34 @@ func (d *Daemon) wakePromises(ctx context.Context, now time.Time) error {
 	}
 	for _, p := range due {
 		id := fmt.Sprintf("promise-%d-%d", p.ID, p.Reminded+1)
-		body, err := json.Marshal(api.PromiseWake{ID: id, Kind: api.PromiseWakeKind, Promise: p, Again: p.Reminded > 0})
+		again := p.Reminded > 0
+		body, err := json.Marshal(api.PromiseWake{ID: id, Kind: api.PromiseWakeKind, Promise: p, Again: again,
+			Text: api.PromiseText(p, again)})
 		if err != nil {
 			return err
 		}
-		targets := []string{p.Target}
-		if fb := d.promiseFallback; p.Reminded > 0 && fb != "" && fb != p.Target {
-			targets = append(targets, fb)
+		if _, err := d.store.AppendWake(ctx, p.Target, id, "switchboard", body, now); err != nil {
+			return err
 		}
-		for _, target := range targets {
-			if _, err := d.store.AppendWake(ctx, target, id, "switchboard", body, now); err != nil {
+		targets := []string{p.Target}
+		if fb := d.promiseFallback; again && fb != "" && fb != p.Target {
+			// The runtime reads it as one of its events: the configured fields (who it is for) go in too.
+			var event map[string]any
+			if err := json.Unmarshal(body, &event); err != nil {
 				return err
 			}
+			for k, v := range d.promiseFallbackFields {
+				event[k] = v
+			}
+			event["id"], event["source"] = id, "promises"
+			fbBody, err := json.Marshal(event)
+			if err != nil {
+				return err
+			}
+			if _, err := d.store.AppendWake(ctx, fb, id, "switchboard", fbBody, now); err != nil {
+				return err
+			}
+			targets = append(targets, fb)
 		}
 		if err := d.store.PromiseWoken(ctx, p, now); err != nil {
 			return err
