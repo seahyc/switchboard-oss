@@ -77,6 +77,7 @@ func main() {
 		botRequestSigners     = flag.String("bot-request-signers", "", "with -bot-request-window, a file of Ed25519 public keys (base64, one per line) whose signature over \"switchboard bot request\\n<id>\\napprove\\n<at>\" also proves an approval (an owner console the bot cannot reach)")
 		botRequestAcksPerChat = flag.Int("bot-request-chat-acks", 3, "with -bot-request-window, the most requests acknowledged in one chat in 24 hours")
 		botRequestAcksPerDay  = flag.Int("bot-request-daily-acks", 20, "with -bot-request-window, the most requests acknowledged in all chats in 24 hours")
+		promiseFallback       = flag.String("promise-fallback", "", "wake target also woken when a promise is still open 40 minutes after it was due (the bot account's runtime, e.g. chris); empty = the promise's owner only")
 		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot account's inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
 		_                     = flag.Int("bot-rate-per-min", 0, "deprecated and ignored: a bot account's sends are capped per account (the accounts file's rate limits)")
 		_                     = flag.Int("bot-rate-per-day", 0, "deprecated and ignored: a bot account's sends are capped per account (the accounts file's rate limits)")
@@ -337,6 +338,7 @@ func main() {
 		DBPath:              *dbPath,
 		BotAllow:            botAllow,
 		BotGroupWindow:      *botGroupWindow,
+		PromiseFallback:     *promiseFallback,
 		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
 		BotRequestProof:     daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
 		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),

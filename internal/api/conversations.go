@@ -128,9 +128,10 @@ func conversationPath(r *http.Request) bool {
 	p := r.URL.Path
 	switch r.Method {
 	case http.MethodGet:
-		return p == "/conversations" || p == "/conversations/route"
+		return p == "/conversations" || p == "/conversations/route" || p == "/conversations/promises"
 	case http.MethodPost:
-		return p == "/conversations/posts" || p == "/conversations/holds" || p == "/conversations/release" || p == "/conversations/turn"
+		return p == "/conversations/posts" || p == "/conversations/holds" || p == "/conversations/release" || p == "/conversations/turn" ||
+			p == "/conversations/promises" || p == "/conversations/promises/update"
 	}
 	return false
 }
