@@ -30,6 +30,15 @@ import (
 // The app reads documents as its bot (connectors.BotDocReader).
 var _ connectors.BotDocReader = (*Connector)(nil)
 
+// CompanionAccounts implements connectors.CompanionAccounts: the bot comments
+// in the documents its app follows, archived under larkdocs:<app id>.
+func (c *Connector) CompanionAccounts(context.Context) []string {
+	if c.cfg.AppID == "" {
+		return nil
+	}
+	return []string{event.PlatformLarkDocs + ":" + c.cfg.AppID}
+}
+
 // botInfoRetry is how long a failed bot-identity lookup is remembered before
 // the next message tries again.
 const botInfoRetry = time.Minute

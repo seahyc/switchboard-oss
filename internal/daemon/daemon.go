@@ -380,7 +380,7 @@ func New(cfg Config) (*Daemon, error) {
 		if err != nil {
 			return nil, fmt.Errorf("watch: %w", err)
 		}
-		d.watch = watch.New(watch.Config{Store: st, Broker: b, Logger: logger.With("component", "watch")})
+		d.watch = watch.New(watch.Config{Store: st, Broker: b, Logger: logger.With("component", "watch"), Holder: d.holderOf})
 	}
 	return d, nil
 }
@@ -1926,6 +1926,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	go d.pruneFeed(ctx)
 
 	// Held conversations of the bot accounts (conversations.go).
+	d.store.SetCompanions(func(account string) []string { return d.holdSeen(ctx, account) })
 	go d.runConversations(ctx)
 
 	// Subscribers' watchers and decision models over their scoped feeds.

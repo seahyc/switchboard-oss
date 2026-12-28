@@ -61,6 +61,10 @@ A watcher is declarative JSON:
 - `action` is `wake`, `digest`, `drop`, or `decide:<model>`.
 - `jev` is an inline yes/no question (`{"instructions", "criteria",
   "threshold"}`): below the threshold, evaluation goes on to the next watcher.
+- A wake for a message a session holds ([CONVERSATIONS.md](CONVERSATIONS.md))
+  waits. If the holder answers, the decision is recorded as a digest. If it
+  passes the message back, or does not answer in time, the decision is recorded
+  as the wake it was. Until then there is no outcome for the event.
 - An event older than 48 hours (a backfill, a replay) never wakes: it goes to
   the digest, unless the watcher sets `wake_old`.
 - `lane`, `subagent` and `subagent_model` say what a wake is for, for the

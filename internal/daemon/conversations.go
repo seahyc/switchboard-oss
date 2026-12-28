@@ -80,7 +80,50 @@ func (d *Daemon) runConversations(ctx context.Context) {
 	}
 }
 
+// holdSeen are the accounts besides a bot account whose events are its own
+// (connectors.CompanionAccounts): a Lark bot's documents.
+func (d *Daemon) holdSeen(ctx context.Context, account string) []string {
+	t, _, err := d.botAccount(account)
+	if err != nil {
+		return nil
+	}
+	if c, ok := t.inst.(connectors.CompanionAccounts); ok {
+		return c.CompanionAccounts(ctx)
+	}
+	return nil
+}
+
+// pollTimeout bounds one read of a thread whose replies are not pushed.
+const pollTimeout = 15 * time.Second
+
+// pollThread stores the replies the archive lacks of a thread the platform
+// does not push (connectors.ThreadPoller), at most as often as it asks.
+func (d *Daemon) pollThread(ctx context.Context, chatID, rootID string) {
+	platform := platformOf(chatID)
+	p, ok := d.connectors[platform].(connectors.ThreadPoller)
+	if !ok || rootID == "" {
+		return
+	}
+	thread, every, ok := p.PollThread(rootID)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, pollTimeout)
+	defer cancel()
+	d.fillThread(ctx, connectors.BotInboxItem{Platform: platform, ChatID: chatID, ThreadID: thread}, every)
+}
+
+// pollPostDays is how long after a post its thread is read for replies.
+const pollPostDays = 14
+
 func (d *Daemon) routeConversations(ctx context.Context, now time.Time) error {
+	// Threads whose replies are not pushed: those a session posted in, so the
+	// runtime hears the replies as it would in a chat, and those held.
+	if roots, err := d.store.PostRoots(ctx, now.AddDate(0, 0, -pollPostDays)); err == nil {
+		for _, r := range roots {
+			d.pollThread(ctx, r[0], r[1])
+		}
+	}
 	d.convMu.Lock()
 	defer d.convMu.Unlock()
 	holds, err := d.store.Holds(ctx, "", false, now)
@@ -101,9 +144,21 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 	if err != nil {
 		return err
 	}
-	msgs, err := d.store.NewHeldMessages(ctx, h, bots, now)
+	msgs, reactions, err := d.store.NewHeldMessages(ctx, h, bots, now)
 	if err != nil {
 		return err
+	}
+	for _, m := range reactions {
+		id := fmt.Sprintf("conversation-%d-%s", h.ID, wakeSafe(m.ID))
+		body, err := json.Marshal(api.ConversationWake{ID: id, Kind: api.ConversationReactionKind, Hold: h,
+			Message: conversationMessage(m, bots)})
+		if err != nil {
+			return err
+		}
+		if _, err := d.store.AppendWake(ctx, h.Target, id, "switchboard", body, now); err != nil {
+			return err
+		}
+		d.log.Info("conversation: reaction handed to its holder", "hold", h.ID, "target", h.Target, "on", m.ReplyTo)
 	}
 	for _, m := range msgs {
 		before, err := d.conversationText(ctx, h, bots)
@@ -170,6 +225,29 @@ func (d *Daemon) heldBy(ctx context.Context, account string, m event.Message, no
 		return h, unread, err
 	}
 	return h, true, nil
+}
+
+// holderOf implements watch.Config.Holder: "waiting" while a session holds
+// m's conversation and has not answered or passed m, "answered" once it
+// answered it, else "" (the runtime's).
+func (d *Daemon) holderOf(ctx context.Context, m event.Message) string {
+	accounts, err := d.store.HoldAccountsOn(ctx, m.ChatID)
+	if err != nil {
+		return ""
+	}
+	now := time.Now()
+	for _, a := range accounts {
+		if _, held, err := d.heldBy(ctx, a, m, now); err == nil && held {
+			if done, err := d.store.Answered(ctx, a, m.ID); err == nil && done {
+				return "answered"
+			}
+			return "waiting"
+		}
+		if done, err := d.store.Answered(ctx, a, m.ID); err == nil && done {
+			return "answered"
+		}
+	}
+	return ""
 }
 
 // withConversations adds to each inbox item who holds its conversation and
@@ -248,7 +326,8 @@ func (d *Daemon) ConversationHold(ctx context.Context, h store.ConversationHold,
 	if err != nil {
 		return out, err
 	}
-	if platformOf(h.ChatID) != t.inst.Name() {
+	if p := platformOf(h.ChatID); p != t.inst.Name() && !slices.ContainsFunc(d.holdSeen(ctx, h.Account),
+		func(a string) bool { return platformOf(a) == p }) {
 		return out, fmt.Errorf("%w: %s is not a %s chat", connectors.ErrBotNotAllowed, h.ChatID, t.inst.Name())
 	}
 	bots, err := d.botSenderIDs(ctx, h.Account)
@@ -262,6 +341,8 @@ func (d *Daemon) ConversationHold(ctx context.Context, h store.ConversationHold,
 			return out, fmt.Errorf("%w: %s is not a message of %s", connectors.ErrBotNotAllowed, take, h.ChatID)
 		}
 	}
+	// Its replies are read from now (a thread the platform does not push).
+	d.pollThread(ctx, h.ChatID, h.RootID)
 	d.convMu.Lock()
 	defer d.convMu.Unlock()
 	if out.Hold, err = d.store.OpenHold(ctx, h, take, time.Now(), until); err != nil {
