@@ -133,7 +133,7 @@ func TestReactionToAHeldPost(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := wakesOf(t, d)
-	if len(got) != 1 || got[0].Kind != api.ConversationReactionKind || got[0].Message.ReplyTo != "lark:om_post" {
+	if len(got) != 1 || got[0].Kind != api.ConversationReactionKind || got[0].Message.ReplyTo != "lark:om_post" || got[0].Message.Emoji != "THUMBSUP" {
 		t.Fatalf("wakes = %+v", got)
 	}
 	if r := route(t, d, "om_post:rx:ou_ann:THUMBSUP:1"); r.State != "" {

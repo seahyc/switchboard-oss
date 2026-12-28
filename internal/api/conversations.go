@@ -56,6 +56,8 @@ type ConversationMessage struct {
 	ReplyTo     string                     `json:"reply_to,omitempty"`
 	ThreadID    string                     `json:"thread_id,omitempty"`
 	TS          string                     `json:"ts"`
+	// Emoji is a reaction's (ReplyTo is the message it is on).
+	Emoji string `json:"emoji,omitempty"`
 }
 
 // ConversationWake is the wake a holder's target gets for each message.

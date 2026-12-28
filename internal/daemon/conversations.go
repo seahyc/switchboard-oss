@@ -57,6 +57,9 @@ func conversationMessage(m event.Message, bots []string) api.ConversationMessage
 	for _, b := range bots {
 		out.FromBot = out.FromBot || b == m.Sender.PlatformUserID
 	}
+	if m.Kind == event.KindReaction && len(m.Reactions) > 0 {
+		out.Emoji = m.Reactions[0].Emoji
+	}
 	for _, a := range m.Attachments {
 		out.Attachments = append(out.Attachments, connectors.BotAttachment{Type: a.Type, Name: a.Name})
 	}
