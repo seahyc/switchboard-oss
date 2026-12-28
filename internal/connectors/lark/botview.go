@@ -119,7 +119,8 @@ func listedAsReceived(msg *larkim.Message, chatType string) *larkim.P2MessageRec
 // cardActionItem is the inbox item of a tap on a button of a card (a
 // card.action.trigger the app received, archived by mapCardAction): from the
 // person who tapped, replying to the card, its text the button's value as
-// JSON. False for anything else.
+// JSON, with what they typed in the card's text box (connectors.BotInput).
+// False for anything else.
 func cardActionItem(m event.Message) (connectors.BotInboxItem, bool) {
 	if m.Platform != event.PlatformLark || len(m.Raw) == 0 || m.ReplyTo == "" || m.Sender.PlatformUserID == "" {
 		return connectors.BotInboxItem{}, false
@@ -131,6 +132,7 @@ func cardActionItem(m event.Message) (connectors.BotInboxItem, bool) {
 		Action *struct {
 			Tag   string         `json:"tag"`
 			Value map[string]any `json:"value"`
+			Form  map[string]any `json:"form_value"`
 		} `json:"action"`
 	}
 	if json.Unmarshal(m.Raw, &raw) != nil || raw.Operator == nil || raw.Action == nil {
@@ -142,6 +144,11 @@ func cardActionItem(m event.Message) (connectors.BotInboxItem, bool) {
 	value := raw.Action.Value
 	if value == nil {
 		value = map[string]any{}
+	}
+	// The words of the card's text box, under a key of their own: whatever
+	// someone types, it cannot pass for the button's value.
+	if words, ok := raw.Action.Form[connectors.BotInputKey].(string); ok {
+		value[connectors.BotInputKey] = words
 	}
 	text, err := json.Marshal(value)
 	if err != nil {

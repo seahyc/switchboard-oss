@@ -166,6 +166,11 @@ func TestLarkOwnerChatProvesApproval(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"tag": "button", "value": map[string]string{"decision": decision, "ref": "k"}})
 		return []json.RawMessage{b}
 	}
+	typed := func(words string) []json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"tag": "button", "value": map[string]string{"decision": "approve", "ref": "k"},
+			"form_value": map[string]any{"input": words}})
+		return []json.RawMessage{b}
+	}
 	cases := []struct {
 		name  string
 		card  event.Message
@@ -182,6 +187,10 @@ func TestLarkOwnerChatProvesApproval(t *testing.T) {
 			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: tap("approve")}}, true},
 		{"owner taps reply only", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
 			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: tap("reply only")}}, true},
+		{"owner taps approve, text box empty", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: typed(" ")}}, true},
+		{"owner taps approve with words typed: they ask for a change", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
+			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: typed("approve")}}, false},
 		{"owner taps reject", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},
 			event.Message{Sender: owner, Kind: event.KindCard, UI: event.UI{Buttons: tap("reject")}}, false},
 		{"the bot's own approve, is_self", event.Message{Sender: bot, Kind: event.KindCard, Text: "ref lark:om_s1"},

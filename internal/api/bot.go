@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/store"
@@ -67,10 +68,12 @@ type BotSendBody struct {
 	// Title, with card, is the card's header.
 	Title string `json:"title,omitempty"`
 	// Buttons, with card, are tap targets on it (see connectors.BotSendRequest.Buttons).
-	Buttons  []connectors.BotButton `json:"buttons,omitempty"`
-	ReplyTo  string                 `json:"reply_to,omitempty"`
-	InThread bool                   `json:"in_thread,omitempty"`
-	Key      string                 `json:"key,omitempty"`
+	Buttons []connectors.BotButton `json:"buttons,omitempty"`
+	// Input, with buttons, is a text box above them (see connectors.BotInput).
+	Input    *connectors.BotInput `json:"input,omitempty"`
+	ReplyTo  string               `json:"reply_to,omitempty"`
+	InThread bool                 `json:"in_thread,omitempty"`
+	Key      string               `json:"key,omitempty"`
 	// AckFor acknowledges a request (see connectors.BotSendRequest.AckFor).
 	AckFor string `json:"ack_for,omitempty"`
 }
@@ -82,6 +85,7 @@ type BotEditBody struct {
 	Text      string                 `json:"text"`
 	Title     string                 `json:"title,omitempty"`
 	Buttons   []connectors.BotButton `json:"buttons,omitempty"`
+	Input     *connectors.BotInput   `json:"input,omitempty"`
 }
 
 // BotReactBody is the POST /accounts/<account>/react request. ChatID is optional and only
@@ -99,6 +103,21 @@ const maxBotTitle = 300
 
 // maxBotButtons bounds the buttons of one card.
 const maxBotButtons = 8
+
+// checkBotInput: a text box is only useful with a button to send it.
+func checkBotInput(in *connectors.BotInput, buttons int) error {
+	switch {
+	case in == nil:
+		return nil
+	case buttons == 0:
+		return errors.New("input needs buttons")
+	case utf8.RuneCountInString(in.Value) > connectors.MaxBotInput:
+		return fmt.Errorf("input value longer than %d characters", connectors.MaxBotInput)
+	case len(in.Label) > maxBotTitle || len(in.Placeholder) > maxBotTitle:
+		return fmt.Errorf("input label and placeholder: at most %d bytes", maxBotTitle)
+	}
+	return nil
+}
 
 // botStatus maps a backend error: an unknown platform or one without a bot is
 // the caller's fault, anything else the platform's.

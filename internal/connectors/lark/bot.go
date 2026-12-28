@@ -455,7 +455,7 @@ func (c *Connector) BotSend(ctx context.Context, req connectors.BotSendRequest) 
 		return connectors.BotSent{}, errors.New("lark bot send: empty text")
 	}
 	if req.Card {
-		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Title, req.Text, req.Buttons...), dedupeKey(req.Key, "card"))
+		id, err := c.botSendOnce(ctx, req, "interactive", cardContent(req.Title, req.Text, req.Input, req.Buttons...), dedupeKey(req.Key, "card"))
 		if err != nil {
 			return connectors.BotSent{}, err
 		}
@@ -536,7 +536,7 @@ func postContent(markdown string) string {
 // "---" becomes a divider), then the buttons in one row when there are any. update_multi lets the bot edit it for everyone who
 // sees it (BotEdit). A tap reaches the app as card.action.trigger with the
 // button's value.
-func cardContent(title, markdown string, buttons ...connectors.BotButton) string {
+func cardContent(title, markdown string, input *connectors.BotInput, buttons ...connectors.BotButton) string {
 	var elements []map[string]any
 	for _, part := range strings.Split("\n"+markdown+"\n", "\n---\n") {
 		if part = strings.TrimSpace(part); part == "" {
@@ -549,23 +549,39 @@ func cardContent(title, markdown string, buttons ...connectors.BotButton) string
 	}
 	if len(buttons) > 0 {
 		actions := make([]map[string]any, 0, len(buttons))
-		for _, btn := range buttons {
+		for i, btn := range buttons {
 			kind := "default"
-			if btn.Style == "primary" || btn.Style == "danger" {
+			if btn.Style == "primary" || btn.Style == "danger" || btn.Style == "text" {
 				kind = btn.Style
 			}
 			value := btn.Value
 			if value == nil {
 				value = map[string]string{}
 			}
-			actions = append(actions, map[string]any{
+			action := map[string]any{
 				"tag":   "button",
 				"text":  map[string]string{"tag": "plain_text", "content": btn.Text},
 				"type":  kind,
 				"value": value,
-			})
+			}
+			if input != nil {
+				// Each button submits the form, so no tap loses what was typed.
+				action["action_type"], action["name"] = "form_submit", fmt.Sprintf("button%d", i)
+				action = map[string]any{"tag": "column", "width": "auto", "elements": []any{action}}
+			}
+			actions = append(actions, action)
 		}
-		elements = append(elements, map[string]any{"tag": "action", "actions": actions})
+		if input != nil {
+			if len(elements) > 0 {
+				elements = append(elements, map[string]any{"tag": "hr"})
+			}
+			elements = append(elements, map[string]any{"tag": "form", "name": "form", "elements": []any{
+				inputElement(*input),
+				map[string]any{"tag": "column_set", "flex_mode": "flow", "horizontal_spacing": "8px", "columns": actions},
+			}})
+		} else {
+			elements = append(elements, map[string]any{"tag": "action", "actions": actions})
+		}
 	}
 	card := map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true, "update_multi": true},
@@ -586,13 +602,31 @@ func cardContent(title, markdown string, buttons ...connectors.BotButton) string
 	return string(b)
 }
 
+// inputElement is a card's text box: several lines, growing as one types.
+func inputElement(in connectors.BotInput) map[string]any {
+	el := map[string]any{
+		"tag": "input", "name": connectors.BotInputKey, "input_type": "multiline_text", "rows": 2, "auto_resize": true,
+		"width": "fill", "max_length": connectors.MaxBotInput,
+	}
+	if in.Label != "" {
+		el["label"], el["label_position"] = map[string]string{"tag": "plain_text", "content": in.Label}, "top"
+	}
+	if in.Placeholder != "" {
+		el["placeholder"] = map[string]string{"tag": "plain_text", "content": in.Placeholder}
+	}
+	if in.Value != "" {
+		el["default_value"] = in.Value
+	}
+	return el
+}
+
 // BotEdit implements connectors.BotMessenger: replaces a card
 // the bot sent. Lark lets an app update its cards for 14 days.
 func (c *Connector) BotEdit(ctx context.Context, req connectors.BotEditRequest) error {
 	if strings.TrimSpace(req.MessageID) == "" || strings.TrimSpace(req.Text) == "" {
 		return errors.New("lark bot edit: message and text required")
 	}
-	body := larkim.NewPatchMessageReqBodyBuilder().Content(cardContent(req.Title, req.Text, req.Buttons...)).Build()
+	body := larkim.NewPatchMessageReqBodyBuilder().Content(cardContent(req.Title, req.Text, req.Input, req.Buttons...)).Build()
 	resp, err := c.client.Im.Message.Patch(ctx, larkim.NewPatchMessageReqBuilder().
 		MessageId(stripPrefix(req.MessageID)).Body(body).Build())
 	if err != nil {

@@ -83,6 +83,13 @@ func TestCardActionInboxItem(t *testing.T) {
 	if err := json.Unmarshal([]byte(item.Text), &value); err != nil || value["decision"] != "approve" || value["ref"] != "abc" {
 		t.Fatalf("text=%q", item.Text)
 	}
+	// What was typed in the card's text box comes under its own key, and only that.
+	ev.Event.Action.FormValue = map[string]interface{}{"input": "shorter", "decision": "approve"}
+	ev.Event.Action.Value = map[string]interface{}{"decision": "feedback"}
+	withWords, _ := mapCardAction(ev, "ou_owner", testNow)
+	if item, _ := cardActionItem(withWords); item.Text != `{"decision":"feedback","input":"shorter"}` {
+		t.Fatalf("text=%q", item.Text)
+	}
 	// A tap in a chat of unknown type is a group's: never taken for a direct chat.
 	m.ChatType = "weird"
 	if item, _ := cardActionItem(m); item.ChatType != event.ChatGroup {
