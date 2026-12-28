@@ -757,6 +757,13 @@ func (s *Store) WatchUsage(ctx context.Context, sub, day string) (int, float64, 
 	return calls, cost, err
 }
 
+// WatchCostSince is a subscriber's decision cost from a day (YYYY-MM-DD) on.
+func (s *Store) WatchCostSince(ctx context.Context, sub, day string) (float64, error) {
+	var cost float64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(cost_usd), 0) FROM watch_usage WHERE subscriber=? AND day>=?`, sub, day).Scan(&cost)
+	return cost, err
+}
+
 // PruneOutcomes deletes decisions older than cutoff, a batch at a time (they
 // share the feed's retention), and returns how many it deleted.
 func (s *Store) PruneOutcomes(ctx context.Context, cutoff time.Time, batch int) (int64, error) {

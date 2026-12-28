@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -628,5 +631,43 @@ func TestHeldWakeWaitsForTheHolder(t *testing.T) {
 	svc.releaseHeld(ctx)
 	if got := outcomes(); len(got) != 3 || got["gmail:held"] != Wake || got["gmail:answered"] != Digest {
 		t.Fatalf("after: %v", got)
+	}
+}
+
+// Ask sends several typed questions in one call; the call is counted at the
+// tokens the judge reports, and a monthly dollar cap stops the next one.
+func TestAskCountsTokensAndMonthlyCap(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		io.WriteString(w, `{"answers":{"yes":{"type":"noul","noul":0.8},"day":{"type":"choice","choice":"tomorrow","confidence":0.9,
+			"probabilities":{"tomorrow":0.9,"none":0.1}}},"usage":{"input_tokens":1000000}}`)
+	}))
+	defer srv.Close()
+	key := filepath.Join(t.TempDir(), "key")
+	os.WriteFile(key, []byte("k-test"), 0o600)
+	g := Grant{Scope: &store.Scope{Accounts: []string{"*"}}, Budget: Budget{CallsPerMinute: 100, CallsPerDay: 100, USDPerDay: 10, USDPerMonth: 0.04}}
+	b, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, JevKeyFile: key, JevURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, cost, err := b.Ask(ctx, "bot", "", Recipe{}, map[string]any{"text": "x"}, map[string]Question{
+		"yes": {Instructions: "q", Criteria: &Criteria{True: "t", False: "f"}},
+		"day": {Instructions: "when", Options: map[string]string{"tomorrow": "Tomorrow", "none": "Not stated"}},
+	})
+	if err != nil || a["yes"].P != 0.8 || a["day"].Choice != "tomorrow" || a["day"].Confidence != 0.9 {
+		t.Fatalf("answers %+v, %v", a, err)
+	}
+	qs := got["questions"].(map[string]any)
+	if qs["day"].(map[string]any)["type"] != "choice" || qs["yes"].(map[string]any)["type"] != "noul" {
+		t.Fatalf("request: %v", qs)
+	}
+	if cost < 0.0419 || cost > 0.0421 {
+		t.Fatalf("a million tokens counted as $%v", cost)
+	}
+	if _, _, err := b.Ask(ctx, "bot", "", Recipe{}, map[string]any{"text": "x"}, map[string]Question{"yes": {Instructions: "q"}}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("over the monthly cap: %v", err)
 	}
 }

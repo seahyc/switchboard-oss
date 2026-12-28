@@ -278,7 +278,7 @@ func (d *Daemon) SendAs(ctx context.Context, account string, req connectors.BotS
 		return connectors.BotSent{}, err
 	}
 	if req.AckFor != "" {
-		d.recordAck(ctx, req)
+		d.recordAck(ctx, req, sent.SentID)
 	}
 	d.recordBotSent(ctx, bm, account, sent.SentID, req.ChatID, req.ReplyTo, event.Message{Kind: botKind(req), Text: req.Text})
 	return sent, nil

@@ -109,7 +109,7 @@ type Daemon struct {
 	promiseFallback       string
 	promiseFallbackFields map[string]any
 	promiseFind           PromiseFind
-	promiseJudge          promiseJudge
+	promiseJudge          promiseAsker
 	botGroupWindow        time.Duration   // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
 	botRequests           BotRequests     // with botAllow, requests from everyone else (botrequests.go)
 	botProof              BotRequestProof // what an approval needs besides the bot credential (botproof.go)
@@ -392,7 +392,7 @@ func New(cfg Config) (*Daemon, error) {
 	if cfg.Watch != nil {
 		b, err := watch.NewBroker(watch.BrokerConfig{
 			Store: st, Grants: api.WatchGrants(cfg.APIPolicy.Subscribers), JevKeyFile: cfg.Watch.JevKeyFile,
-			JevModel: cfg.Watch.JevModel, CostPerCall: cfg.Watch.CostPerCall, ContextDir: cfg.Watch.ContextDir,
+			JevModel: cfg.Watch.JevModel, CostPerCall: cfg.Watch.CostPerCall, USDPerMTok: cfg.Watch.USDPerMTok, ContextDir: cfg.Watch.ContextDir,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("watch: %w", err)
@@ -408,8 +408,11 @@ type WatchConfig struct {
 	// Empty: watchers run, and any decision that needs a model goes to the digest.
 	JevKeyFile string
 	JevModel   string
-	// CostPerCall is what one judge call counts against a subscriber's daily dollars.
+	// CostPerCall is what one judge call counts against a subscriber's daily
+	// dollars before it runs, or when the judge reports no tokens.
 	CostPerCall float64
+	// USDPerMTok is the judge's price per million input tokens.
+	USDPerMTok float64
 	// ContextDir is where recipe context files are read from (read-only).
 	ContextDir string
 }

@@ -95,27 +95,50 @@ survives restarts and nobody has to remember it.
 ### Found by themselves
 
 With `-promise-find-account=<bot account>`, Switchboard also finds promises
-nobody recorded. Every text the account sends, from any of its sessions, is
-asked once whether it promises something later. The judge is the watch
-broker's decision model (Jev), charged to `-promise-find-subscriber`'s budget.
-It only answers yes or no. Code does the rest:
+nobody recorded. Every text the account sends, from any of its sessions and in
+any language, is read once. What is exact is code; what needs reading is the
+watch broker's decision model (Jev), charged to `-promise-find-subscriber`'s
+budget. The model only picks among typed answers; it never writes the record.
 
-- the promise is the sentence that promises;
-- the due time is a day and time stated in the text, read in `-promise-zone`
-  ("tomorrow at 6:30pm", "by Friday", "in 30 minutes", "31 Dec 09:00"), else
-  6pm on the next working day;
-- the owner is the session that recorded the post, else the account's runtime
+- Not asked at all: an empty text, a card (the bot's status and approval
+  cards), one of the request queue's own posts (Switchboard records the id of
+  each acknowledgement it sends with `ack_for`), and a message already read.
+- Asked once: does the message promise something later? At 0.9 it does; below
+  0.4 it does not.
+- For a yes or a maybe, one more call asks each sentence whether it promises
+  something, and whether that waits for the person addressed ("reply go and
+  I'll run it" is an offer, not a promise). Each sentence that promises without
+  waiting (0.5) is a promise of its own, so one message can hold two. A maybe
+  with no such sentence is not a promise.
+- For each promise, one call reads the due time as choices: a day (none,
+  within minutes, today, tomorrow, a weekday, this or next week, a calendar
+  date) and a time of day (none, morning, noon, afternoon, evening, night, a
+  clock time). Code does the calendar in `-promise-zone`. Nothing stated, or
+  a day the model is unsure of (below 0.5), gives 6pm on the next working day,
+  and the promise is marked `due_assumed`; its wake says so. A sure day with an
+  unsure time ends at 6pm.
+- The owner is the session that recorded the post, else the account's runtime
   (`-promise-fallback`).
 
-A text without a word about the future is never asked, and neither is an
-automatic acknowledgement ("Got your request"). Each open promise's chat is
-then read as messages reach the archive. Only the promising side's later
-messages are asked, the bot's or the account owner's: another person's post on
-the same subject is their own news. When the judge is sure (0.8) that one
-delivers exactly what was promised, the promise ends as `done`, with that
-message in its reason. In a thread, only the thread is read. Settling is strict
-on purpose: a wrong settle hides a promise, while one left open only wakes its
-owner at the due time.
+If the model cannot answer (down, or over the subscriber's budget), the message
+stays where it is and is read again in 30 seconds; the finder's place in the
+archive is kept across restarts, so no message is skipped.
+
+Each open promise's chat is then read as messages reach the archive. Only the
+promising side's later messages are asked, the bot's or the account owner's:
+another person's post on the same subject is their own news. The model picks
+what the message does to the promise: delivers it, moves it, drops it, or none
+of these. Only a sure answer (0.8) is acted on. Delivered ends the promise as
+`done` and dropped as `dropped`, with that message in the reason. Moved reads
+the new due time from that message and moves the promise; a move to no stated
+time leaves it as it was. In a thread, only the thread is read. Settling is
+strict on purpose: a wrong settle hides a promise, while one left open only
+wakes its owner at the due time.
+
+The thresholds were chosen on a labelled set of the bot's past messages, kept
+private. `internal/daemon/promiseeval_test.go` (build tag `promiseeval`) runs
+the finder's own questions over such a set and writes every answer, to check
+a new model or new thresholds before a release.
 
 ## Endpoints
 

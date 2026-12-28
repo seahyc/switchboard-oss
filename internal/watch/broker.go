@@ -28,6 +28,8 @@ type Budget struct {
 	CallsPerMinute int     `json:"calls_per_minute,omitempty"`
 	CallsPerDay    int     `json:"calls_per_day,omitempty"`
 	USDPerDay      float64 `json:"usd_per_day,omitempty"`
+	// USDPerMonth caps the calendar month (UTC); zero: no monthly cap.
+	USDPerMonth float64 `json:"usd_per_month,omitempty"`
 }
 
 // DefaultBudget applies to a subscriber the administrator gave none.
@@ -78,8 +80,12 @@ type BrokerConfig struct {
 	JevKeyFile string
 	JevURL     string
 	JevModel   string
-	// CostPerCall is what one judge call is counted as against USDPerDay.
+	// CostPerCall is what one judge call is counted as against USDPerDay
+	// before it runs, and after it when the judge reports no token count.
 	CostPerCall float64
+	// USDPerMTok is the judge's price per million input tokens (output is
+	// free): a call that reports its tokens is counted at this rate.
+	USDPerMTok float64
 	// ContextDir is the directory recipe files are read from (the brain's
 	// read-only checkout); empty: recipes cannot name files.
 	ContextDir string
@@ -106,7 +112,10 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 		cfg.JevModel = "jev-latest"
 	}
 	if cfg.CostPerCall <= 0 {
-		cfg.CostPerCall = 0.002
+		cfg.CostPerCall = DefaultCostPerCall
+	}
+	if cfg.USDPerMTok <= 0 {
+		cfg.USDPerMTok = DefaultUSDPerMTok
 	}
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{Timeout: 20 * time.Second}
@@ -194,6 +203,15 @@ func (b *Broker) take(ctx context.Context, sub string) error {
 	if cost+b.cfg.CostPerCall > bud.USDPerDay+1e-9 {
 		return fmt.Errorf("%w: $%.3f today (cap $%.2f)", ErrBudget, cost, bud.USDPerDay)
 	}
+	if bud.USDPerMonth > 0 {
+		month, err := b.cfg.Store.WatchCostSince(ctx, sub, b.day()[:8]+"01")
+		if err != nil {
+			return err
+		}
+		if month+b.cfg.CostPerCall > bud.USDPerMonth+1e-9 {
+			return fmt.Errorf("%w: $%.3f this month (cap $%.2f)", ErrBudget, month, bud.USDPerMonth)
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.recent(sub)) >= bud.CallsPerMinute {
@@ -203,25 +221,75 @@ func (b *Broker) take(ctx context.Context, sub string) error {
 	return nil
 }
 
+// ErrRejected is the judge refusing the request itself (an HTTP 4xx other
+// than a timeout or a rate limit): asking again will not help.
+var ErrRejected = errors.New("the judge rejected the request")
+
+// DefaultUSDPerMTok is Jev's price per million input tokens, and
+// DefaultCostPerCall a call of about 1,200 tokens: the estimate a call is
+// checked against the budget with before it runs.
+const (
+	DefaultUSDPerMTok  = 0.042
+	DefaultCostPerCall = 0.00005
+)
+
 // Judge implements Judge: it checks the budget, builds the recipe's context
 // within the subscriber's scope, and asks Jev.
 func (b *Broker) Judge(ctx context.Context, sub string, m ModelRef, view map[string]any) (float64, float64, error) {
+	c := defaultCriteria
+	if m.Spec.Criteria != nil {
+		c = *m.Spec.Criteria
+	}
+	a, cost, err := b.Ask(ctx, sub, m.Spec.JevModel, m.Spec.Recipe, view,
+		map[string]Question{"q": {Instructions: m.Spec.Instructions, Criteria: &c}})
+	return a["q"].P, cost, err
+}
+
+// Question is one typed question for the judge: a Noul (yes or no, with
+// Criteria) or a Choice (one of Options, by key, each with what it means).
+type Question struct {
+	Instructions string
+	Criteria     *Criteria
+	Options      map[string]string
+}
+
+// Answer is the judge's answer to a Question: P for a Noul; Choice, its
+// Confidence and every option's probability for a Choice.
+type Answer struct {
+	P          float64
+	Choice     string
+	Confidence float64
+	Probs      map[string]float64
+}
+
+// Ask asks several questions about one event in one call, under the
+// subscriber's budget, with the recipe's context. The call is counted at the
+// tokens the judge reports.
+func (b *Broker) Ask(ctx context.Context, sub, model string, r Recipe, view map[string]any, qs map[string]Question) (map[string]Answer, float64, error) {
 	if !b.Ready() {
-		return 0, 0, fmt.Errorf("%w: no judge key is configured", ErrBudget)
+		return nil, 0, fmt.Errorf("%w: no judge key is configured", ErrBudget)
 	}
 	if err := b.take(ctx, sub); err != nil {
-		return 0, 0, err
+		return nil, 0, err
 	}
-	state, err := b.State(ctx, sub, m.Spec.Recipe, view)
+	state, err := b.State(ctx, sub, r, view)
 	if err != nil {
-		return 0, 0, fmt.Errorf("context: %w", err)
+		return nil, 0, fmt.Errorf("context: %w", err)
 	}
+	if model == "" {
+		model = b.cfg.JevModel
+	}
+	answers, tokens, err := b.ask(ctx, model, state, qs)
 	cost := b.cfg.CostPerCall
-	if _, _, err := b.cfg.Store.AddWatchUsage(ctx, sub, b.day(), 1, cost); err != nil {
-		return 0, 0, err
+	if tokens > 0 {
+		cost = float64(tokens) * b.cfg.USDPerMTok / 1e6
+	} else if err != nil {
+		cost = 0 // no answer, nothing billed
 	}
-	p, err := b.ask(ctx, m.Spec, state)
-	return p, cost, err
+	if _, _, uerr := b.cfg.Store.AddWatchUsage(ctx, sub, b.day(), 1, cost); uerr != nil && err == nil {
+		err = uerr
+	}
+	return answers, cost, err
 }
 
 // State is what the judge is given: the event and the recipe's context. It is
@@ -357,51 +425,67 @@ var defaultCriteria = Criteria{
 	False: "The answer to the question is no for this event.",
 }
 
-func (b *Broker) ask(ctx context.Context, m Model, state map[string]any) (float64, error) {
-	c := defaultCriteria
-	if m.Criteria != nil {
-		c = *m.Criteria
+func (b *Broker) ask(ctx context.Context, model string, state map[string]any, qs map[string]Question) (map[string]Answer, int, error) {
+	questions := map[string]any{}
+	for id, q := range qs {
+		if q.Options != nil {
+			questions[id] = map[string]any{"type": "choice", "instructions": q.Instructions, "criteria": q.Options}
+			continue
+		}
+		c := defaultCriteria
+		if q.Criteria != nil {
+			c = *q.Criteria
+		}
+		questions[id] = map[string]any{"type": "noul", "instructions": q.Instructions,
+			"criteria": map[string]string{"true": c.True, "false": c.False}}
 	}
-	model := m.JevModel
-	if model == "" {
-		model = b.cfg.JevModel
-	}
-	body, _ := json.Marshal(map[string]any{
-		"model": model,
-		"state": state,
-		"questions": map[string]any{"q": map[string]any{
-			"type": "noul", "instructions": m.Instructions,
-			"criteria": map[string]string{"true": c.True, "false": c.False},
-		}},
-	})
+	body, _ := json.Marshal(map[string]any{"model": model, "state": state, "questions": questions})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.cfg.JevURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+b.key)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := b.cfg.HTTP.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("jev: %w", scrubKey(err, b.key))
+		return nil, 0, fmt.Errorf("jev: %w", scrubKey(err, b.key))
 	}
 	defer res.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("jev: HTTP %d %s", res.StatusCode, clip(strings.ReplaceAll(string(data), b.key, "…"), 160))
+		err := fmt.Errorf("jev: HTTP %d %s", res.StatusCode, clip(strings.ReplaceAll(string(data), b.key, "…"), 160))
+		if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
+			err = fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+		return nil, 0, err
 	}
 	var out struct {
 		Answers map[string]struct {
-			Noul *float64 `json:"noul"`
+			Noul          *float64           `json:"noul"`
+			Choice        string             `json:"choice"`
+			Confidence    float64            `json:"confidence"`
+			Probabilities map[string]float64 `json:"probabilities"`
 		} `json:"answers"`
+		Usage struct {
+			InputTokens int `json:"input_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return 0, fmt.Errorf("jev: %w", err)
+		return nil, 0, fmt.Errorf("jev: %w", err)
 	}
-	a, ok := out.Answers["q"]
-	if !ok || a.Noul == nil {
-		return 0, errors.New("jev: no answer")
+	got := make(map[string]Answer, len(qs))
+	for id, q := range qs {
+		a, ok := out.Answers[id]
+		if !ok || (q.Options == nil && a.Noul == nil) || (q.Options != nil && a.Choice == "") {
+			return nil, out.Usage.InputTokens, fmt.Errorf("jev: no answer to %s", id)
+		}
+		if a.Noul != nil {
+			got[id] = Answer{P: *a.Noul}
+		} else {
+			got[id] = Answer{Choice: a.Choice, Confidence: a.Confidence, Probs: a.Probabilities}
+		}
 	}
-	return *a.Noul, nil
+	return got, out.Usage.InputTokens, nil
 }
 
 func scrubKey(err error, key string) error {

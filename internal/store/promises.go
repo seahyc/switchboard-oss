@@ -70,8 +70,11 @@ type Promise struct {
 	Session   string `json:"session"`
 	What      string `json:"what"`
 	Due       string `json:"due"`
-	State     string `json:"state"`
-	Reason    string `json:"reason,omitempty"`
+	// DueAssumed: no due time was stated (or it could not be read), so Due is
+	// the default, the end of the next working day.
+	DueAssumed bool   `json:"due_assumed,omitempty"`
+	State      string `json:"state"`
+	Reason     string `json:"reason,omitempty"`
 	// Reminded is how many times the owner was woken for it.
 	Reminded  int    `json:"reminded"`
 	NextWake  string `json:"next_wake,omitempty"`
@@ -82,11 +85,11 @@ type Promise struct {
 // dueStamp is a fixed-width time, so stored times compare as text.
 func dueStamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
 
-const promiseColumns = `id, account, chat_id, root_id, message_id, target, session, what, due, state, reason, reminded, next_wake, created_at, updated_at`
+const promiseColumns = `id, account, chat_id, root_id, message_id, target, session, what, due, due_assumed, state, reason, reminded, next_wake, created_at, updated_at`
 
 func scanPromise(row interface{ Scan(...any) error }) (Promise, error) {
 	var p Promise
-	err := row.Scan(&p.ID, &p.Account, &p.ChatID, &p.RootID, &p.MessageID, &p.Target, &p.Session, &p.What, &p.Due, &p.State,
+	err := row.Scan(&p.ID, &p.Account, &p.ChatID, &p.RootID, &p.MessageID, &p.Target, &p.Session, &p.What, &p.Due, &p.DueAssumed, &p.State,
 		&p.Reason, &p.Reminded, &p.NextWake, &p.CreatedAt, &p.UpdatedAt)
 	return p, err
 }
@@ -102,9 +105,9 @@ func (s *Store) AddPromise(ctx context.Context, p Promise, due, now time.Time) (
 		return Promise{}, fmt.Errorf("promise: %w", err)
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO conversation_promises
-		(account, chat_id, root_id, message_id, target, session, what, due, state, next_wake, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.Account, p.ChatID, p.RootID, p.MessageID, p.Target, p.Session, p.What,
-		dueStamp(due), PromiseOpen, dueStamp(due.Add(PromiseGrace)), stamp(now), stamp(now))
+		(account, chat_id, root_id, message_id, target, session, what, due, due_assumed, state, next_wake, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.Account, p.ChatID, p.RootID, p.MessageID, p.Target, p.Session, p.What,
+		dueStamp(due), p.DueAssumed, PromiseOpen, dueStamp(due.Add(PromiseGrace)), stamp(now), stamp(now))
 	if err != nil {
 		return Promise{}, fmt.Errorf("promise: %w", err)
 	}
@@ -162,7 +165,7 @@ func (s *Store) EndPromise(ctx context.Context, id int64, state, reason string, 
 
 // MovePromise gives an open promise a new due time; it wakes its owner as if new.
 func (s *Store) MovePromise(ctx context.Context, id int64, due time.Time, reason string, now time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET due = ?, next_wake = ?, reminded = 0, reason = ?, updated_at = ?
+	res, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET due = ?, due_assumed = 0, next_wake = ?, reminded = 0, reason = ?, updated_at = ?
 		WHERE id = ? AND state = ?`, dueStamp(due), dueStamp(due.Add(PromiseGrace)), reason, stamp(now), id, PromiseOpen)
 	return oneChanged(res, err, id)
 }

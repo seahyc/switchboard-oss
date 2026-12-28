@@ -38,8 +38,12 @@ func PromiseText(p store.Promise, again bool) string {
 	if again {
 		late = "40 minutes"
 	}
+	due := p.Due
+	if p.DueAssumed {
+		due += " (assumed: no time was stated)"
+	}
 	return fmt.Sprintf("Promise %d, made by %s as %s in %s (message %s), is still open %s after it was due at %s: %s",
-		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, p.Due, p.What)
+		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, due, p.What)
 }
 
 // PromiseBody is the body of POST /conversations/promises.

@@ -183,7 +183,7 @@ func ParseSubscribersFile(b []byte) (SubscribersFile, error) {
 			f.Subscribers[i].Scope = s.Scope.Hidden(hidden)
 			f.Subscribers[i].Scope.Reopen = f.OwnerOnly.Reopens(s.Audiences)
 		}
-		if b := s.Budget; b != nil && (b.CallsPerMinute < 0 || b.CallsPerDay < 0 || b.USDPerDay < 0) {
+		if b := s.Budget; b != nil && (b.CallsPerMinute < 0 || b.CallsPerDay < 0 || b.USDPerDay < 0 || b.USDPerMonth < 0) {
 			return SubscribersFile{}, fmt.Errorf("subscribers[%d] %s: budget values are not negative", i, s.Name)
 		}
 		for _, pat := range s.ContextFiles {
