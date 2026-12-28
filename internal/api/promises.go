@@ -38,8 +38,12 @@ func PromiseText(p store.Promise, again bool) string {
 	if again {
 		late = "40 minutes"
 	}
+	due := p.Due
+	if p.DueAssumed {
+		due += " (assumed: no time was stated)"
+	}
 	return fmt.Sprintf("Promise %d, made by %s as %s in %s (message %s), is still open %s after it was due at %s: %s",
-		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, p.Due, p.What)
+		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, due, p.What)
 }
 
 // PromiseBody is the body of POST /conversations/promises.
@@ -150,7 +154,7 @@ func (s *Server) handlePromiseUpdate(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		err = st.MovePromise(ctx, b.ID, due, b.Reason, now)
+		err = st.MovePromise(ctx, b.ID, due, 0, b.Reason, now)
 	case b.Due == "" && (b.State == store.PromiseDone || b.State == store.PromiseDropped):
 		err = st.EndPromise(ctx, b.ID, b.State, b.Reason, now)
 	default:

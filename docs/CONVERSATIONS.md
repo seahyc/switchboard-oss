@@ -80,42 +80,84 @@ was promised, and when it is due. The session's own scheduler wakes it at the
 due time. Switchboard is the safety net, for a scheduler that did not run or a
 machine that was off. If the promise is still open 10 minutes after the due
 time, Switchboard wakes the session's target (`kind: "conversation.promise"`, id
-`promise-<id>-1`). If it is still open 30 minutes after that, it wakes the
-target again, and with `-promise-fallback` the bot account's runtime too
+`promise-<id>-1`). If it is still open 30 minutes after that wake (counted from
+the wake, so a promise recorded after its due time is not woken twice at once),
+it wakes the target again, and with `-promise-fallback` the bot account's runtime too
 (`again: true`, id `promise-<id>-2`). Every promise wake carries `text`, the
 promise in a sentence. The runtime's copy also carries the fields of
 `-promise-fallback-fields` (who the event is for, in the runtime's terms), its
 id as `id` and `source: "promises"`, so a runtime that reads its wakes as events
 can take it as one. A promise stays open until the session
 marks it `done` or `dropped`, or moves it, each with a reason. A move starts the
-timer again from the new due time. Whether a message promised something is for
+timer again from the new due time; a session's own move to now or a past time
+wakes it at once, with no grace. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise
 survives restarts and nobody has to remember it.
 
 ### Found by themselves
 
 With `-promise-find-account=<bot account>`, Switchboard also finds promises
-nobody recorded. Every text the account sends, from any of its sessions, is
-asked once whether it promises something later. The judge is the watch
-broker's decision model (Jev), charged to `-promise-find-subscriber`'s budget.
-It only answers yes or no. Code does the rest:
+nobody recorded. Every text the account sends, from any of its sessions and in
+any language, is read once. What is exact is code; what needs reading is the
+watch broker's decision model (Jev), charged to `-promise-find-subscriber`'s
+budget. The model only picks among typed answers; it never writes the record.
 
-- the promise is the sentence that promises;
-- the due time is a day and time stated in the text, read in `-promise-zone`
-  ("tomorrow at 6:30pm", "by Friday", "in 30 minutes", "31 Dec 09:00"), else
-  6pm on the next working day;
-- the owner is the session that recorded the post, else the account's runtime
+- Not asked at all: an empty text, a card (the bot's status and approval
+  cards), one of the request queue's own posts (Switchboard records the id of
+  each acknowledgement it sends with `ack_for`), and a message already read.
+- Asked once: may the message promise something later? Below 0.4 it does not.
+- Otherwise one more call asks each sentence (the last 20 of a long message,
+  where promises are made) whether it promises something,
+  and whether that waits for the person addressed ("send me the link and I'll
+  review it" is an offer, not a promise; nor is a default that stands unless
+  they reply, "if nobody objects, the call stays on Thursday"). The message is a promise if a
+  sentence promises without waiting (0.5). A message is one promise at most:
+  what it promises is those sentences together.
+- One call reads the due time as choices: a day (none, within minutes, within
+  a few hours or "shortly", today, tomorrow, a weekday, this or next week, in
+  some weeks, by the end of the month, a calendar date, or only when some
+  other event happens, such as the next release) and a time of day
+  (none, morning, noon, afternoon, evening, night, a clock time). Code does
+  the calendar in `-promise-zone`, and never gives a time before the message.
+  Nothing stated, or a day the model is
+  unsure of (below 0.5), gives 6pm on the next working day, and the promise is
+  marked `due_assumed`; its wake says so. So is a promise tied to an event with
+  no time of its own: it never gets an hour nobody gave. A sure day with an
+  unsure time ends at 6pm; "shortly" with no length is three hours, "in a few
+  minutes" thirty minutes.
+- The owner is the session that recorded the post, else the account's runtime
   (`-promise-fallback`).
 
-A text without a word about the future is never asked, and neither is an
-automatic acknowledgement ("Got your request"). Each open promise's chat is
-then read as messages reach the archive. Only the promising side's later
-messages are asked, the bot's or the account owner's: another person's post on
-the same subject is their own news. When the judge is sure (0.8) that one
-delivers exactly what was promised, the promise ends as `done`, with that
-message in its reason. In a thread, only the thread is read. Settling is strict
-on purpose: a wrong settle hides a promise, while one left open only wakes its
-owner at the due time.
+A message stays unread until every question it needs has an answer. Any
+failure (a refusal, a timeout, a server error, no answer, a budget cap)
+leaves it, and every message after it, where it is, to be read again from its
+first question two minutes later; a failed call is not counted against the
+subscriber's daily caps. The finder's place in the archive is kept from its
+first start and across restarts.
+
+With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
+"switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
+"promises"`) when the oldest unread message is over an hour old. The wake's
+`text` names the message, says why it is not read, and that nothing is
+dropped. It comes again every 6 hours while that lasts, and once more
+(`recovered: true`) when the message is read, also after a restart.
+
+Each open promise's chat is then read as messages reach the archive. Only the
+promising side's later messages are asked, the bot's or the account owner's:
+another person's post on the same subject is their own news. The model picks
+what the message does to the promise: delivers it, moves it, drops it, or none
+of these. Only a sure answer (0.8) is acted on; a pair with no answer is
+asked again next time, and its promise stays open, its timers running. Delivered ends the promise as
+`done` and dropped as `dropped`, with that message in the reason. Moved reads
+the new due time from that message and moves the promise; a move to no stated
+time leaves it as it was. In a thread, only the thread is read. Settling is
+strict on purpose: a wrong settle hides a promise, while one left open only
+wakes its owner at the due time.
+
+The thresholds were chosen on a labelled set of the bot's past messages, kept
+private. `internal/daemon/promiseeval_test.go` (build tag `promiseeval`) runs
+the finder's own questions over such a set and writes every answer, to check
+a new model or new thresholds before a release.
 
 ## Endpoints
 

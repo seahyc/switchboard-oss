@@ -13,7 +13,9 @@ import (
 // decides, the bot may post one short acknowledgement in reply; once the owner
 // approves it, the bot may reply to it for a while; once the owner rejects it,
 // the bot may post one closing note. This table keeps what was posted and
-// decided, by the request's message id.
+// decided, by the request's message id. bot_request_posts keeps the id of
+// each message the bot posted for a request (an acknowledgement or a closing
+// note), so other readers can tell the queue's own posts by who sent them.
 const botRequestSchema = `
 CREATE TABLE IF NOT EXISTS bot_requests (
     event_id    TEXT PRIMARY KEY,
@@ -28,6 +30,10 @@ CREATE TABLE IF NOT EXISTS bot_requests (
 );
 CREATE INDEX IF NOT EXISTS bot_requests_first_ack ON bot_requests(first_ack);
 CREATE INDEX IF NOT EXISTS bot_requests_chat ON bot_requests(chat_id, open_until);
+CREATE TABLE IF NOT EXISTS bot_request_posts (
+    message_id TEXT PRIMARY KEY,
+    event_id   TEXT NOT NULL
+);
 `
 
 // Decisions on a bot request.
@@ -89,15 +95,28 @@ func (s *Store) BotRequestFirstAcks(ctx context.Context, chatID string, since ti
 	return n, nil
 }
 
-// RecordBotRequestAck counts one message posted for the request.
-func (s *Store) RecordBotRequestAck(ctx context.Context, platform, id, chatID string, now time.Time) error {
+// RecordBotRequestAck counts one message posted for the request; sentID is
+// that message's id (empty: not known).
+func (s *Store) RecordBotRequestAck(ctx context.Context, platform, id, chatID, sentID string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO bot_requests(event_id, platform, chat_id, acks, first_ack) VALUES (?, ?, ?, 1, ?)
 ON CONFLICT(event_id) DO UPDATE SET acks = acks + 1, closed = CASE WHEN decision != '' THEN 1 ELSE closed END`, id, platform, chatID, ts(now))
 	if err != nil {
 		return fmt.Errorf("bot request ack: %w", err)
 	}
+	if sentID != "" {
+		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO bot_request_posts(message_id, event_id) VALUES (?, ?)`, sentID, id); err != nil {
+			return fmt.Errorf("bot request ack: %w", err)
+		}
+	}
 	return nil
+}
+
+// IsBotRequestPost reports whether the bot posted messageID for a request.
+func (s *Store) IsBotRequestPost(ctx context.Context, messageID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_request_posts WHERE message_id = ?`, messageID).Scan(&n)
+	return n > 0, err
 }
 
 // DecideBotRequest records the owner's decision, once. An approval keeps the

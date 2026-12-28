@@ -2,24 +2,34 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 	"github.com/seahyc/switchboard-oss/internal/watch"
 )
 
-// Promises found by themselves (docs/CONVERSATIONS.md, "Promises"): every text
-// the bot account sends is asked, once, whether it promises something later.
-// A judge (the watch broker's decision model, under the configured
-// subscriber's budget) only says yes or no; the record, the due time and the
-// owner are code. A promise is then settled by a later message in its chat, the
-// bot's or the other person's, again by the judge's yes.
+// Promises found by themselves (docs/CONVERSATIONS.md, "Promises"). Every
+// text the bot account sends is read once. What is exact is code: who sent it,
+// whether it is a card or one of the request queue's own posts, whether it was
+// recorded already, the owner, the calendar and the thresholds. What needs
+// reading, in any language, is the decision model's (the watch broker's Jev,
+// under the configured subscriber's budget): whether the message promises
+// something and in which sentences, when it is due, and later whether a
+// message delivered, moved or dropped it. The model only chooses among typed
+// answers; it never writes the record. One message is one promise at most.
+// A message stays unread until every question it needs has an answer: any
+// failure leaves it where it is, to be read again after promiseRetry, and the
+// alert target is woken when the oldest unread message is over promiseStale
+// old.
 
 // PromiseFind configures it. Account empty: off.
 type PromiseFind struct {
@@ -29,6 +39,9 @@ type PromiseFind struct {
 	Subscriber string
 	// Zone is where "tomorrow" and "6:30pm" are meant.
 	Zone *time.Location
+	// AlertTarget is woken (kind switchboard.alert), for AlertOwner, when the
+	// oldest unread message is over promiseStale old; empty: no alerts.
+	AlertTarget, AlertOwner string
 }
 
 const (
@@ -36,51 +49,140 @@ const (
 	// promiseSettle is how long a sent message waits before it is read, so the
 	// session's own record of it (its post) is there first.
 	promiseSettle = time.Minute
-	// Judge thresholds: a promise is found at promiseYes, settled at settledYes.
-	// A wrong settle hides a promise until someone notices, so settling is strict;
-	// the timer still fires for anything left open.
-	promiseYes = 0.5
-	settledYes = 0.8
+	// promiseRetry is how long the finder waits after any failure.
+	promiseRetry = 2 * time.Minute
+	// promiseStale is how old the oldest unread message may get before the
+	// alert target is woken, again every promiseAlertEvery while it lasts.
+	promiseStale      = time.Hour
+	promiseAlertEvery = 6 * time.Hour
+	// AlertWakeKind marks the wake that says the promise finder is stuck.
+	AlertWakeKind   = "switchboard.alert"
+	promiseAlertKey = "promise_alert:"
+	// Thresholds, chosen on a labelled set of the bot's past messages (see the
+	// pull request that set them). Below promiseMaybe a message is not a
+	// promise. Otherwise its sentences decide: it is one if a sentence promises
+	// without waiting for the addressee (P × (1 − Waits) at sentenceYes). A due
+	// time whose day is less sure than dueSure is assumed. A later message ends or moves a promise at settledYes:
+	// a wrong settle hides a promise, so settling is strict, and the timer still
+	// fires for anything left open.
+	promiseMaybe = 0.4
+	sentenceYes  = 0.5
+	dueSure      = 0.5
+	settledYes   = 0.8
+	// maxSentences is how many sentences are asked about, the message's last
+	// (where promises are made), in one call of two questions each.
+	maxSentences = 20
 )
 
-var promiseModel = watch.Model{
-	Instructions: "Does this message, sent by the bot account, promise or commit the sender (or their team, 'we') to do or deliver something specific later?",
-	Criteria: &watch.Criteria{
-		True: "It commits to a later action or update: we'll post the numbers tomorrow, I'll check and tell you, will share by 6:30pm, " +
-			"we'll confirm here once the change is in, I'm checking with <person> and will reply, I'll remind you at 5pm, we'll send you a merge request.",
-		False: "No commitment to come back later: a status report, an answer, a question, a request to someone else, an alert, a summary, " +
-			"an offer that waits for the other person to ask (tell me if you want..., point me at X and I'll look), a policy or a plan " +
-			"without a promise to report back, or an automatic acknowledgement.",
+var promiseCriteria = &watch.Criteria{
+	True: "It commits the sender to a later action or update, in any language or register: we'll post the numbers tomorrow, " +
+		"I'll check and tell you, let me take a look, gimme a few mins, will share by 6:30pm, we'll confirm here once the change is in, " +
+		"I'm checking with <person> and will reply, I'll remind you at 5pm, nanti saya kabari besok, 我明天发给你.",
+	False: "No commitment to come back later: a status report, an answer, a question, a request to someone else, an alert, a summary, " +
+		"an offer that waits for the other person to ask or approve (tell me if you want..., reply go and I'll run it), " +
+		"a draft written for someone else to send, a policy or a plan without a promise to report back, or an automatic acknowledgement.",
+}
+
+const (
+	promiseQuestion  = "Does this message, sent by the bot account, promise or commit the sender (or their team, 'we') to do or deliver something specific later?"
+	sentenceQuestion = "This sentence is from the message in `event.text`, sent by the bot account. Read in that context, does the sentence itself " +
+		"promise or commit the sender (or their team, 'we') to do or deliver something specific later? The sentence: "
+)
+
+// The due-time questions: the model picks a day and a time of day, and code
+// does the calendar. The promise is `event.subject`, the message `event.text`.
+var dueQuestions = map[string]watch.Question{
+	"day": {Instructions: "By when does the sender promise the thing in `event.subject`, as stated in `event.text`? Pick the day.",
+		Options: map[string]string{
+			"none":     "No day, date or deadline is stated for it",
+			"minutes":  "Within minutes: in 20 minutes, a few mins, for the next half hour, right after this",
+			"hours":    "Within a few hours, no time given: shortly, soon, in a bit, in a couple of hours, later on",
+			"today":    "Later today: this afternoon, this evening, tonight, by end of day",
+			"tomorrow": "Tomorrow", "day_after": "The day after tomorrow",
+			"monday": "On or by Monday", "tuesday": "On or by Tuesday", "wednesday": "On or by Wednesday", "thursday": "On or by Thursday",
+			"friday": "On or by Friday", "saturday": "On or by Saturday", "sunday": "On or by Sunday",
+			"this_week": "By the end of this week, no day given",
+			"next_week": "Next week, no day given",
+			"weeks":     "In two or more weeks, no day given: in two weeks, in a couple of weeks, within a month",
+			"end_month": "By the end of this month",
+			"date":      "A calendar date, such as 31 Dec or 2 January",
+			"event":     "Only when some other event happens, with no day, date or time of day: in the next release, once it is live, when they reply",
+		}},
+	"time": {Instructions: "At what time of day does the sender promise the thing in `event.subject`, as stated in `event.text`?",
+		Options: map[string]string{
+			"none":      "No time of day is stated",
+			"morning":   "In the morning, no exact time",
+			"noon":      "Around noon or lunchtime",
+			"afternoon": "In the afternoon, no exact time",
+			"evening":   "In the evening or by end of day, no exact time",
+			"night":     "Tonight or late at night, no exact time",
+			"clock":     "An exact clock time, such as 5pm, 18:30 or 9am",
+		}},
+	"hour":   {Instructions: "If an exact clock time is stated for the thing in `event.subject`, which hour is it, on a 24-hour clock?", Options: numbered(0, 23, "%02d:00")},
+	"minute": {Instructions: "If an exact clock time is stated for the thing in `event.subject`, which minute past the hour is it?", Options: numbered(0, 55, ":%02d", 5)},
+	"weeks": {Instructions: "If the thing in `event.subject` is promised in some weeks from now, in how many?",
+		Options: map[string]string{"2": "about two weeks", "3": "about three weeks", "4": "about a month"}},
+	"within": {Instructions: "If the thing in `event.subject` is promised within minutes or hours from now, within how long?",
+		Options: map[string]string{"5": "about 5 minutes", "10": "about 10 minutes", "15": "about 15 minutes", "20": "about 20 minutes",
+			"30": "about half an hour", "45": "about 45 minutes", "60": "about an hour", "120": "about 2 hours", "180": "about 3 hours",
+			"240": "about 4 hours", "360": "about 6 hours"}},
+	"dom": {Instructions: "If a calendar date is stated for the thing in `event.subject`, which day of the month is it?", Options: numbered(1, 31, "day %d")},
+	"month": {Instructions: "If a calendar date is stated for the thing in `event.subject`, which month is it?", Options: map[string]string{
+		"1": "January", "2": "February", "3": "March", "4": "April", "5": "May", "6": "June", "7": "July", "8": "August",
+		"9": "September", "10": "October", "11": "November", "12": "December"}},
+}
+
+// numbered is a Choice's options from..to (every step), keyed by number.
+func numbered(from, to int, format string, step ...int) map[string]string {
+	by := 1
+	if len(step) > 0 {
+		by = step[0]
+	}
+	out := map[string]string{}
+	for n := from; n <= to; n += by {
+		out[strconv.Itoa(n)] = fmt.Sprintf(format, n)
+	}
+	return out
+}
+
+var settledQuestion = watch.Question{
+	Instructions: "The text has two parts: PROMISED (what the sender owed) and LATER MESSAGE, from the same side. What does the later message do to the promise?",
+	Options: map[string]string{
+		"delivered": "It is about the same subject and contains the promised thing itself: the promised numbers, answer, link or confirmation.",
+		"moved":     "It says the promised thing will now come at a different time: postponed, rescheduled, moved to another day.",
+		"dropped":   "It says the promised thing is no longer needed, is cancelled, or will not be done.",
+		"none":      "None of these: a different subject, system or person, only related, partial, a plan or status, or it repeats the promise as it was.",
 	},
 }
 
-var settledModel = watch.Model{
-	Instructions: "The text has two parts: PROMISED (what the sender owed) and LATER MESSAGE, from the same side. Does the later message " +
-		"itself deliver exactly the promised thing, about the same subject?",
-	Criteria: &watch.Criteria{
-		True: "The later message is about the same subject as the promise and contains the promised thing itself: the promised " +
-			"numbers, answer, link or confirmation.",
-		False: "It is about a different subject, system or person, or only related, partial, a plan, or it repeats or moves the promise.",
-	},
+// waitsQuestion and waitsCriteria tell an offer from a promise: a sentence
+// that commits only once the person addressed acts first is not one.
+const waitsQuestion = "This sentence is from the message in `event.text`, sent by the bot account. Does what it offers happen only after " +
+	"the person it is addressed to approves, chooses, replies or acts first? The sentence: "
+
+var waitsCriteria = &watch.Criteria{
+	True: "It waits for the addressee: reply go and I'll run it, send me the link and I'll look, if you want I'll draft it, " +
+		"I'll do that once your merge request is in, a default that stands unless the addressee replies (if nobody objects, " +
+		"the call stays on Thursday), or it is text written for the addressee to send themselves.",
+	False: "It goes ahead without the addressee: the sender will do it anyway, after their own work, at a time, or when something else happens.",
 }
 
-// automaticAck is an acknowledgement a request queue tracks itself.
-var automaticAck = regexp.MustCompile(`(?i)^\W*got your request\b`)
+// promiseAsker asks the judge; tests replace it.
+type promiseAsker func(ctx context.Context, sub, model string, r watch.Recipe, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, float64, error)
 
-// promiseCue is a cheap filter before the judge: text with no word about the
-// future is never asked.
-var promiseCue = regexp.MustCompile(`(?i)\b(i'll|i will|we'll|we will|will|going to|checking|let me|tomorrow|tonight|later|today|soon|` +
-	`next|by|once|after|when|update|follow|remind|get back)\b`)
-
-// promiseJudge asks the judge; tests replace it.
-type promiseJudge func(ctx context.Context, sub string, m watch.ModelRef, view map[string]any) (float64, float64, error)
-
-func (d *Daemon) judge() promiseJudge {
+func (d *Daemon) asker() promiseAsker {
 	if d.promiseJudge != nil {
 		return d.promiseJudge
 	}
-	return d.watch.Broker().Judge
+	return d.watch.Broker().Ask
 }
+
+func (d *Daemon) ask(ctx context.Context, cfg PromiseFind, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, error) {
+	a, _, err := d.asker()(ctx, cfg.Subscriber, "", watch.Recipe{}, view, qs)
+	return a, err
+}
+
+const promiseCursorKey = "promise_find_cursor:"
 
 func (d *Daemon) runPromiseFind(ctx context.Context) {
 	cfg := d.promiseFind
@@ -90,96 +192,347 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 	if cfg.Zone == nil {
 		cfg.Zone = time.UTC
 	}
-	// From a little before now at start: a restart reads what came in while it was down only if the cursor is kept,
-	// and the sends of the minute before are read again (each is asked at most once: HasPromise, or no cue).
-	cursor, err := d.store.MessageSeq(ctx)
+	// The cursor is kept, so what came in while the daemon was down is read
+	// after a restart; the first start reads from now, and keeps that.
+	cursor, err := d.promiseCursor(ctx, cfg.Account)
 	if err != nil {
 		d.log.Warn("promises: off", "err", err)
 		return
 	}
 	t := time.NewTicker(promiseFindEvery)
 	defer t.Stop()
+	var retryAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-		}
-		next, err := d.findPromises(ctx, cfg, cursor, time.Now())
-		if err != nil && ctx.Err() == nil {
-			d.log.Warn("promises: finding failed", "err", err)
-		}
-		cursor = next
-		if err := d.settlePromises(ctx, cfg, time.Now()); err != nil && ctx.Err() == nil {
-			d.log.Warn("promises: settling failed", "err", err)
+		case now := <-t.C:
+			if now.Before(retryAt) {
+				continue
+			}
+			next, unread, findErr := d.findPromises(ctx, cfg, cursor, now)
+			if next != cursor {
+				cursor = next
+				if err := d.store.SetMeta(ctx, promiseCursorKey+cfg.Account, strconv.FormatInt(next, 10)); err != nil {
+					d.log.Warn("promises: cursor not kept", "err", err)
+				}
+			}
+			err := findErr
+			if err == nil {
+				err = d.settlePromises(ctx, cfg, now)
+			}
+			if err != nil && ctx.Err() == nil {
+				d.log.Warn("promises: will try again", "in", promiseRetry, "err", err)
+				retryAt = now.Add(promiseRetry)
+			}
+			d.promiseAlert(ctx, cfg, unread, findErr, now)
 		}
 	}
 }
 
-// findPromises asks about each text the account sent that reached the archive
-// after cursor, once it is promiseSettle old; it answers how far it got.
-func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64, now time.Time) (int64, error) {
+func (d *Daemon) promiseCursor(ctx context.Context, account string) (int64, error) {
+	v, err := d.store.GetMeta(ctx, promiseCursorKey+account)
+	if err != nil {
+		return 0, err
+	}
+	if v != "" {
+		return strconv.ParseInt(v, 10, 64)
+	}
+	seq, err := d.store.MessageSeq(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return seq, d.store.SetMeta(ctx, promiseCursorKey+account, strconv.FormatInt(seq, 10))
+}
+
+// findPromises reads each text the account sent that reached the archive
+// after cursor, once it is promiseSettle old; it answers how far it got. It
+// stops at the first message it could not read, for any reason, and answers
+// that message too: it stays unread, to be read again.
+func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64, now time.Time) (int64, *event.Message, error) {
 	senders, err := d.botSenderIDs(ctx, cfg.Account)
 	if err != nil {
-		return cursor, err
+		return cursor, nil, err
 	}
 	sent, seqs, err := d.store.SentBy(ctx, senders, cursor, 50)
 	if err != nil {
-		return cursor, err
+		return cursor, nil, err
 	}
 	for i, m := range sent {
 		if m.TS.After(now.Add(-promiseSettle)) {
 			break // its session's post may not be recorded yet
 		}
-		done, err := d.findPromise(ctx, cfg, m)
-		if err != nil || !done {
-			return cursor, err
+		if err := d.findPromise(ctx, cfg, m); err != nil {
+			return cursor, &m, fmt.Errorf("message %s: %w", m.ID, err)
 		}
 		cursor = seqs[i]
 	}
-	return cursor, nil
+	return cursor, nil, nil
 }
 
-// findPromise answers whether m was dealt with (an error from the judge leaves it for the next round).
-func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Message) (bool, error) {
-	text := strings.TrimSpace(m.Text)
-	if text == "" || automaticAck.MatchString(text) || !promiseCue.MatchString(text) {
+// skipPromise is what is known without reading: nothing to read, a card (the
+// bot's status and approval cards), one of the request queue's own posts, or a
+// message read already.
+func (d *Daemon) skipPromise(ctx context.Context, m event.Message) (bool, error) {
+	if strings.TrimSpace(m.Text) == "" || m.Kind == event.KindCard {
 		return true, nil
 	}
-	if had, err := d.store.HasPromise(ctx, m.ID); err != nil || had {
-		return err == nil, err
+	if queue, err := d.store.IsBotRequestPost(ctx, m.ID); err != nil || queue {
+		return queue, err
 	}
-	p, _, err := d.judge()(ctx, cfg.Subscriber, watch.ModelRef{Name: "promise", Spec: promiseModel},
-		map[string]any{"source": m.Platform, "kind": "message", "text": clipText(text, 4000), "chat_type": m.ChatType})
-	if err != nil {
-		d.log.Info("promises: not judged, will try again", "message", m.ID, "err", err)
-		return false, nil
+	return d.store.HasPromise(ctx, m.ID)
+}
+
+// findPromise reads m and records what it promises; an error leaves it
+// unread.
+func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Message) error {
+	if skip, err := d.skipPromise(ctx, m); err != nil || skip {
+		return err
 	}
-	if p < promiseYes {
-		return true, nil
+	found, err := d.readPromise(ctx, cfg, m)
+	if err != nil || found == nil {
+		return err
 	}
-	owner := store.Promise{Account: cfg.Account, ChatID: m.ChatID, RootID: firstOf(m.ReplyTo, m.ID), MessageID: m.ID,
-		What: promiseSentence(text)}
+	owner := store.Promise{Account: cfg.Account, ChatID: m.ChatID, RootID: firstOf(m.ReplyTo, m.ID), MessageID: m.ID}
 	if post, ok, err := d.store.PostOf(ctx, m.ID); err != nil {
-		return false, err
+		return err
 	} else if ok {
 		owner.Target, owner.Session = post.Target, post.Session
 	} else if d.promiseFallback != "" {
 		owner.Target, owner.Session = d.promiseFallback, "runtime:"+cfg.Account
 	} else {
-		return true, nil
+		return nil
 	}
-	due := PromiseDue(text, m.TS, cfg.Zone)
-	got, err := d.store.AddPromise(ctx, owner, due, time.Now())
+	owner.What, owner.DueAssumed = found.What, found.Assumed
+	got, err := d.store.AddPromise(ctx, owner, found.Due, time.Now())
 	if err != nil {
-		return false, err
+		return err
 	}
-	d.log.Info("promise: found", "promise", got.ID, "message", m.ID, "session", got.Session, "due", got.Due, "p", p)
-	return true, nil
+	d.log.Info("promise: found", "promise", got.ID, "message", m.ID, "session", got.Session, "due", got.Due, "assumed", found.Assumed)
+	return nil
+}
+
+// foundPromise is the promise read from a message.
+type foundPromise struct {
+	What    string
+	Due     time.Time
+	Assumed bool
+}
+
+// sentenceScore is the judge on one sentence: does it promise (P), and does
+// that wait for the addressee (Waits).
+type sentenceScore struct{ P, Waits float64 }
+
+func (s sentenceScore) score() float64 { return s.P * (1 - s.Waits) }
+
+// readPromise asks the judge what m promises: whether it may promise anything,
+// then which of its sentences do, and when that is due.
+// nil: no promise. An error means read it again later.
+func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Message) (*foundPromise, error) {
+	text := clipText(strings.TrimSpace(m.Text), 4000)
+	view := map[string]any{"source": m.Platform, "kind": "message", "text": text, "chat_type": m.ChatType}
+	a, err := d.ask(ctx, cfg, view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
+	if err != nil || a["promise"].P < promiseMaybe {
+		return nil, err
+	}
+	sentences := splitSentences(text)
+	sentences = sentences[max(0, len(sentences)-maxSentences):]
+	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
+	if err != nil {
+		return nil, err
+	}
+	what := promiseWhat(sentences, scores)
+	if what == "" {
+		return nil, nil
+	}
+	due, assumed, err := d.readDue(ctx, cfg, text, what, m.TS)
+	if err != nil {
+		return nil, err
+	}
+	return &foundPromise{What: what, Due: due, Assumed: assumed}, nil
+}
+
+// promiseWhat is what a message promises, in its own sentences: those that
+// promise without waiting for the addressee. "": none.
+func promiseWhat(sentences []string, scores []sentenceScore) string {
+	var picked []string
+	for i, s := range scores {
+		if s.score() >= sentenceYes {
+			picked = append(picked, sentences[i])
+		}
+	}
+	return clipText(strings.Join(picked, " "), 300)
+}
+
+// sentenceScores asks, in one call, whether each sentence promises something
+// and whether that waits for the addressee.
+func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, view map[string]any, sentences []string) ([]sentenceScore, error) {
+	qs := map[string]watch.Question{}
+	for i, s := range sentences {
+		quoted := strconv.Quote(s)
+		qs["p"+strconv.Itoa(i)] = watch.Question{Instructions: sentenceQuestion + quoted, Criteria: promiseCriteria}
+		qs["w"+strconv.Itoa(i)] = watch.Question{Instructions: waitsQuestion + quoted, Criteria: waitsCriteria}
+	}
+	a, err := d.ask(ctx, cfg, view, qs)
+	if err != nil {
+		return nil, err
+	}
+	scores := make([]sentenceScore, len(sentences))
+	for i := range sentences {
+		scores[i] = sentenceScore{P: a["p"+strconv.Itoa(i)].P, Waits: a["w"+strconv.Itoa(i)].P}
+	}
+	return scores, nil
+}
+
+// sentenceEnd is a sentence with its end: a line break, 。！？, or .!? before
+// a space or the end of the text ("v1.2" and "!42" do not end one).
+var sentenceEnd = regexp.MustCompile(`(?s).*?(?:[\n。！？]|[.!?](?:[\s\v\x{85}\pZ]|$)|$)`)
+
+// splitSentences cuts text into sentences, in any script; pieces without a
+// letter are dropped.
+func splitSentences(text string) []string {
+	var out []string
+	for _, s := range sentenceEnd.FindAllString(text, -1) {
+		if s = strings.Join(strings.Fields(s), " "); strings.IndexFunc(s, unicode.IsLetter) >= 0 {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{strings.Join(strings.Fields(text), " ")}
+	}
+	return out
+}
+
+// readDue asks when the promise in sentence is due, and works out the time in
+// cfg.Zone. With nothing stated, or answers that are not sure, it is the end of
+// the next working day, assumed.
+func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence string, sent time.Time) (time.Time, bool, error) {
+	a, err := d.ask(ctx, cfg, map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	due, ok := dueFrom(a, sent.In(cfg.Zone))
+	if !ok {
+		return endOfNextWorkingDay(sent.In(cfg.Zone)), true, nil
+	}
+	return due, false, nil
+}
+
+// endOfDay is when a day ends for a promise: 6pm. soon is "shortly" or "in a
+// bit" with no time given, and minutes "a few minutes" with no number.
+const (
+	endOfDay = 18
+	soon     = 3 * time.Hour
+	minutes  = 30 * time.Minute
+)
+
+var dayTimes = map[string]int{"morning": 9, "noon": 12, "afternoon": 15, "evening": endOfDay, "night": 21}
+
+// dueFrom is the calendar arithmetic on the judge's choices, from now (the
+// message's time, in the promise zone); ok is false when nothing usable was
+// stated. It never answers a time before now.
+func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
+	pick := func(id string) string { // "" when unsure
+		if a[id].Confidence < dueSure {
+			return ""
+		}
+		return a[id].Choice
+	}
+	num := func(id string) (int, bool) { n, err := strconv.Atoi(pick(id)); return n, err == nil }
+	day := pick("day")
+	if mins, ok := num("within"); ok && (day == "minutes" || day == "hours") {
+		return now.Add(time.Duration(mins) * time.Minute), true
+	}
+	switch day {
+	case "minutes":
+		return now.Add(minutes), true // "in a few minutes"
+	case "hours":
+		return now.Add(soon), true // "shortly"
+	}
+	// A sure day with no (or an unsure) time of day ends at endOfDay.
+	hour, minute, stated := endOfDay, 0, true
+	if h, ok := num("hour"); pick("time") == "clock" && ok {
+		hour = h
+		if m, ok := num("minute"); ok {
+			minute = m
+		}
+	} else if t, ok := dayTimes[pick("time")]; ok {
+		hour = t
+	} else {
+		stated = false
+	}
+	y, mo, d := now.Date()
+	at := func(m time.Month, d int) time.Time { return time.Date(y, m, d, hour, minute, 0, 0, now.Location()) }
+	ahead := func(w time.Weekday, same int) int {
+		if n := (int(w) - int(now.Weekday()) + 7) % 7; n > 0 {
+			return n
+		}
+		return same
+	}
+	var due time.Time
+	switch day {
+	case "none":
+		if !stated {
+			return time.Time{}, false
+		}
+		if due = at(mo, d); !due.After(now) {
+			due = due.AddDate(0, 0, 1) // "at 5pm" said after 5pm
+		}
+		return due, true
+	case "today":
+		due = at(mo, d)
+	case "tomorrow":
+		due = at(mo, d+1)
+	case "day_after":
+		due = at(mo, d+2)
+	case "this_week":
+		due = at(mo, d+ahead(time.Friday, 0))
+	case "next_week":
+		due = at(mo, d+ahead(time.Monday, 7))
+	case "end_month":
+		due = at(mo+1, 0)
+	case "weeks":
+		n, ok := num("weeks")
+		if !ok {
+			return time.Time{}, false
+		}
+		due = at(mo, d+7*n)
+	case "date":
+		dom, okd := num("dom")
+		month, okm := num("month")
+		if due = at(time.Month(month), dom); !okd || !okm || due.Day() != dom {
+			return time.Time{}, false // not sure, or no such date
+		}
+		if due.Before(now.AddDate(0, 0, -1)) {
+			due = due.AddDate(1, 0, 0)
+		}
+	default: // a weekday; "event" and "" have no time of their own
+		w, ok := weekdays[day]
+		if !ok {
+			return time.Time{}, false
+		}
+		due = at(mo, d+ahead(w, 7))
+	}
+	if !due.After(now) {
+		due = now.Add(time.Hour) // later today, said after its time
+	}
+	return due, true
+}
+
+var weekdays = map[string]time.Weekday{"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
+
+// endOfNextWorkingDay is the default due time: endOfDay on the next weekday.
+func endOfNextWorkingDay(now time.Time) time.Time {
+	day := now.AddDate(0, 0, 1)
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+		day = day.AddDate(0, 0, 1)
+	}
+	return time.Date(day.Year(), day.Month(), day.Day(), endOfDay, 0, 0, 0, now.Location())
 }
 
 // settlePromises reads each open promise's chat since it was last read, and
-// ends the promise when the judge says a message settled it.
+// ends or moves the promise when the judge is sure a message delivered, moved
+// or dropped it.
 func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.Time) error {
 	open, err := d.store.Promises(ctx, cfg.Account, false)
 	if err != nil || len(open) == 0 {
@@ -210,36 +563,67 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 		if err != nil {
 			return err
 		}
-		checked, settled := from, false
+		checked, closed := from, false
 		for i, m := range later {
 			if m.ID == p.MessageID || (made.ThreadID != "" && m.ThreadID != made.ThreadID) || strings.TrimSpace(m.Text) == "" || !ours(m) {
 				checked = seqs[i]
 				continue
 			}
-			yes, _, err := d.judge()(ctx, cfg.Subscriber, watch.ModelRef{Name: "promise-settled", Spec: settledModel},
-				map[string]any{"source": m.Platform, "kind": "message", "subject": p.What, "text": clipText("PROMISED: "+p.What+"\n\nLATER MESSAGE:\n"+m.Text, 4000),
-					"actor": map[string]any{"name": m.Sender.DisplayName, "id": m.Sender.PlatformUserID}})
+			closed, err = d.settlePromise(ctx, cfg, p, m, now)
 			if err != nil {
-				break // read it again next round
+				if checked != from {
+					_ = d.store.PromiseChecked(ctx, p.ID, checked)
+				}
+				return err // no answer: the round stops, and this pair is asked again
 			}
 			checked = seqs[i]
-			if yes >= settledYes {
-				reason := fmt.Sprintf("settled by %s (judge %.2f)", m.ID, yes)
-				if err := d.store.EndPromise(ctx, p.ID, store.PromiseDone, reason, now); err != nil {
-					return err
-				}
-				d.log.Info("promise: settled", "promise", p.ID, "by", m.ID, "p", yes)
-				settled = true
+			if closed {
 				break
 			}
 		}
-		if !settled && checked != from {
+		if !closed && checked != from {
 			if err := d.store.PromiseChecked(ctx, p.ID, checked); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// settlePromise asks what m does to p and acts on a sure answer; closed is
+// true when p ended (done or dropped). A moved promise stays open, due anew.
+func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Promise, m event.Message, now time.Time) (bool, error) {
+	text := clipText("PROMISED: "+p.What+"\n\nLATER MESSAGE:\n"+m.Text, 4000)
+	a, err := d.ask(ctx, cfg, map[string]any{"source": m.Platform, "kind": "message", "subject": p.What, "text": text,
+		"actor": map[string]any{"name": m.Sender.DisplayName, "id": m.Sender.PlatformUserID}}, map[string]watch.Question{"settled": settledQuestion})
+	if err != nil {
+		return false, err
+	}
+	what, sure := a["settled"].Choice, a["settled"].Probs[a["settled"].Choice]
+	if sure < settledYes || what == "none" {
+		return false, nil
+	}
+	reason := fmt.Sprintf("%s by %s (judge %.2f)", what, m.ID, sure)
+	switch what {
+	case "delivered":
+		err = d.store.EndPromise(ctx, p.ID, store.PromiseDone, reason, now)
+	case "dropped":
+		err = d.store.EndPromise(ctx, p.ID, store.PromiseDropped, reason, now)
+	case "moved":
+		due, assumed, derr := d.readDue(ctx, cfg, m.Text, p.What, m.TS)
+		if derr != nil {
+			return false, derr
+		}
+		if assumed {
+			return false, nil // moved, but to no time it said: leave it as it was
+		}
+		err = d.store.MovePromise(ctx, p.ID, due, store.PromiseGrace, reason, now)
+	}
+	if err != nil {
+		return false, err
+	}
+	d.log.Info("promise: "+what, "promise", p.ID, "by", m.ID, "p", sure)
+	return what != "moved", nil
 }
 
 func firstOf(v ...string) string {
@@ -251,112 +635,57 @@ func firstOf(v ...string) string {
 	return ""
 }
 
+// clipText keeps at most n bytes of s, without cutting a character.
 func clipText(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
 	return s[:n]
 }
 
-var sentenceSplit = regexp.MustCompile(`[^.!?\n]*`)
+// openAlert is the alert sent and not yet cleared, kept in the store so a
+// restart still sends its recovery.
+type openAlert struct{ Since, Last time.Time }
 
-var promiseWords = regexp.MustCompile(`(?i)\b(i'll|i will|we'll|we will|will|i'm checking|we're checking|checking with|let me|remind)\b`)
-
-// promiseSentence is the sentence that promises, or the start of the text.
-func promiseSentence(text string) string {
-	for _, s := range sentenceSplit.FindAllString(text, -1) {
-		if promiseWords.MatchString(s) {
-			return clipText(strings.Join(strings.Fields(s), " "), 300)
-		}
+// promiseAlert wakes the alert target when the oldest unread message (unread,
+// stopped by err) is over promiseStale old: once, again every
+// promiseAlertEvery while that lasts, and once more when it is read.
+func (d *Daemon) promiseAlert(ctx context.Context, cfg PromiseFind, unread *event.Message, err error, now time.Time) {
+	key := promiseAlertKey + cfg.Account
+	var open openAlert
+	if v, _ := d.store.GetMeta(ctx, key); v != "" {
+		_ = json.Unmarshal([]byte(v), &open)
 	}
-	return clipText(strings.Join(strings.Fields(text), " "), 300)
-}
-
-var (
-	reInMinutes = regexp.MustCompile(`(?i)\b(?:in|for|within) (\d{1,3}) ?(min|minute|minutes|hour|hours|hr|hrs)\b`)
-	reClock     = regexp.MustCompile(`(?i)\b(\d{1,2})(?:[:.](\d{2}))? ?(am|pm)\b|\b(\d{1,2}):(\d{2})\b`)
-	reDate      = regexp.MustCompile(`(?i)\b(\d{1,2}) (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b`)
-	reWeekday   = regexp.MustCompile(`(?i)\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b`)
-	months      = map[string]time.Month{"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
-	weekdays    = map[string]time.Weekday{"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
-)
-
-// endOfDay is when "today" ends for a promise: 6pm.
-const endOfDay = 18
-
-// PromiseDue is when a promise in text, sent at sent, is due in zone: a stated
-// day and time when there is one, else the end of the next working day.
-func PromiseDue(text string, sent time.Time, zone *time.Location) time.Time {
-	now := sent.In(zone)
-	lower := strings.ToLower(text)
-	if m := reInMinutes.FindStringSubmatch(lower); m != nil {
-		n, _ := strconv.Atoi(m[1])
-		unit := time.Minute
-		if strings.HasPrefix(m[2], "h") {
-			unit = time.Hour
-		}
-		return now.Add(time.Duration(n) * unit)
-	}
-	day, dated := now, false
+	alerted := !open.Last.IsZero()
+	var id, text string
 	switch {
-	case reDate.MatchString(lower):
-		m := reDate.FindStringSubmatch(lower)
-		n, _ := strconv.Atoi(m[1])
-		day = time.Date(now.Year(), months[m[2][:3]], n, 0, 0, 0, 0, zone)
-		if day.Before(now.AddDate(0, 0, -1)) {
-			day = day.AddDate(1, 0, 0)
+	case cfg.AlertTarget == "" || ctx.Err() != nil:
+		return
+	case unread != nil && now.Sub(unread.TS) >= promiseStale && (!alerted || now.Sub(open.Last) >= promiseAlertEvery):
+		if !alerted {
+			open.Since = unread.TS
 		}
-		dated = true
-	case strings.Contains(lower, "tomorrow"):
-		day, dated = now.AddDate(0, 0, 1), true
-	case strings.Contains(lower, "today") || strings.Contains(lower, "tonight") || strings.Contains(lower, "this afternoon") ||
-		strings.Contains(lower, "later") || strings.Contains(lower, "end of day") || strings.Contains(lower, "eod"):
-		dated = true
-	case reWeekday.MatchString(lower):
-		want := weekdays[reWeekday.FindStringSubmatch(lower)[1]]
-		ahead := (int(want) - int(now.Weekday()) + 7) % 7
-		if ahead == 0 {
-			ahead = 7
-		}
-		day, dated = now.AddDate(0, 0, ahead), true
+		open.Last = now
+		id = fmt.Sprintf("promise-alert-%d-%d", open.Since.Unix(), now.Unix())
+		text = fmt.Sprintf("Switchboard's promise finder for %s cannot read message %s, sent %s: %v. Nothing is dropped: "+
+			"it and the messages after it wait, and are read when the judge answers.", cfg.Account, unread.ID,
+			unread.TS.UTC().Format(time.RFC3339), err)
+	case unread == nil && err == nil && alerted:
+		id = fmt.Sprintf("promise-alert-%d-ok", open.Since.Unix())
+		text = fmt.Sprintf("Switchboard's promise finder for %s is reading again; the messages that waited are read.", cfg.Account)
+		open = openAlert{}
+	default:
+		return
 	}
-	hour, minute, timed := endOfDay, 0, false
-	if strings.Contains(lower, "tonight") {
-		hour = 21
+	body, _ := json.Marshal(map[string]any{"id": id, "kind": AlertWakeKind, "source": "promises", "owner": cfg.AlertOwner,
+		"text": text, "recovered": open.Last.IsZero()})
+	state, _ := json.Marshal(open)
+	if _, err := d.store.AppendWake(ctx, cfg.AlertTarget, id, "switchboard", body, now); err != nil {
+		d.log.Warn("promises: alert not sent", "err", err)
+	} else if err := d.store.SetMeta(ctx, key, string(state)); err != nil {
+		d.log.Warn("promises: alert state not kept", "err", err)
 	}
-	if m := reClock.FindStringSubmatch(lower); m != nil {
-		if m[1] != "" {
-			hour, _ = strconv.Atoi(m[1])
-			minute, _ = strconv.Atoi(m[2])
-			if strings.EqualFold(m[3], "pm") && hour < 12 {
-				hour += 12
-			}
-			if strings.EqualFold(m[3], "am") && hour == 12 {
-				hour = 0
-			}
-		} else {
-			hour, _ = strconv.Atoi(m[4])
-			minute, _ = strconv.Atoi(m[5])
-		}
-		timed = hour < 24 && minute < 60
-		if !timed {
-			hour, minute = endOfDay, 0
-		}
-	}
-	if !dated && !timed {
-		return endOfNextWorkingDay(now)
-	}
-	due := time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, zone)
-	if !dated && due.Before(now) {
-		due = due.AddDate(0, 0, 1) // "at 5pm" said after 5pm
-	}
-	return due
-}
-
-func endOfNextWorkingDay(now time.Time) time.Time {
-	day := now.AddDate(0, 0, 1)
-	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
-		day = day.AddDate(0, 0, 1)
-	}
-	return time.Date(day.Year(), day.Month(), day.Day(), endOfDay, 0, 0, 0, now.Location())
 }

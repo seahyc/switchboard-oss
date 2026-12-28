@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -79,7 +80,7 @@ func TestPromiseWakesItsOwner(t *testing.T) {
 	}
 	// Moved: it wakes again at the new time, as if new.
 	later := due.Add(24 * time.Hour)
-	if err := d.store.MovePromise(ctx, p.ID, later, "they asked for tomorrow", due.Add(3*time.Hour)); err != nil {
+	if err := d.store.MovePromise(ctx, p.ID, later, store.PromiseGrace, "they asked for tomorrow", due.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.wakePromises(ctx, later.Add(store.PromiseGrace)); err != nil {
@@ -105,5 +106,69 @@ func TestPromiseWakesItsOwner(t *testing.T) {
 	all, _ := d.store.Promises(ctx, "", true)
 	if len(open) != 0 || len(all) != 1 || all[0].State != store.PromiseDone || all[0].Reason != "posted in the thread" {
 		t.Fatalf("open %+v, all %+v", open, all)
+	}
+}
+
+// The owner's own move to now wakes it at once; a move read from a message
+// waits PromiseGrace. A promise found after its due time is woken once, then
+// again PromiseAgain after that wake, not twice at once.
+func TestPromiseMovedNowAndFoundLate(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	found := time.Date(2026, 12, 28, 13, 34, 0, 0, time.UTC)
+	p, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", ChatID: "lark:oc_1", MessageID: "lark:om_notes",
+		Target: "t3", Session: "t3:abc", What: "send the notes"}, found.Add(24*time.Hour), found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isDue := func(at time.Time) bool {
+		due, _ := d.store.DuePromises(ctx, at)
+		return len(due) == 1 && due[0].ID == p.ID
+	}
+	if err := d.store.MovePromise(ctx, p.ID, found, store.PromiseGrace, "a later message moved it", found); err != nil {
+		t.Fatal(err)
+	}
+	if isDue(found) || !isDue(found.Add(store.PromiseGrace)) {
+		t.Fatal("a move read from a message does not wait its grace")
+	}
+	if err := d.store.MovePromise(ctx, p.ID, found, 0, "now", found); err != nil {
+		t.Fatal(err)
+	}
+	if !isDue(found) {
+		t.Fatal("the owner's move to now does not wake at once")
+	}
+	if err := d.store.EndPromise(ctx, p.ID, store.PromiseDone, "sent", found); err != nil {
+		t.Fatal(err)
+	}
+	// Found late: due an hour before it was recorded, so the first wake is
+	// at once and the second PromiseAgain after it.
+	late, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", ChatID: "lark:oc_1", MessageID: "lark:om_other",
+		Target: "t3", Session: "t3:abc", What: "check the logs"}, found.Add(-time.Hour), found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	woken := func() int {
+		page, _ := d.store.Wakes(ctx, "t3", 0, 100)
+		n := 0
+		for _, w := range page.Wakes {
+			if strings.HasPrefix(w.ID, fmt.Sprintf("promise-%d-", late.ID)) {
+				n++
+			}
+		}
+		return n
+	}
+	for i, c := range []struct {
+		at   time.Time
+		want int
+	}{{found, 1}, {found.Add(time.Minute), 1}, {found.Add(store.PromiseAgain - time.Second), 1}, {found.Add(store.PromiseAgain), 2}} {
+		if err := d.wakePromises(ctx, c.at); err != nil {
+			t.Fatal(err)
+		}
+		if got := woken(); got != c.want {
+			t.Fatalf("step %d: %d wakes, want %d", i, got, c.want)
+		}
 	}
 }
