@@ -83,3 +83,37 @@ func TestConversationsThroughTheirCredentials(t *testing.T) {
 		t.Errorf("released twice: %d", got)
 	}
 }
+
+// A promise is recorded, listed, moved and ended only through a credential
+// that acts as the account; it needs a target where its owner is woken.
+func TestPromisesThroughTheirCredentials(t *testing.T) {
+	srv := wakeServer(t)
+	add := `{"account":"lark:ou_bot","chat_id":"lark:oc_1","message_id":"lark:om_1","session":"s1","what":"post the numbers","due":"2026-12-29T10:30:00Z"}`
+	for _, c := range []struct {
+		name, method, path, token, body string
+		want                            int
+	}{
+		{"a runtime adds", "POST", "/conversations/promises", "rt", add, 200},
+		{"no target", "POST", "/conversations/promises", "tc", add, 403},
+		{"not the account's", "POST", "/conversations/promises", "e2e", add, 403},
+		{"a reader cannot add", "POST", "/conversations/promises", "reader", add, 403},
+		{"no due time", "POST", "/conversations/promises", "rt", `{"account":"lark:ou_bot","chat_id":"lark:oc_1","message_id":"lark:om_1","session":"s1","what":"x","due":"tomorrow"}`, 400},
+		{"move without a reason", "POST", "/conversations/promises/update", "rt", `{"id":1,"due":"2026-12-30T10:30:00Z"}`, 400},
+		{"another credential cannot end it", "POST", "/conversations/promises/update", "e2e", `{"id":1,"state":"done","reason":"x"}`, 403},
+		{"move", "POST", "/conversations/promises/update", "rt", `{"id":1,"due":"2026-12-30T10:30:00Z","reason":"asked for Wednesday"}`, 200},
+		{"neither", "POST", "/conversations/promises/update", "rt", `{"id":1,"state":"open","reason":"x"}`, 400},
+		{"done", "POST", "/conversations/promises/update", "tc", `{"id":1,"state":"done","reason":"posted"}`, 200},
+		{"done twice", "POST", "/conversations/promises/update", "rt", `{"id":1,"state":"dropped","reason":"x"}`, 409},
+	} {
+		if got, body := call(t, srv, c.method, c.path, c.token, c.body); got != c.want {
+			t.Errorf("%s: %d %v, want %d", c.name, got, body, c.want)
+		}
+	}
+	for _, token := range []string{"reader", "rt", "admin"} {
+		_, body := call(t, srv, "GET", "/conversations/promises?all=1", token, "")
+		ps, _ := body["promises"].([]any)
+		if len(ps) != 1 || ps[0].(map[string]any)["state"] != "done" || ps[0].(map[string]any)["target"] != "chris" {
+			t.Errorf("%s sees %v", token, body)
+		}
+	}
+}

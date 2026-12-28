@@ -1,0 +1,207 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Promises: what an agent said, as a bot account, that it would do later
+// (docs/CONVERSATIONS.md, "Promises"). Each is kept with the message that made
+// it, who owes it and when. The owner's own scheduler wakes it at the due
+// time; the daemon is the safety net. If the promise is still open a little
+// after the due time it wakes the owner's target, and later the fallback
+// target too. A promise ends only when its owner says it was kept, moved or
+// dropped. Whether a message promised something is for the
+// owner to decide; the record and the timer are code.
+const promiseSchema = `
+CREATE TABLE IF NOT EXISTS conversation_promises (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    account    TEXT NOT NULL,
+    chat_id    TEXT NOT NULL,
+    root_id    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    session    TEXT NOT NULL,
+    what       TEXT NOT NULL,
+    due        TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    reminded   INTEGER NOT NULL DEFAULT 0,
+    next_wake  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_promises_wake ON conversation_promises(state, next_wake);
+`
+
+// States of a promise.
+const (
+	PromiseOpen    = "open"
+	PromiseDone    = "done"    // kept
+	PromiseDropped = "dropped" // no longer owed, with a reason
+)
+
+// PromiseGrace is how long after the due time the daemon first wakes the owner
+// of a promise still open: its own scheduler had that long. PromiseAgain is how
+// long after that it wakes it, and the fallback, a second time.
+const (
+	PromiseGrace = 10 * time.Minute
+	PromiseAgain = 30 * time.Minute
+)
+
+// ErrNoPromise: no such promise, or not one the caller may see.
+var ErrNoPromise = errors.New("no such promise")
+
+// Promise is one thing an agent said it would do.
+type Promise struct {
+	ID        int64  `json:"id"`
+	Account   string `json:"account"`
+	ChatID    string `json:"chat_id"`
+	RootID    string `json:"root_id,omitempty"`
+	MessageID string `json:"message_id"`
+	Target    string `json:"target"`
+	Session   string `json:"session"`
+	What      string `json:"what"`
+	Due       string `json:"due"`
+	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
+	// Reminded is how many times the owner was woken for it.
+	Reminded  int    `json:"reminded"`
+	NextWake  string `json:"next_wake,omitempty"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// dueStamp is a fixed-width time, so stored times compare as text.
+func dueStamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
+
+const promiseColumns = `id, account, chat_id, root_id, message_id, target, session, what, due, state, reason, reminded, next_wake, created_at, updated_at`
+
+func scanPromise(row interface{ Scan(...any) error }) (Promise, error) {
+	var p Promise
+	err := row.Scan(&p.ID, &p.Account, &p.ChatID, &p.RootID, &p.MessageID, &p.Target, &p.Session, &p.What, &p.Due, &p.State,
+		&p.Reason, &p.Reminded, &p.NextWake, &p.CreatedAt, &p.UpdatedAt)
+	return p, err
+}
+
+// AddPromise records an open promise due at due. The same message promising
+// the same thing to the same owner is recorded once.
+func (s *Store) AddPromise(ctx context.Context, p Promise, due, now time.Time) (Promise, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+promiseColumns+` FROM conversation_promises
+		WHERE account = ? AND message_id = ? AND session = ? AND what = ? AND state = ?`, p.Account, p.MessageID, p.Session, p.What, PromiseOpen)
+	if old, err := scanPromise(row); err == nil {
+		return old, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Promise{}, fmt.Errorf("promise: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO conversation_promises
+		(account, chat_id, root_id, message_id, target, session, what, due, state, next_wake, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.Account, p.ChatID, p.RootID, p.MessageID, p.Target, p.Session, p.What,
+		dueStamp(due), PromiseOpen, dueStamp(due.Add(PromiseGrace)), stamp(now), stamp(now))
+	if err != nil {
+		return Promise{}, fmt.Errorf("promise: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	out, _, err := s.PromiseByID(ctx, id)
+	return out, err
+}
+
+// PromiseByID reads one promise.
+func (s *Store) PromiseByID(ctx context.Context, id int64) (Promise, bool, error) {
+	p, err := scanPromise(s.db.QueryRowContext(ctx, `SELECT `+promiseColumns+` FROM conversation_promises WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Promise{}, false, nil
+	}
+	if err != nil {
+		return Promise{}, false, fmt.Errorf("promise %d: %w", id, err)
+	}
+	return p, true, nil
+}
+
+// Promises lists an account's promises (every account's with account ""),
+// open ones only unless all, soonest due first.
+func (s *Store) Promises(ctx context.Context, account string, all bool) ([]Promise, error) {
+	q := `SELECT ` + promiseColumns + ` FROM conversation_promises WHERE (? = '' OR account = ?)`
+	args := []any{account, account}
+	if !all {
+		q += ` AND state = ?`
+		args = append(args, PromiseOpen)
+	}
+	rows, err := s.db.QueryContext(ctx, q+` ORDER BY state = 'open' DESC, due, id LIMIT 500`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("promises: %w", err)
+	}
+	defer rows.Close()
+	out := []Promise{}
+	for rows.Next() {
+		p, err := scanPromise(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// EndPromise marks an open promise kept (done) or dropped, with the reason.
+func (s *Store) EndPromise(ctx context.Context, id int64, state, reason string, now time.Time) error {
+	if state != PromiseDone && state != PromiseDropped {
+		return fmt.Errorf("a promise ends %q or %q", PromiseDone, PromiseDropped)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET state = ?, reason = ?, next_wake = '', updated_at = ?
+		WHERE id = ? AND state = ?`, state, reason, stamp(now), id, PromiseOpen)
+	return oneChanged(res, err, id)
+}
+
+// MovePromise gives an open promise a new due time; it wakes its owner as if new.
+func (s *Store) MovePromise(ctx context.Context, id int64, due time.Time, reason string, now time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET due = ?, next_wake = ?, reminded = 0, reason = ?, updated_at = ?
+		WHERE id = ? AND state = ?`, dueStamp(due), dueStamp(due.Add(PromiseGrace)), reason, stamp(now), id, PromiseOpen)
+	return oneChanged(res, err, id)
+}
+
+func oneChanged(res sql.Result, err error, id int64) error {
+	if err != nil {
+		return fmt.Errorf("promise %d: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w (%d), or it is not open", ErrNoPromise, id)
+	}
+	return nil
+}
+
+// DuePromises are the open promises whose owner is to be woken now.
+func (s *Store) DuePromises(ctx context.Context, now time.Time) ([]Promise, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+promiseColumns+` FROM conversation_promises
+		WHERE state = ? AND next_wake != '' AND next_wake <= ? ORDER BY next_wake LIMIT 100`, PromiseOpen, dueStamp(now))
+	if err != nil {
+		return nil, fmt.Errorf("due promises: %w", err)
+	}
+	defer rows.Close()
+	var out []Promise
+	for rows.Next() {
+		p, err := scanPromise(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// PromiseWoken records that the owner was woken for p: next PromiseAgain
+// later, then no more until it is moved.
+func (s *Store) PromiseWoken(ctx context.Context, p Promise, now time.Time) error {
+	next := ""
+	if p.Reminded == 0 {
+		if due, err := time.Parse(time.RFC3339, p.Due); err == nil {
+			next = dueStamp(due.Add(PromiseGrace + PromiseAgain))
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET reminded = reminded + 1, next_wake = ?, updated_at = ?
+		WHERE id = ? AND state = ? AND reminded = ?`, next, stamp(now), p.ID, PromiseOpen, p.Reminded)
+	return err
+}

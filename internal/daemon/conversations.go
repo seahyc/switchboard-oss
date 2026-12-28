@@ -129,6 +129,9 @@ func (d *Daemon) routeConversations(ctx context.Context, now time.Time) error {
 	}
 	d.convMu.Lock()
 	defer d.convMu.Unlock()
+	if err := d.wakePromises(ctx, now); err != nil {
+		d.log.Warn("promises: waking failed", "err", err)
+	}
 	holds, err := d.store.Holds(ctx, "", false, now)
 	if err != nil {
 		return err
@@ -184,6 +187,39 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 		d.log.Info("conversation: no answer in time, passed to the runtime", "hold", h.ID, "messages", passed)
 	}
 	return err
+}
+
+// wakePromises is the safety net under each owner's own scheduler: it wakes
+// the owner of a promise still open store.PromiseGrace after the due time, and
+// store.PromiseAgain later wakes it and the fallback target (the account's
+// runtime), for an owner whose machine is off. The wake id names the promise
+// and the time it is for, so a retry after a crash is the same wake.
+func (d *Daemon) wakePromises(ctx context.Context, now time.Time) error {
+	due, err := d.store.DuePromises(ctx, now)
+	if err != nil {
+		return err
+	}
+	for _, p := range due {
+		id := fmt.Sprintf("promise-%d-%d", p.ID, p.Reminded+1)
+		body, err := json.Marshal(api.PromiseWake{ID: id, Kind: api.PromiseWakeKind, Promise: p, Again: p.Reminded > 0})
+		if err != nil {
+			return err
+		}
+		targets := []string{p.Target}
+		if fb := d.promiseFallback; p.Reminded > 0 && fb != "" && fb != p.Target {
+			targets = append(targets, fb)
+		}
+		for _, target := range targets {
+			if _, err := d.store.AppendWake(ctx, target, id, "switchboard", body, now); err != nil {
+				return err
+			}
+		}
+		if err := d.store.PromiseWoken(ctx, p, now); err != nil {
+			return err
+		}
+		d.log.Info("promise: still open, owner woken", "promise", p.ID, "targets", targets, "again", p.Reminded > 0)
+	}
+	return nil
 }
 
 // wakeSafe makes a message id fit a wake's id.

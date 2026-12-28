@@ -72,6 +72,22 @@ only when it mentions the bot. Switchboard therefore reads the threads that
 sessions posted in during the last 14 days, and those held, from Lark about once
 a minute, so their replies reach the archive like any other message.
 
+## Promises
+
+A session that tells someone, as the bot, that it will do something later ("we'll
+post the numbers here tomorrow at 6:30pm") records a promise: the message, what
+was promised, and when it is due. The session's own scheduler wakes it at the
+due time. Switchboard is the safety net, for a scheduler that did not run or a
+machine that was off. If the promise is still open 10 minutes after the due
+time, Switchboard wakes the session's target (`kind: "conversation.promise"`, id
+`promise-<id>-1`). If it is still open 30 minutes after that, it wakes the
+target again, and with `-promise-fallback` the bot account's runtime too
+(`again: true`, id `promise-<id>-2`). A promise stays open until the session
+marks it `done` or `dropped`, or moves it, each with a reason. A move starts the
+timer again from the new due time. Whether a message promised something is for
+the session to say. The record and the timer are Switchboard's, so a promise
+survives restarts and nobody has to remember it.
+
 ## Endpoints
 
 A credential needs `send_as` for the account; holding also needs `wake_target`,
@@ -84,6 +100,9 @@ where the messages go ([SUBSCRIBERS.md](SUBSCRIBERS.md)).
 | `POST /conversations/release` | `{id, note?}`. What was waiting is passed. |
 | `POST /conversations/turn` | `{account, message_id, state}`: `answered` or `passed`. |
 | `GET /conversations?account=&chat_id=&days=&all=1` | active holds (ended ones too with `all=1`) and recent posts. Readers and the administrator may call it as well. |
+| `POST /conversations/promises` | `{account, chat_id, message_id, session, what, due, root_id?}`. `due` is an RFC 3339 time within a year. The same open promise from the same message and session is recorded once. Answers `{promise}`. |
+| `GET /conversations/promises?account=&all=1` | open promises, soonest due first (every state with `all=1`). Readers and the administrator may call it as well. |
+| `POST /conversations/promises/update` | `{id, reason}` with `due` (move it) or `state`: `done` or `dropped`. |
 | `GET /conversations/route?account=&message_id=` | `{held?, state?, later?}`: who answers a message now. `state` is `waiting` with `held`, else `answered`, `passed` or absent. `later` lists what the bot and its owner have said in the message's thread since (`[{id, by: "bot"\|"owner", ts}]`), so that a runtime waiting to answer can see it is settled; the thread is read from the platform for it, at most every 5 minutes. With `&link=1`, `link` opens the message in the platform's own app. |
 
 Switchboard records the approval; it does not judge it. Whether a session may
