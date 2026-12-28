@@ -47,6 +47,9 @@ func TestDueFrom(t *testing.T) {
 		"today, said late":     {choices("day", "today", "time", "afternoon"), "2026-12-28 18:29"},
 	} {
 		got, ok := dueFrom(c.a, now)
+		if got.Before(now) {
+			t.Errorf("%s: due before the message", name) // so none is ever due before it
+		}
 		if !ok || got.Format("2006-01-02 15:04") != c.want {
 			t.Errorf("%s: %v %s, want %s", name, ok, got.Format("2006-01-02 15:04"), c.want)
 		}
@@ -96,7 +99,8 @@ func TestSplitSentences(t *testing.T) {
 // want", "send me" and "if nobody objects" wait for the addressee; "tomorrow" or "besok" is due
 // tomorrow at 9. A later "Done:" delivers the summary ("ringkasan"), "moving
 // the dashboard to Friday" moves the dashboard and "not needed" drops it.
-// "malformed" is refused as a bad request; down fails every call, and failOnce
+// "malformed" is refused as a bad request, and "garbled" only in the sentence
+// call; down fails every call, and failOnce
 // fails the first call to a question id with that prefix.
 type fakePromiseJudge struct {
 	asked    map[string]int
@@ -125,7 +129,7 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 	if f.down {
 		return nil, 0, errors.New("judge down")
 	}
-	if has(text, "malformed") {
+	if _, sentences := qs["p0"]; has(text, "malformed") || has(text, "garbled") && sentences {
 		return nil, 0, fmt.Errorf("%w: HTTP 400", watch.ErrRejected)
 	}
 	out := map[string]watch.Answer{}
@@ -295,12 +299,64 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	}
 }
 
+// A refusal is the request's own fault only if some call was answered in the
+// last five minutes: otherwise the message, or the settle pair, is kept. A
+// message that may promise is never passed: if its sentences are refused it
+// is recorded whole, due at the default.
+func TestPromiseRefusals(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	d.promiseFallback = "chris"
+	ctx := context.Background()
+	f := &fakePromiseJudge{asked: map[string]int{}}
+	d.promiseJudge = f.ask
+	start := time.Now().Add(-5 * time.Minute)
+	send := func(id, text string, at time.Time) {
+		m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_yc", ChatID: "lark:oc_k", ChatType: event.ChatGroup,
+			Sender: event.Sender{PlatformUserID: "ou_bot"}, TS: at, Kind: event.KindText, Text: text, Source: event.SourceLive,
+			Raw: json.RawMessage(`{}`)}
+		m.SetID(id)
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC}
+	send("om_m", "A malformed one, later.", start)
+	send("om_g", "The table came out garbled. We'll fix it later.", start.Add(time.Second))
+	cursor, err := d.findPromises(ctx, cfg, 0, time.Now())
+	if err != nil || cursor != 0 {
+		t.Fatalf("a refusal with nothing answered was passed: cursor %d, %v", cursor, err)
+	}
+	d.promiseHealth.judged(nil, time.Now()) // another call is answered
+	if cursor, err = d.findPromises(ctx, cfg, 0, time.Now()); err != nil || cursor == 0 {
+		t.Fatalf("cursor %d, %v", cursor, err)
+	}
+	open, _ := d.store.Promises(ctx, "", false)
+	if len(open) != 1 || open[0].MessageID != "lark:om_g" || !open[0].DueAssumed ||
+		open[0].What != "The table came out garbled. We'll fix it later." {
+		t.Fatalf("a promise whose sentences were refused: %+v", open)
+	}
+	// Settling: a refused pair is kept with nothing answered, passed after.
+	send("om_x", "A malformed reply.", start.Add(time.Minute))
+	d.promiseHealth = promiseHealth{}
+	if err := d.settlePromises(ctx, cfg, time.Now()); !errors.Is(err, watch.ErrRejected) {
+		t.Fatalf("a refused pair with nothing answered: %v", err)
+	}
+	d.promiseHealth.judged(nil, time.Now())
+	if err := d.settlePromises(ctx, cfg, time.Now()); err != nil {
+		t.Fatalf("a refused pair after an answer: %v", err)
+	}
+	if n := f.asked["settled: PROMISED: "+open[0].What+"\n\nLATER MESSAGE:\nA malformed reply."]; n != 2 {
+		t.Fatalf("the refused pair was asked %d times", n)
+	}
+}
+
 // Health is taken per round. A round with a failed call pauses the finder
-// longer and longer; after 15 minutes of such rounds, at once for a daily cap
-// or for five refusals in a row, the alert target is woken, not again within
-// 6 hours, and once more after a round with no failure (even one with no
-// calls). An open alert survives a restart. A message read again for 6 hours
-// while other calls are answered is skipped and named.
+// two minutes; after 15 minutes of such rounds, or at once for a daily cap or
+// refusals with nothing answered lately, the alert target is woken, not again
+// within 6 hours, and once more after a round with no failure (even one with
+// no calls). A round stopped only by the per-minute cap changes nothing. An
+// open alert survives a restart. A message read again for 6 hours of rounds
+// that answer other calls is skipped and named.
 func TestPromiseJudgeAlerts(t *testing.T) {
 	d, _ := accountBotDaemon(t)
 	ctx := context.Background()
@@ -340,72 +396,76 @@ func TestPromiseJudgeAlerts(t *testing.T) {
 	}
 	down := errors.New("jev: HTTP 503")
 	rejected := fmt.Errorf("%w: HTTP 422", watch.ErrRejected)
-	round(0, down)
-	if !h.waiting(t0.Add(59*time.Second)) || h.waiting(t0.Add(61*time.Second)) {
-		t.Fatal("first pause is a minute")
+	minuteCap := fmt.Errorf("%w: %w: 30 calls", watch.ErrBudget, watch.ErrMinuteCap)
+	// Refused with nothing answered yet (a wrong model, right after a
+	// restart): kept, and alerted at once.
+	if h.mayPass(t0) {
+		t.Fatal("a refusal passes with nothing answered")
 	}
-	round(2*time.Minute, down)
-	if !h.waiting(t0.Add(3*time.Minute)) || h.waiting(t0.Add(5*time.Minute)) {
-		t.Fatal("second pause is two minutes")
+	round(0, rejected)
+	if want(1, "refusals with nothing answered"); !strings.Contains(texts[0], "every request is refused") || !h.waiting(t0.Add(time.Minute)) {
+		t.Fatalf("refusals: %q", texts[0])
 	}
-	want(0, "before 15 minutes")
-	round(16*time.Minute, down)
+	round(3*time.Minute, nil, rejected) // answered: that refusal is the request's own fault
+	if want(2, "an answer"); !h.mayPass(t0.Add(4*time.Minute)) || h.mayPass(t0.Add(9*time.Minute)) {
+		t.Fatal("a refusal passes only within 5 minutes of an answer")
+	}
+	round(time.Hour, down)
+	if !h.waiting(t0.Add(time.Hour+time.Minute)) || h.waiting(t0.Add(time.Hour+2*time.Minute)) {
+		t.Fatal("the pause is two minutes")
+	}
+	want(2, "before 15 minutes")
+	round(time.Hour+16*time.Minute, down)
 	round(5*time.Hour, down)
-	want(1, "within 6 hours")
+	want(3, "within 6 hours")
 	round(6 * time.Hour) // a round with no calls clears it
-	if w := wakes(); !strings.HasSuffix(w[1], "-ok") || h.waiting(t0.Add(6*time.Hour)) {
+	if w := wakes(); !strings.HasSuffix(w[3], "-ok") || h.waiting(t0.Add(6*time.Hour)) {
 		t.Fatalf("recovery: %v", w)
 	}
-	round(6*time.Hour+time.Minute, fmt.Errorf("%w: %w: 30 calls", watch.ErrBudget, watch.ErrMinuteCap))
-	want(2, "the minute's cap")
-	round(6*time.Hour + 2*time.Minute)
+	// The minute's cap only delays: no pause, no alert clock.
+	for at := 6*time.Hour + time.Minute; at <= 6*time.Hour+20*time.Minute; at += time.Minute {
+		round(at, nil, minuteCap)
+		if h.waiting(t0.Add(at)) || !h.since.IsZero() {
+			t.Fatalf("the minute's cap paused the finder at %s", at)
+		}
+	}
+	want(4, "a backlog under the minute's cap")
 	round(11*time.Hour, down) // hours after the last failure: not 15 minutes of failing
-	want(2, "a failure long after a passed round")
+	want(4, "a failure long after a passed round")
 	// A round that fails while other calls are answered still fails.
-	for at := 11*time.Hour + time.Minute; at <= 11*time.Hour+20*time.Minute; at += time.Minute {
+	for at := 11*time.Hour + 2*time.Minute; at <= 11*time.Hour+20*time.Minute; at += 2 * time.Minute {
 		round(at, nil, down)
 	}
-	if want(3, "failing rounds with answered calls"); h.pause <= judgePauseFirst {
-		t.Fatalf("pause %s did not grow", h.pause)
-	}
+	want(5, "failing rounds with answered calls")
 	round(12 * time.Hour)
 	round(13*time.Hour, fmt.Errorf("%w: 500 calls today", watch.ErrBudget))
-	want(5, "a daily cap alerts at once")
+	want(7, "a daily cap alerts at once")
 	round(13*time.Hour + time.Minute)
-	round(14*time.Hour, rejected, rejected, rejected, rejected)
-	if want(6, "four refusals"); h.waiting(t0.Add(14*time.Hour)) || h.rejectingAll() {
-		t.Fatal("four refusals stopped the finder")
+	want(8, "recovered")
+	// A message read again for 6 hours of rounds that answer other calls is
+	// skipped and named; a round with nothing answered starts its clock again.
+	s := 20 * time.Hour
+	h.notRead("lark:om_a", t0.Add(s))
+	round(s, nil, down)
+	round(s+3*time.Hour, down) // an outage: nothing answered
+	if h.notRead("lark:om_a", t0.Add(s+7*time.Hour)) {
+		t.Fatal("skipped though a round in its 6 hours answered nothing")
 	}
-	round(14*time.Hour+time.Minute, rejected)
-	if want(7, "five refusals in a row"); !strings.Contains(texts[6], "every message is rejected") || !h.rejectingAll() {
-		t.Fatalf("five refusals: %q", texts[6])
+	round(s+7*time.Hour, nil, down)
+	if h.notRead("lark:om_a", t0.Add(s+8*time.Hour)) || !h.notRead("lark:om_a", t0.Add(s+9*time.Hour+time.Minute)) {
+		t.Fatal("not skipped after 6 hours of answering rounds")
 	}
-	round(14*time.Hour+3*time.Minute, rejected) // a refusal is not a recovery
-	want(7, "a sixth refusal")
-	round(14*time.Hour+10*time.Minute, nil)
-	want(8, "an answer after refusals")
-	// A message read again for 6 hours while other calls are answered is
-	// skipped and named; with nothing answered it waits.
-	s := t0.Add(20 * time.Hour)
-	if h.notRead("lark:om_a", s) || h.notRead("lark:om_a", s.Add(7*time.Hour)) {
-		t.Fatal("skipped with no call answered")
-	}
-	h.judged(nil, s.Add(7*time.Hour))
-	if h.notRead("lark:om_a", s.Add(5*time.Hour)) || !h.notRead("lark:om_a", s.Add(7*time.Hour)) {
-		t.Fatal("not skipped after 6 hours")
-	}
-	round(27*time.Hour, down)
-	round(27*time.Hour+16*time.Minute, down)
-	round(28 * time.Hour)
-	if want(10, "after a skip"); !strings.Contains(texts[8], "lark:om_a") || !strings.Contains(texts[9], "lark:om_a") {
-		t.Fatalf("the skipped message is not named: %q", texts[8:])
+	round(s+9*time.Hour+time.Minute, down)
+	round(s + 10*time.Hour)
+	if w := wakes(); !strings.Contains(texts[len(w)-1], "lark:om_a") {
+		t.Fatalf("the skipped message is not named: %q", texts[len(w)-1])
 	}
 	// An alert not cleared before a restart is cleared after it.
-	round(29*time.Hour, fmt.Errorf("%w: 500 calls today", watch.ErrBudget))
-	want(11, "a daily cap")
+	round(40*time.Hour, fmt.Errorf("%w: 500 calls today", watch.ErrBudget))
+	n := len(wakes())
 	d.promiseHealth = promiseHealth{}
-	round(30 * time.Hour)
-	if w := wakes(); len(w) != 12 || !strings.HasSuffix(w[11], "-ok") {
+	round(41 * time.Hour)
+	if w := wakes(); len(w) != n+1 || !strings.HasSuffix(w[n], "-ok") {
 		t.Fatalf("no recovery after a restart: %v", w)
 	}
 }

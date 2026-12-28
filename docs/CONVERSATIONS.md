@@ -90,11 +90,7 @@ id as `id` and `source: "promises"`, so a runtime that reads its wakes as events
 can take it as one. A promise stays open until the session
 marks it `done` or `dropped`, or moves it, each with a reason. A move starts the
 timer again from the new due time; a session's own move to now or a past time
-wakes it at once. A due time earlier than the message that set it is never
-right: a promise recorded with one, or moved to one by a later message, gets
-the default (6pm on the next working day after that message, in
-`-promise-zone`), marked `due_assumed`. A message not archived yet counts as
-sent when the promise is recorded. Whether a message promised something is for
+wakes it at once, with no grace. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise
 survives restarts and nobody has to remember it.
 
@@ -122,7 +118,8 @@ budget. The model only picks among typed answers; it never writes the record.
   some weeks, by the end of the month, a calendar date, or only when some
   other event happens, such as the next release) and a time of day
   (none, morning, noon, afternoon, evening, night, a clock time). Code does
-  the calendar in `-promise-zone`. Nothing stated, or a day the model is
+  the calendar in `-promise-zone`, and never gives a time before the message.
+  Nothing stated, or a day the model is
   unsure of (below 0.5), gives 6pm on the next working day, and the promise is
   marked `due_assumed`; its wake says so. So is a promise tied to an event with
   no time of its own: it never gets an hour nobody gave. A sure day with an
@@ -133,22 +130,25 @@ budget. The model only picks among typed answers; it never writes the record.
 
 If the model cannot answer, the message stays where it is and is read again,
 from its first question, in a later round. A round (every 30 seconds) in which
-any call failed pauses the finder: a minute at first, doubling to 30 minutes
-while rounds keep failing. A round with no failure, even one with no calls,
-clears it. A failed call is not counted against the subscriber's daily caps.
-A request the model refuses as malformed or too large (HTTP 400, 413 or 422)
-is passed, with an error in the log, and a refused pair while settling is
-passed the same way; but after five refusals in a row the finder takes it that
-every request is refused (a wrong `-jev-model`, say) and keeps the messages
-instead. One message that cannot be read for 6 hours while the model answers
-other calls is skipped, with an error in the log, and named in the alert. The
-finder's place in the archive is kept from its first start and across
-restarts.
+any call failed pauses the finder for two minutes; a round with no failure,
+even one with no calls, clears it, and a round stopped only by the per-minute
+cap changes nothing. A failed call is not counted against the subscriber's
+daily caps. A request the model refuses as malformed or too large (HTTP 400,
+413 or 422) is that request's own fault only if some other call was answered
+in the last five minutes: then the message, or the settle pair, is passed with
+an error in the log. Otherwise every request is being refused (a wrong
+`-jev-model`, say) and the message is kept. A message that may promise (0.4)
+is never passed: if its sentences are refused, it is recorded with its last
+sentences as what it promises, due at the default; a refused due time is the
+default too. One message that cannot be read for 6 hours of rounds that each
+answered other calls is skipped, with an error in the log, and named in the
+alert. The finder's place in the archive is kept from its first start and
+across restarts.
 
 With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
 "switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
 "promises"`) when rounds have failed for 15 minutes, or at once when a daily
-budget cap stops the model or it has refused five requests in a row. The
+budget cap stops the model or it refuses requests with nothing answered. The
 wake's `text` says what stopped it, since when, that nothing is dropped, and
 any message skipped. It comes again every 6 hours while that lasts, and once
 more (`recovered: true`) after the first round with no failure. An alert not

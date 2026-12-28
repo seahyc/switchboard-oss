@@ -154,7 +154,7 @@ func (s *Server) handlePromiseUpdate(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		err = st.MovePromise(ctx, b.ID, due, b.Reason, time.Time{}, now)
+		err = st.MovePromise(ctx, b.ID, due, 0, b.Reason, now)
 	case b.Due == "" && (b.State == store.PromiseDone || b.State == store.PromiseDropped):
 		err = st.EndPromise(ctx, b.ID, b.State, b.Reason, now)
 	default:

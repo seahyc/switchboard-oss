@@ -347,7 +347,6 @@ func New(cfg Config) (*Daemon, error) {
 		}
 	}()
 
-	st.SetPromiseZone(cfg.PromiseFind.Zone)
 	d := &Daemon{
 		store:                 st,
 		pipe:                  pipe,

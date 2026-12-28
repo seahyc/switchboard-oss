@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
-	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
@@ -81,7 +80,7 @@ func TestPromiseWakesItsOwner(t *testing.T) {
 	}
 	// Moved: it wakes again at the new time, as if new.
 	later := due.Add(24 * time.Hour)
-	if err := d.store.MovePromise(ctx, p.ID, later, "they asked for tomorrow", due.Add(3*time.Hour), due.Add(3*time.Hour)); err != nil {
+	if err := d.store.MovePromise(ctx, p.ID, later, store.PromiseGrace, "they asked for tomorrow", due.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.wakePromises(ctx, later.Add(store.PromiseGrace)); err != nil {
@@ -110,60 +109,46 @@ func TestPromiseWakesItsOwner(t *testing.T) {
 	}
 }
 
-// A due time before the message that set it is never right: recorded or moved
-// to one, the promise gets the default instead, marked assumed. And a promise
-// found after its due time is woken once, then again PromiseAgain after that
-// wake, not twice at once.
-func TestPromiseDueNeverBeforeItsMessage(t *testing.T) {
-	d, err := New(Config{DBPath: ":memory:", PromiseFind: PromiseFind{Zone: time.FixedZone("SGT", 8*3600)}})
+// The owner's own move to now wakes it at once; a move read from a message
+// waits PromiseGrace. A promise found after its due time is woken once, then
+// again PromiseAgain after that wake, not twice at once.
+func TestPromiseMovedNowAndFoundLate(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	sent := time.Date(2026, 12, 28, 13, 29, 0, 0, time.UTC) // Monday 21:29 in SGT
-	archive := func(id, text string, at time.Time) event.Message {
-		m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_bot", ChatID: "lark:oc_1", ChatType: event.ChatGroup,
-			Sender: event.Sender{PlatformUserID: "ou_bot"}, TS: at, Kind: event.KindText, Text: text,
-			Source: event.SourceLive, Raw: json.RawMessage(`{}`)}
-		m.SetID(id)
-		if _, err := d.pipe.Ingest(ctx, m); err != nil {
-			t.Fatal(err)
-		}
-		return m
-	}
-	m := archive("lark:om_late", "We'll send the notes on Wednesday.", sent)
-	found := sent.Add(5 * time.Minute)
-	p, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", ChatID: "lark:oc_1", MessageID: m.ID,
-		Target: "t3", Session: "t3:abc", What: "send the notes"}, sent.Add(-17*time.Hour), found)
+	found := time.Date(2026, 12, 28, 13, 34, 0, 0, time.UTC)
+	p, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", ChatID: "lark:oc_1", MessageID: "lark:om_notes",
+		Target: "t3", Session: "t3:abc", What: "send the notes"}, found.Add(24*time.Hour), found)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Due != "2026-12-29T10:00:00Z" || !p.DueAssumed { // Tuesday 18:00 SGT
-		t.Fatalf("a due time before the message: %s assumed %v", p.Due, p.DueAssumed)
+	isDue := func(at time.Time) bool {
+		due, _ := d.store.DuePromises(ctx, at)
+		return len(due) == 1 && due[0].ID == p.ID
 	}
-	if err := d.store.MovePromise(ctx, p.ID, sent.Add(-time.Hour), "moved", sent.Add(time.Hour), found); err != nil {
+	if err := d.store.MovePromise(ctx, p.ID, found, store.PromiseGrace, "a later message moved it", found); err != nil {
 		t.Fatal(err)
 	}
-	if p, _, _ = d.store.PromiseByID(ctx, p.ID); p.Due != "2026-12-29T10:00:00Z" || !p.DueAssumed {
-		t.Fatalf("moved to before its message: %s assumed %v", p.Due, p.DueAssumed)
+	if isDue(found) || !isDue(found.Add(store.PromiseGrace)) {
+		t.Fatal("a move read from a message does not wait its grace")
 	}
-	// The owner's own move (no message) is kept as given: a past time wakes at once.
-	if err := d.store.MovePromise(ctx, p.ID, sent.Add(-time.Hour), "now", time.Time{}, found); err != nil {
+	if err := d.store.MovePromise(ctx, p.ID, found, 0, "now", found); err != nil {
 		t.Fatal(err)
 	}
-	if p, _, _ = d.store.PromiseByID(ctx, p.ID); p.Due != "2026-12-28T12:29:00Z" || p.DueAssumed {
-		t.Fatalf("the owner's move: %s assumed %v", p.Due, p.DueAssumed)
+	if !isDue(found) {
+		t.Fatal("the owner's move to now does not wake at once")
 	}
-	if due, _ := d.store.DuePromises(ctx, found); len(due) != 1 || due[0].ID != p.ID {
-		t.Fatalf("a move to the past does not wake at once: %+v", due)
+	if err := d.store.EndPromise(ctx, p.ID, store.PromiseDone, "sent", found); err != nil {
+		t.Fatal(err)
 	}
 	// Found late: due an hour before it was recorded, so the first wake is
 	// at once and the second PromiseAgain after it.
-	other := archive("lark:om_other", "I'll check the logs in 20 minutes.", found.Add(-2*time.Hour))
-	late, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", ChatID: "lark:oc_1", MessageID: other.ID,
+	late, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", ChatID: "lark:oc_1", MessageID: "lark:om_other",
 		Target: "t3", Session: "t3:abc", What: "check the logs"}, found.Add(-time.Hour), found)
-	if err != nil || late.DueAssumed {
-		t.Fatalf("%+v %v", late, err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	woken := func() int {
 		page, _ := d.store.Wakes(ctx, "t3", 0, 100)

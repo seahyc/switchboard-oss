@@ -289,7 +289,7 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 		return err == nil, err
 	}
 	found, err := d.readPromise(ctx, cfg, m)
-	if errors.Is(err, watch.ErrRejected) && !d.promiseHealth.rejectingAll() {
+	if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
 		d.log.Error("promises: the judge refuses this message, passing it", "message", m.ID, "err", err)
 		return true, nil
 	}
@@ -348,6 +348,13 @@ func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 	sentences := splitSentences(text)
 	sentences = sentences[max(0, len(sentences)-maxSentences):]
 	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
+	if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
+		// It may promise, and the judge will not read it further: a promise
+		// not fully read is still one, recorded whole at the default.
+		d.log.Error("promises: the judge refuses this message's sentences, recording it whole", "message", m.ID, "err", err)
+		return &foundPromise{What: clipText(strings.Join(sentences[max(0, len(sentences)-3):], " "), 300),
+			Due: endOfNextWorkingDay(m.TS.In(cfg.Zone)), Assumed: true}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +436,9 @@ func splitSentences(text string) []string {
 // the next working day, assumed.
 func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence string, sent time.Time) (time.Time, bool, error) {
 	a, err := d.ask(ctx, cfg, map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
+	if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
+		a, err = nil, nil // refused alone: as if nothing were stated
+	}
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -442,7 +452,7 @@ func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence st
 // endOfDay is when a day ends for a promise: 6pm. soon is "shortly" or "in a
 // bit" with no time given, and minutes "a few minutes" with no number.
 const (
-	endOfDay = store.PromiseEndOfDay
+	endOfDay = 18
 	soon     = 3 * time.Hour
 	minutes  = 30 * time.Minute
 )
@@ -565,7 +575,14 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 
 var weekdays = map[string]time.Weekday{"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
 
-func endOfNextWorkingDay(now time.Time) time.Time { return store.EndOfNextWorkingDay(now) }
+// endOfNextWorkingDay is the default due time: endOfDay on the next weekday.
+func endOfNextWorkingDay(now time.Time) time.Time {
+	day := now.AddDate(0, 0, 1)
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+		day = day.AddDate(0, 0, 1)
+	}
+	return time.Date(day.Year(), day.Month(), day.Day(), endOfDay, 0, 0, 0, now.Location())
+}
 
 // settlePromises reads each open promise's chat since it was last read, and
 // ends or moves the promise when the judge is sure a message delivered, moved
@@ -607,7 +624,7 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 				continue
 			}
 			closed, err = d.settlePromise(ctx, cfg, p, m, now)
-			if errors.Is(err, watch.ErrRejected) {
+			if errors.Is(err, watch.ErrRejected) && d.promiseHealth.mayPass(time.Now()) {
 				d.log.Error("promises: the judge refuses this pair, passing it", "promise", p.ID, "message", m.ID, "err", err)
 				closed, err = false, nil
 			}
@@ -658,7 +675,7 @@ func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Pro
 		if assumed {
 			return false, nil // moved, but to no time it said: leave it as it was
 		}
-		err = d.store.MovePromise(ctx, p.ID, due, reason, m.TS, now)
+		err = d.store.MovePromise(ctx, p.ID, due, store.PromiseGrace, reason, now)
 	}
 	if err != nil {
 		return false, err

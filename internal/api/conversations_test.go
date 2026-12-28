@@ -60,8 +60,12 @@ func TestConversationsThroughTheirCredentials(t *testing.T) {
 		{"a scoped reader sees none", "GET", "/conversations", "lane", "", 403},
 		{"turn needs a state", "POST", "/conversations/turn", "rt", `{"account":"lark:ou_bot","message_id":"lark:om_1","state":"waiting"}`, 400},
 	} {
-		if got, body := call(t, srv, c.method, c.path, c.token, c.body); got != c.want {
+		got, body := call(t, srv, c.method, c.path, c.token, c.body)
+		if got != c.want {
 			t.Errorf("%s: %d %v, want %d", c.name, got, body, c.want)
+		}
+		if p, _ := body["promise"].(map[string]any); c.name == "move" && p["next_wake"] != "2026-12-30T10:30:00Z" {
+			t.Errorf("the owner's move waits a grace: %v", p) // a move to now wakes at once
 		}
 	}
 	for _, token := range []string{"reader", "rt", "admin"} {
@@ -105,8 +109,12 @@ func TestPromisesThroughTheirCredentials(t *testing.T) {
 		{"done", "POST", "/conversations/promises/update", "tc", `{"id":1,"state":"done","reason":"posted"}`, 200},
 		{"done twice", "POST", "/conversations/promises/update", "rt", `{"id":1,"state":"dropped","reason":"x"}`, 409},
 	} {
-		if got, body := call(t, srv, c.method, c.path, c.token, c.body); got != c.want {
+		got, body := call(t, srv, c.method, c.path, c.token, c.body)
+		if got != c.want {
 			t.Errorf("%s: %d %v, want %d", c.name, got, body, c.want)
+		}
+		if p, _ := body["promise"].(map[string]any); c.name == "move" && p["next_wake"] != "2026-12-30T10:30:00Z" {
+			t.Errorf("the owner's move waits a grace: %v", p) // a move to now wakes at once
 		}
 	}
 	for _, token := range []string{"reader", "rt", "admin"} {

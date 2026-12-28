@@ -40,9 +40,7 @@ type Store struct {
 	// companions: see SetCompanions.
 	companionsMu sync.Mutex
 	companions   func(account string) []string
-	// promiseZone: see SetPromiseZone.
-	promiseZone *time.Location
-	lease       *os.File
+	lease        *os.File
 	// roDB is a dedicated READ-ONLY connection pool (mode=ro + query_only) for the
 	// API lookups and background scoring snapshots. It cannot write and stays
 	// separate from the serialized writer so ingest and interactive reads do not

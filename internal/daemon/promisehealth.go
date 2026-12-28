@@ -14,21 +14,23 @@ import (
 
 // The promise finder's view of its judge (docs/CONVERSATIONS.md, "Found by
 // themselves"), taken per round. A round in which a call failed pauses the
-// finder, one minute at first and doubling to 30 minutes while rounds keep
-// failing; a round with no failure (even one with no calls) clears it. When
-// rounds have failed for 15 minutes, a daily budget cap stopped the judge, or
-// the judge refused judgeRejectedAll requests in a row, the alert target is
-// woken, again every 6 hours while it lasts, and once more when a round
-// passes. An open alert is kept in the store, so a restart still sends that.
+// finder for judgePause; a round with no failure (even one with no calls)
+// clears it, and one stopped only by the per-minute cap changes nothing. A
+// refused request (HTTP 400, 413 or 422) is the request's fault only if some
+// call was answered within judgeAnsweredWithin; otherwise it is a failure, as
+// when every request is refused. When rounds have failed for 15 minutes, or
+// at once for a daily budget cap or refusals with nothing answered, the alert
+// target is woken, again every 6 hours while it lasts, and once more when a
+// round passes. An open alert is kept in the store, so a restart still sends
+// that.
 
 const (
-	judgePauseFirst  = time.Minute
-	judgePauseMax    = 30 * time.Minute
-	judgeAlertAfter  = 15 * time.Minute
-	judgeAlertEvery  = 6 * time.Hour
-	judgeRejectedAll = 5
-	// stuckAfter is how long one message is read again, while other calls
-	// are answered, before it is skipped.
+	judgePause          = 2 * time.Minute
+	judgeAnsweredWithin = 5 * time.Minute
+	judgeAlertAfter     = 15 * time.Minute
+	judgeAlertEvery     = 6 * time.Hour
+	// stuckAfter is how long one message is read again, in rounds that each
+	// answered other calls, before it is skipped.
 	stuckAfter = 6 * time.Hour
 	// AlertWakeKind marks the wake that says the promise finder is stopped.
 	AlertWakeKind   = "switchboard.alert"
@@ -37,12 +39,13 @@ const (
 
 type promiseHealth struct {
 	mu sync.Mutex
-	// This round: its first failure.
-	failed error
+	// This round: its first failure, whether a call was answered, and
+	// whether the per-minute cap stopped one.
+	failed        error
+	roundAnswered bool
+	capped        bool
 	// Across rounds.
-	rejected   int // refusals in a row
 	answered   time.Time
-	pause      time.Duration
 	until      time.Time
 	since      time.Time // when rounds began failing (zero: they pass)
 	reason     string
@@ -61,31 +64,35 @@ func (h *promiseHealth) waiting(now time.Time) bool {
 	return now.Before(h.until)
 }
 
+// mayPass: a call was answered lately, so a refused request is the request's
+// own fault and its message (or settle pair) may be passed.
+func (h *promiseHealth) mayPass(now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.passable(now)
+}
+
+func (h *promiseHealth) passable(now time.Time) bool {
+	return !h.answered.IsZero() && now.Sub(h.answered) < judgeAnsweredWithin
+}
+
 // judged records how one call went.
 func (h *promiseHealth) judged(err error, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch {
 	case err == nil:
-		h.rejected, h.answered = 0, now
-	case errors.Is(err, watch.ErrRejected):
-		h.rejected++
+		h.answered, h.roundAnswered = now, true
+	case errors.Is(err, watch.ErrMinuteCap):
+		h.capped = true
+	case errors.Is(err, watch.ErrRejected) && h.passable(now):
 	case h.failed == nil:
 		h.failed = err
 	}
 }
 
-// rejectingAll: the judge refuses every request, so a refusal says nothing
-// about the message, which is kept.
-func (h *promiseHealth) rejectingAll() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.rejected >= judgeRejectedAll
-}
-
 // notRead records that msg could not be read this round, and answers whether
-// to skip it: it has been read again for stuckAfter while other calls were
-// answered.
+// to skip it: it has been read again for stuckAfter.
 func (h *promiseHealth) notRead(msg string, now time.Time) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -93,7 +100,7 @@ func (h *promiseHealth) notRead(msg string, now time.Time) bool {
 		h.stuck, h.stuckSince = msg, now
 		return false
 	}
-	if now.Sub(h.stuckSince) < stuckAfter || !h.answered.After(h.stuckSince) {
+	if now.Sub(h.stuckSince) < stuckAfter {
 		return false
 	}
 	h.skipped, h.stuck = append(h.skipped, msg), ""
@@ -127,34 +134,36 @@ func (h *promiseHealth) roundDone(ctx context.Context, d *Daemon, cfg PromiseFin
 			h.since, h.n, h.alerted, h.reason = open.Since, open.N, now, "stopped before a restart"
 		}
 	}
-	failed := h.failed
-	h.failed = nil
-	reason := ""
-	switch {
-	case failed != nil:
-		reason = failed.Error()
-	case h.rejected >= judgeRejectedAll:
-		reason = "every message is rejected: check -jev-model or the request"
+	failed, answered, capped := h.failed, h.roundAnswered, h.capped
+	h.failed, h.roundAnswered, h.capped = nil, false, false
+	if !answered {
+		h.stuckSince = now // the stuck clock runs only while other calls are answered
 	}
-	if reason == "" {
+	switch {
+	case failed == nil && capped:
+		return // the minute's cap only delays
+	case failed == nil:
 		if !h.alerted.IsZero() {
 			h.alert(ctx, d, cfg, now, true)
 			if err := d.store.SetMeta(ctx, key, ""); err != nil {
 				d.log.Warn("promises: alert state not kept", "err", err)
 			}
 		}
-		h.pause, h.until, h.since, h.reason, h.alerted, h.skipped = 0, time.Time{}, time.Time{}, "", time.Time{}, nil
+		h.until, h.since, h.reason, h.alerted, h.skipped = time.Time{}, time.Time{}, "", time.Time{}, nil
 		return
 	}
-	h.pause = min(max(2*h.pause, judgePauseFirst), judgePauseMax)
-	h.until, h.reason = now.Add(h.pause), reason
+	h.until, h.reason = now.Add(judgePause), failed.Error()
+	if errors.Is(failed, watch.ErrRejected) {
+		h.reason = "every request is refused, with nothing answered for " + judgeAnsweredWithin.String() +
+			": check -jev-model or the request (" + failed.Error() + ")"
+	}
 	if h.since.IsZero() {
 		h.since = now
 	}
-	d.log.Info("promises: the judge failed, waiting", "for", h.pause, "err", reason)
-	// Refusals of every request and a daily cap alert at once; other failures
-	// once they have lasted judgeAlertAfter.
-	atOnce := failed == nil || errors.Is(failed, watch.ErrBudget) && !errors.Is(failed, watch.ErrMinuteCap)
+	d.log.Info("promises: the judge failed, waiting", "for", judgePause, "err", h.reason)
+	// Refusals and a daily cap alert at once; other failures once they have
+	// lasted judgeAlertAfter.
+	atOnce := errors.Is(failed, watch.ErrRejected) || errors.Is(failed, watch.ErrBudget)
 	if (atOnce || now.Sub(h.since) >= judgeAlertAfter) && (h.alerted.IsZero() || now.Sub(h.alerted) >= judgeAlertEvery) {
 		h.alert(ctx, d, cfg, now, false)
 		h.alerted = now
@@ -176,7 +185,7 @@ func (h *promiseHealth) alert(ctx context.Context, d *Daemon, cfg PromiseFind, n
 	text := fmt.Sprintf("Switchboard's promise finder for %s has been stopped since %s: %s. Nothing is dropped: "+
 		"the messages wait and are read when the judge answers again.", cfg.Account, since, h.reason)
 	if h.stuck != "" {
-		text += fmt.Sprintf(" The message %s has been read again since %s; it is skipped after %s if other calls are answered.",
+		text += fmt.Sprintf(" The message %s has been read again since %s; it is skipped after %s of rounds that answer other calls.",
 			h.stuck, h.stuckSince.UTC().Format(time.RFC3339), stuckAfter)
 	}
 	if recovered {
