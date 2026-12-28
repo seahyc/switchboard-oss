@@ -94,6 +94,7 @@ var dueQuestions = map[string]watch.Question{
 			"weeks":     "In two or more weeks, no day given: in two weeks, in a couple of weeks, within a month",
 			"end_month": "By the end of this month",
 			"date":      "A calendar date, such as 31 Dec or 2 January",
+			"event":     "Only when some other event happens, with no day, date or time of day: in the next release, once it is live, when they reply",
 		}},
 	"time": {Instructions: "At what time of day does the sender promise the thing in `event.subject`, as stated in `event.text`?",
 		Options: map[string]string{
@@ -149,7 +150,8 @@ const waitsQuestion = "This sentence is from the message in `event.text`, sent b
 
 var waitsCriteria = &watch.Criteria{
 	True: "It waits for the addressee: reply go and I'll run it, send me the link and I'll look, if you want I'll draft it, " +
-		"I'll do that once your merge request is in, or it is text written for the addressee to send themselves.",
+		"I'll do that once your merge request is in, a default that stands unless the addressee replies (if nobody objects, " +
+		"the call stays on Thursday), or it is text written for the addressee to send themselves.",
 	False: "It goes ahead without the addressee: the sender will do it anyway, after their own work, at a time, or when something else happens.",
 }
 
@@ -442,7 +444,7 @@ func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, msg, text, senten
 // endOfDay is when a day ends for a promise: 6pm. soon is "shortly" or "in a
 // bit" with no time given.
 const (
-	endOfDay = 18
+	endOfDay = store.PromiseEndOfDay
 	soon     = 3 * time.Hour
 )
 
@@ -496,6 +498,8 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 	}
 	var due time.Time
 	switch day {
+	case "event":
+		return time.Time{}, false // "in the next release": no time of its own
 	case "none":
 		if tod == "none" {
 			return time.Time{}, false
@@ -562,13 +566,7 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 
 var weekdays = map[string]time.Weekday{"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
 
-func endOfNextWorkingDay(now time.Time) time.Time {
-	day := now.AddDate(0, 0, 1)
-	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
-		day = day.AddDate(0, 0, 1)
-	}
-	return time.Date(day.Year(), day.Month(), day.Day(), endOfDay, 0, 0, 0, now.Location())
-}
+func endOfNextWorkingDay(now time.Time) time.Time { return store.EndOfNextWorkingDay(now) }
 
 // settlePromises reads each open promise's chat since it was last read, and
 // ends or moves the promise when the judge is sure a message delivered, moved
@@ -661,7 +659,7 @@ func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Pro
 		if assumed {
 			return false, nil // moved, but to no time it said: leave it as it was
 		}
-		err = d.store.MovePromise(ctx, p.ID, due, reason, now)
+		err = d.store.MovePromise(ctx, p.ID, due, reason, m.TS, now)
 	}
 	if err != nil {
 		return false, err

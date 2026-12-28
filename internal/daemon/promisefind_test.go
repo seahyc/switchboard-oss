@@ -61,6 +61,7 @@ func TestDueFrom(t *testing.T) {
 		"nothing stated": choices("day", "none", "time", "none"),
 		"unsure day":     unsureDay,
 		"no such date":   choices("day", "date", "dom", "31", "month", "2", "time", "none"),
+		"next release":   choices("day", "event", "time", "night"), // "in the next release": no hour of its own
 	} {
 		if _, ok := dueFrom(a, now); ok {
 			t.Errorf("%s: read as stated", name)
@@ -91,7 +92,7 @@ func TestSplitSentences(t *testing.T) {
 
 // fakePromiseJudge answers the finder's questions from the text: a message
 // with "later" or "nanti" may promise, and so does each such sentence; "if you
-// want" and "send me" wait for the addressee; "tomorrow" or "besok" is due
+// want", "send me" and "if nobody objects" wait for the addressee; "tomorrow" or "besok" is due
 // tomorrow at 9. A later "Done:" delivers the summary ("ringkasan"), "moving
 // the dashboard to Friday" moves the dashboard and "not needed" drops it.
 // "malformed" is refused as a bad request; down fails every call, and failOnce
@@ -135,7 +136,7 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 		case strings.HasPrefix(id, "p"):
 			out[id] = watch.Answer{P: map[bool]float64{true: 0.97, false: 0.02}[has(sentence, "later", "nanti")]}
 		case strings.HasPrefix(id, "w"):
-			out[id] = watch.Answer{P: map[bool]float64{true: 0.9, false: 0.05}[has(sentence, "if you want", "send me")]}
+			out[id] = watch.Answer{P: map[bool]float64{true: 0.9, false: 0.05}[has(sentence, "if you want", "send me", "nobody objects")]}
 		case id == "day":
 			day := "none"
 			if has(subject, "tomorrow", "besok") {
@@ -205,6 +206,7 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	send("om_o", "ou_bot", event.KindText, "Send me the link and I'll review it later today.", start.Add(3*time.Second))
 	send("om_m", "ou_bot", event.KindText, "A malformed one, later.", start.Add(4*time.Second))
 	send("om_v", "ou_bot", event.KindText, "We'll tidy the dashboard later.", start.Add(5*time.Second))
+	send("om_c", "ou_bot", event.KindText, "If nobody objects, the review slot stays later this week.", start.Add(6*time.Second))
 	cfg := PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC}
 
 	f.down = true

@@ -80,15 +80,19 @@ was promised, and when it is due. The session's own scheduler wakes it at the
 due time. Switchboard is the safety net, for a scheduler that did not run or a
 machine that was off. If the promise is still open 10 minutes after the due
 time, Switchboard wakes the session's target (`kind: "conversation.promise"`, id
-`promise-<id>-1`). If it is still open 30 minutes after that, it wakes the
-target again, and with `-promise-fallback` the bot account's runtime too
+`promise-<id>-1`). If it is still open 30 minutes after that wake (counted from
+the wake, so a promise recorded after its due time is not woken twice at once),
+it wakes the target again, and with `-promise-fallback` the bot account's runtime too
 (`again: true`, id `promise-<id>-2`). Every promise wake carries `text`, the
 promise in a sentence. The runtime's copy also carries the fields of
 `-promise-fallback-fields` (who the event is for, in the runtime's terms), its
 id as `id` and `source: "promises"`, so a runtime that reads its wakes as events
 can take it as one. A promise stays open until the session
 marks it `done` or `dropped`, or moves it, each with a reason. A move starts the
-timer again from the new due time. Whether a message promised something is for
+timer again from the new due time. A due time earlier than the message that set
+it is never right: recorded or moved to one, the promise gets the default (6pm
+on the next working day after that message, in `-promise-zone`), marked
+`due_assumed`. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise
 survives restarts and nobody has to remember it.
 
@@ -106,16 +110,19 @@ budget. The model only picks among typed answers; it never writes the record.
 - Asked once: may the message promise something later? Below 0.4 it does not.
 - Otherwise one more call asks each sentence whether it promises something,
   and whether that waits for the person addressed ("send me the link and I'll
-  review it" is an offer, not a promise). The message is a promise if a
+  review it" is an offer, not a promise; nor is a default that stands unless
+  they reply, "if nobody objects, the call stays on Thursday"). The message is a promise if a
   sentence promises without waiting (0.5). A message is one promise at most:
   what it promises is those sentences together.
 - One call reads the due time as choices: a day (none, within minutes, within
   a few hours or "shortly", today, tomorrow, a weekday, this or next week, in
-  some weeks, by the end of the month, a calendar date) and a time of day
+  some weeks, by the end of the month, a calendar date, or only when some
+  other event happens, such as the next release) and a time of day
   (none, morning, noon, afternoon, evening, night, a clock time). Code does
   the calendar in `-promise-zone`. Nothing stated, or a day the model is
   unsure of (below 0.5), gives 6pm on the next working day, and the promise is
-  marked `due_assumed`; its wake says so. A sure day with an unsure time ends
+  marked `due_assumed`; its wake says so. So is a promise tied to an event with
+  no time of its own: it never gets an hour nobody gave. A sure day with an unsure time ends
   at 6pm; "shortly" with no length is three hours.
 - The owner is the session that recorded the post, else the account's runtime
   (`-promise-fallback`).
