@@ -109,10 +109,13 @@ It only answers yes or no. Code does the rest:
 
 A text without a word about the future is never asked, and neither is an
 automatic acknowledgement ("Got your request"). Each open promise's chat is
-then read as messages reach the archive. When the judge says a later message,
-the bot's or the other person's, delivers the promise or makes it no longer
-owed, the promise ends as `done`, with that message in its reason. In a thread,
-only the thread is read.
+then read as messages reach the archive. Only the promising side's later
+messages are asked, the bot's or the account owner's: another person's post on
+the same subject is their own news. When the judge is sure (0.8) that one
+delivers exactly what was promised, the promise ends as `done`, with that
+message in its reason. In a thread, only the thread is read. Settling is strict
+on purpose: a wrong settle hides a promise, while one left open only wakes its
+owner at the due time.
 
 ## Endpoints
 
