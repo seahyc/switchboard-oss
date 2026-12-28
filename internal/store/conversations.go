@@ -328,7 +328,7 @@ const notContent = `'reaction', 'edit', 'delete', 'system'`
 // account since the last call, oldest first, without those bots (the account's
 // own sender ids) sent, and remembers how far it read. Only what the account
 // itself saw counts: a hold never opens the archive of anyone else. Reactions
-// to the holder's own posts come apart: nobody waits for an answer to one, so
+// to posts in the conversation (any session's) come apart: nobody waits for an answer to one, so
 // they are handed over without a turn.
 func (s *Store) NewHeldMessages(ctx context.Context, h ConversationHold, bots []string, now time.Time) (msgs, reactions []event.Message, err error) {
 	var head int64
@@ -344,8 +344,8 @@ func (s *Store) NewHeldMessages(ctx context.Context, h ConversationHold, bots []
 		`SELECT DISTINCT f.event_id, m.kind FROM event_feed f JOIN messages m ON m.id = f.event_id
 		 WHERE f.seq > ? AND f.seq <= ? AND f.account_id IN (`+marks+`) AND m.sender_id != ''
 		   AND ((m.chat_id = ? AND m.kind NOT IN (`+notContent+`))
-		     OR (m.kind = 'reaction' AND m.reply_to IN (SELECT message_id FROM conversation_posts WHERE session = ? AND chat_id = ?)))
-		 ORDER BY m.ts`, append(append([]any{h.feedSeq, head}, args...), h.ChatID, h.Session, h.ChatID)...)
+		     OR (m.kind = 'reaction' AND m.reply_to IN (SELECT message_id FROM conversation_posts WHERE account = ? AND chat_id = ?)))
+		 ORDER BY m.ts`, append(append([]any{h.feedSeq, head}, args...), h.ChatID, h.Account, h.ChatID)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("held messages: %w", err)
 	}
@@ -373,7 +373,14 @@ func (s *Store) NewHeldMessages(ctx context.Context, h ConversationHold, bots []
 			continue
 		}
 		if f.kind == event.KindReaction {
-			reactions = append(reactions, m)
+			// On a post of this conversation (its chat is the post's, whether or not Lark said so).
+			at := m
+			at.ChatID = h.ChatID
+			if over, held, err := s.HoldOver(ctx, h.Account, at, now); err != nil {
+				return nil, nil, err
+			} else if held && over.ID == h.ID {
+				reactions = append(reactions, m)
+			}
 			continue
 		}
 		// A thread held on its own is not also the chat's holder's.

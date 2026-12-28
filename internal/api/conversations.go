@@ -32,8 +32,8 @@ import (
 // ConversationWakeKind marks a wake that carries a held conversation's message.
 const ConversationWakeKind = "conversation.message"
 
-// ConversationReactionKind marks a wake that carries a reaction to one of the
-// holder's posts. Nobody waits for an answer to it: it has no turn.
+// ConversationReactionKind marks a wake that carries a reaction to a post in
+// the held conversation. Nobody waits for an answer to it: it has no turn.
 const ConversationReactionKind = "conversation.reaction"
 
 const (

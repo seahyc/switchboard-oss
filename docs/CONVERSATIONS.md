@@ -25,7 +25,7 @@ same on every platform with a bot account.
 - **Release.** The holder gives the conversation back, with a note. A hold also
   ends by itself.
 
-- **Reactions.** An emoji reaction to the holder's own post goes to it as a
+- **Reactions.** An emoji reaction to a post in the held conversation (posted by any session) goes to the holder as a
   wake of kind `conversation.reaction`. It has no turn: nobody waits for an
   answer to a reaction, so nothing is passed.
 
