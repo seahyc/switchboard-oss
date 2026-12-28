@@ -16,7 +16,9 @@ import (
 // companionBot is the Lark bot whose app also follows documents (larkdocs:cli_app).
 type companionBot struct{ viewBotConnector }
 
-func (c *companionBot) CompanionAccounts(context.Context) []string { return []string{"larkdocs:cli_app"} }
+func (c *companionBot) CompanionAccounts(context.Context) []string {
+	return []string{"larkdocs:cli_app"}
+}
 
 // docThreads stands in for the larkdocs connector: comment threads read from Lark, never pushed.
 type docThreads struct {
