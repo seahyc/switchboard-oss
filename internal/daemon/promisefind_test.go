@@ -90,8 +90,9 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 			t.Errorf("asked %d times: %s", n, k)
 		}
 	}
-	// The other person's unrelated reply settles nothing; the bot's post with the counts does.
+	// The other person's posts are never asked; the bot's post with the counts settles it.
 	send("om_r", "ou_ann", "ok thanks", start.Add(time.Minute))
+	send("om_r2", "ou_ann", "Before: 3 jobs. After: 2, on my side.", start.Add(time.Minute+time.Second))
 	if err := d.settlePromises(ctx, cfg, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +107,9 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	if all[0].State != store.PromiseDone || !strings.Contains(all[0].Reason, "lark:om_s") {
 		t.Fatalf("not settled: %+v", all[0])
 	}
-	if asked["promise-settled: ok thanks"] != 1 {
-		t.Errorf("an old message was asked again: %v", asked)
+	for k, n := range asked {
+		if strings.Contains(k, "ok thanks") || strings.Contains(k, "on my side") || (strings.HasPrefix(k, "promise-settled: ") && n > 1) {
+			t.Errorf("asked %d times: %s", n, k)
+		}
 	}
 }

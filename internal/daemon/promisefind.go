@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,8 +37,10 @@ const (
 	// session's own record of it (its post) is there first.
 	promiseSettle = time.Minute
 	// Judge thresholds: a promise is found at promiseYes, settled at settledYes.
+	// A wrong settle hides a promise until someone notices, so settling is strict;
+	// the timer still fires for anything left open.
 	promiseYes = 0.5
-	settledYes = 0.7
+	settledYes = 0.8
 )
 
 var promiseModel = watch.Model{
@@ -52,12 +55,12 @@ var promiseModel = watch.Model{
 }
 
 var settledModel = watch.Model{
-	Instructions: "The bot account earlier promised what the subject says. Does this later message in the same conversation deliver that " +
-		"promise, or make it no longer owed?",
+	Instructions: "The text has two parts: PROMISED (what the sender owed) and LATER MESSAGE, from the same side. Does the later message " +
+		"itself deliver exactly the promised thing, about the same subject?",
 	Criteria: &watch.Criteria{
-		True: "It does what was promised (posts the numbers, gives the answer, sends the merge request, confirms it is live), or the other " +
-			"person says it is no longer needed, or it was cancelled.",
-		False: "It is about something else, only a partial update or a new plan, or it repeats or moves the promise.",
+		True: "The later message is about the same subject as the promise and contains the promised thing itself: the promised " +
+			"numbers, answer, link or confirmation.",
+		False: "It is about a different subject, system or person, or only related, partial, a plan, or it repeats or moves the promise.",
 	},
 }
 
@@ -179,9 +182,16 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 // ends the promise when the judge says a message settled it.
 func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.Time) error {
 	open, err := d.store.Promises(ctx, cfg.Account, false)
+	if err != nil || len(open) == 0 {
+		return err
+	}
+	// Only the promising side delivers: the bot, or the account's owner.
+	// Another person's post on the same subject is their own news.
+	bots, err := d.botSenderIDs(ctx, cfg.Account)
 	if err != nil {
 		return err
 	}
+	ours := func(m event.Message) bool { return m.Sender.IsSelf || slices.Contains(bots, m.Sender.PlatformUserID) }
 	for _, p := range open {
 		from, err := d.store.PromiseCheckedSeq(ctx, p.ID)
 		if err != nil {
@@ -202,12 +212,12 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 		}
 		checked, settled := from, false
 		for i, m := range later {
-			if m.ID == p.MessageID || (made.ThreadID != "" && m.ThreadID != made.ThreadID) || strings.TrimSpace(m.Text) == "" {
+			if m.ID == p.MessageID || (made.ThreadID != "" && m.ThreadID != made.ThreadID) || strings.TrimSpace(m.Text) == "" || !ours(m) {
 				checked = seqs[i]
 				continue
 			}
 			yes, _, err := d.judge()(ctx, cfg.Subscriber, watch.ModelRef{Name: "promise-settled", Spec: settledModel},
-				map[string]any{"source": m.Platform, "kind": "message", "subject": p.What, "text": clipText(m.Text, 4000),
+				map[string]any{"source": m.Platform, "kind": "message", "subject": p.What, "text": clipText("PROMISED: "+p.What+"\n\nLATER MESSAGE:\n"+m.Text, 4000),
 					"actor": map[string]any{"name": m.Sender.DisplayName, "id": m.Sender.PlatformUserID}})
 			if err != nil {
 				break // read it again next round
