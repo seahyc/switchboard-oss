@@ -576,3 +576,57 @@ func TestEarlierSubagentKeysAreRefused(t *testing.T) {
 		t.Fatalf("stored: %+v", objs)
 	}
 }
+
+// A wake for a message a session holds waits: the holder's answer makes it a
+// digest, a pass makes it the wake it was.
+func TestHeldWakeWaitsForTheHolder(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	b, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": scopeOf("gmail:bot")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	states := map[string]string{"gmail:held": "waiting", "gmail:answered": "waiting"}
+	svc := New(Config{Store: st, Broker: b, Backoff: time.Millisecond, Attempts: 1, Holder: func(_ context.Context, m event.Message) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return states[m.ID]
+	}})
+	if _, err := svc.PutWatcher(ctx, "bot", "bot", "all", spec(t, Watcher{Match: "true", Action: Wake}), "", -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Step(ctx, "bot", 100); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, id := range []string{"held", "answered", "free"} {
+		add(t, st, msg("gmail:bot", id, "gmail:bot:t", "a@x", id, now))
+	}
+	if _, err := svc.Step(ctx, "bot", 100); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := func() map[string]string {
+		outs, _ := st.Outcomes(ctx, store.OutcomeQuery{Subscriber: "bot"})
+		got := map[string]string{}
+		for _, o := range outs {
+			got[o.EventID] = o.Outcome
+		}
+		return got
+	}
+	if got := outcomes(); len(got) != 1 || got["gmail:free"] != Wake {
+		t.Fatalf("before: %v", got)
+	}
+	svc.releaseHeld(ctx)
+	if got := outcomes(); len(got) != 1 {
+		t.Fatalf("still waiting: %v", got)
+	}
+	mu.Lock()
+	states["gmail:held"], states["gmail:answered"] = "", "answered"
+	mu.Unlock()
+	svc.releaseHeld(ctx)
+	svc.releaseHeld(ctx)
+	if got := outcomes(); len(got) != 3 || got["gmail:held"] != Wake || got["gmail:answered"] != Digest {
+		t.Fatalf("after: %v", got)
+	}
+}

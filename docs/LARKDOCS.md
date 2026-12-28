@@ -56,6 +56,16 @@ edit of a card already there):
 }
 ```
 
+## Comment threads
+
+Lark sends the app a comment only when it mentions the bot. A thread that a
+session posted in, or holds, is also read from Lark about once a minute
+(`comments/batch_query`), so replies that do not mention the bot arrive too
+(docs/CONVERSATIONS.md). Each reply, the first included, is
+`larkdocs:reply:<file token>:<reply id>`, whether it came as an event or was
+read. Its `reply_to` is the thread, `larkdocs:comment:<file token>:<comment id>`,
+and its `thread_id` is the comment id.
+
 ## Read-only
 
 The connector never writes. A bot that comments on a record or fills in fields

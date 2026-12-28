@@ -29,6 +29,24 @@ type ThreadFetcher interface {
 	FetchThread(ctx context.Context, chatID, threadID string) ([]event.Message, error)
 }
 
+// ThreadPoller is a ThreadFetcher whose platform does not push a thread's
+// replies (Lark tells an app about a document comment only when it mentions
+// the bot). For the thread under rootID it gives the platform's thread id and
+// how often to read it; ok is false for a root that is not such a thread.
+// Switchboard reads only the threads a session holds or posted in.
+type ThreadPoller interface {
+	ThreadFetcher
+	PollThread(rootID string) (threadID string, every time.Duration, ok bool)
+}
+
+// CompanionAccounts is a bot connector whose bot also acts in other accounts
+// of the archive: a Lark app's bot comments in the documents its app follows
+// (larkdocs:<app id>). Conversations of the bot account cover them too
+// (docs/CONVERSATIONS.md).
+type CompanionAccounts interface {
+	CompanionAccounts(ctx context.Context) []string
+}
+
 // ButtonTapper taps an inline/card button. Returns an optional result id.
 type ButtonTapper interface {
 	TapButton(ctx context.Context, chatID, msgID, buttonID string) (string, error)

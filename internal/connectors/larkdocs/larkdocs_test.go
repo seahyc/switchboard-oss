@@ -245,6 +245,9 @@ func TestCommentMentionFollowsTheFile(t *testing.T) {
 		strings.Contains(msgs[0].Text, "ou_bot") {
 		t.Fatalf("comment: %+v", msgs)
 	}
+	if msgs[0].ID != ReplyMessageID(base, "r1") || msgs[0].ReplyTo != CommentRoot(base, "c1") || msgs[0].ThreadID != "c1" {
+		t.Fatalf("comment ids: %s %s %s", msgs[0].ID, msgs[0].ReplyTo, msgs[0].ThreadID)
+	}
 	var raw Raw
 	_ = json.Unmarshal(msgs[0].Raw, &raw)
 	if raw.RecordID != "recItem1" || raw.TableID != table || !strings.Contains(raw.URL, "record=recItem1") {
@@ -292,5 +295,42 @@ func TestUnstoredEventsAreSentAgain(t *testing.T) {
 	msgs := drain(t, c)
 	if len(msgs) != 1 || msgs[0].ID != "larkdocs:ev9:"+rec {
 		t.Fatalf("retry: %+v", msgs)
+	}
+}
+
+func TestCommentRootIDs(t *testing.T) {
+	root := CommentRoot("tok", "c1")
+	if tok, c, ok := ParseCommentRoot(root); !ok || tok != "tok" || c != "c1" {
+		t.Fatalf("parse %q: %q %q %v", root, tok, c, ok)
+	}
+	for _, bad := range []string{"larkdocs:tok", "larkdocs:reply:tok:r1", "larkdocs:comment:tok", "lark:om_1"} {
+		if _, _, ok := ParseCommentRoot(bad); ok {
+			t.Fatalf("parsed %q", bad)
+		}
+	}
+	if ReplyMessageID("tok", "r1") != "larkdocs:reply:tok:r1" {
+		t.Fatal(ReplyMessageID("tok", "r1"))
+	}
+}
+
+// A comment thread read from Lark has the same ids as its events.
+func TestFetchThreadReadsTheReplies(t *testing.T) {
+	c := newConn(t, &fakeLark{})
+	if thread, _, ok := c.PollThread(CommentRoot(base, "c1")); !ok || thread != "c1" {
+		t.Fatalf("poll: %q %v", thread, ok)
+	}
+	msgs, err := c.FetchThread(context.Background(), chatID(base), "c1")
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("fetch: %+v %v", msgs, err)
+	}
+	m := msgs[0]
+	if m.ID != ReplyMessageID(base, "r1") || m.ReplyTo != CommentRoot(base, "c1") || m.ThreadID != "c1" || m.Kind != event.KindText ||
+		!strings.Contains(m.Text, "please verify this") {
+		t.Fatalf("reply: %+v", m)
+	}
+	var raw Raw
+	_ = json.Unmarshal(m.Raw, &raw)
+	if !raw.Mentioned || raw.Type != "comment" {
+		t.Fatalf("raw: %+v", raw)
 	}
 }

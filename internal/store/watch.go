@@ -94,6 +94,13 @@ CREATE TABLE IF NOT EXISTS watch_cursors (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (subscriber, name)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS watch_held (
+    subscriber TEXT NOT NULL,
+    event_id   TEXT NOT NULL,
+    outcome    TEXT NOT NULL,
+    at         TEXT NOT NULL,
+    PRIMARY KEY (subscriber, event_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS watch_dead_letters (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     subscriber  TEXT NOT NULL,
@@ -352,6 +359,46 @@ type Outcome struct {
 	LatencyMS      int64           `json:"latency_ms,omitempty"`
 	Feedback       string          `json:"feedback,omitempty"`
 	At             string          `json:"at"`
+}
+
+// HoldOutcome keeps a wake back while a session holds its event's
+// conversation (watch.Config.Holder). Kept once per subscriber and event.
+func (s *Store) HoldOutcome(ctx context.Context, o Outcome) error {
+	b, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO watch_held(subscriber, event_id, outcome, at) VALUES (?,?,?,?)`,
+		o.Subscriber, o.EventID, string(b), time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// HeldOutcomes are the wakes kept back, oldest first (at most 500).
+func (s *Store) HeldOutcomes(ctx context.Context) ([]Outcome, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT outcome FROM watch_held ORDER BY at LIMIT 500`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Outcome
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var o Outcome
+		if json.Unmarshal([]byte(raw), &o) == nil {
+			o.ID, o.At = 0, ""
+			out = append(out, o)
+		}
+	}
+	return out, rows.Err()
+}
+
+// DropHeldOutcome forgets a wake kept back, once recorded.
+func (s *Store) DropHeldOutcome(ctx context.Context, subscriber, eventID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM watch_held WHERE subscriber = ? AND event_id = ?`, subscriber, eventID)
+	return err
 }
 
 // RecordOutcome stores a decision and returns its id. A live decision for an

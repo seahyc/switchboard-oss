@@ -36,8 +36,11 @@ import (
 
 // Store wraps the SQLite database.
 type Store struct {
-	db    *sql.DB
-	lease *os.File
+	db *sql.DB
+	// companions: see SetCompanions.
+	companionsMu sync.Mutex
+	companions   func(account string) []string
+	lease        *os.File
 	// roDB is a dedicated READ-ONLY connection pool (mode=ro + query_only) for the
 	// API lookups and background scoring snapshots. It cannot write and stays
 	// separate from the serialized writer so ingest and interactive reads do not

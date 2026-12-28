@@ -29,6 +29,12 @@ type Config struct {
 	// Poll is how often the engine looks for work when nothing signals it (default 30s).
 	Poll time.Duration
 	Now  func() time.Time
+	// Holder says whether a session holds the event's conversation
+	// (docs/CONVERSATIONS.md): "waiting" while it may still answer, "answered"
+	// once it did, "" when the runtime answers. A watcher's wake for a waiting
+	// event is kept back until the holder answers it (a digest) or passes it
+	// (the wake). Nil: never held.
+	Holder func(ctx context.Context, m event.Message) string
 }
 
 // Service runs every subscriber's watchers over its scoped feed and manages
@@ -155,6 +161,7 @@ func (s *Service) Run(ctx context.Context) {
 				busy = true
 			}
 		}
+		s.releaseHeld(ctx)
 		if busy {
 			continue
 		}
@@ -254,8 +261,54 @@ func (s *Service) decideLive(ctx context.Context, sub string, set *Set, e store.
 		d = Decision{Outcome: Digest, Watcher: d.Watcher, WatcherVersion: d.WatcherVersion, Model: d.Model, ModelVersion: d.ModelVersion,
 			Reason: fmt.Sprintf("dead-lettered (#%d): %s", id, clip(lastErr.Error(), 120)), Summary: Summarize(view)}
 	}
+	if d.Outcome == Wake && s.cfg.Holder != nil && s.cfg.Holder(ctx, e.Event) == "waiting" {
+		o, err := s.outcome(sub, "live", e, view, d)
+		if err != nil {
+			return err
+		}
+		s.log.Info("watch: wake kept back, a session holds the conversation", "subscriber", sub, "event", e.ID)
+		return s.st.HoldOutcome(ctx, o)
+	}
 	_, _, err = s.record(ctx, sub, "live", e, view, d)
 	return err
+}
+
+// releaseHeld records the wakes kept back for events a session held, once
+// it has answered (a digest) or passed them (the wake).
+func (s *Service) releaseHeld(ctx context.Context) {
+	if s.cfg.Holder == nil {
+		return
+	}
+	held, err := s.st.HeldOutcomes(ctx)
+	if err != nil {
+		s.log.Warn("watch: held wakes", "err", err)
+		return
+	}
+	for _, o := range held {
+		m, ok, err := s.st.MessageByID(ctx, o.EventID)
+		if err != nil {
+			continue
+		}
+		state := ""
+		if ok {
+			state = s.cfg.Holder(ctx, m)
+		}
+		if state == "waiting" {
+			continue
+		}
+		if state == "answered" {
+			o.Outcome, o.Reason = Digest, joinNote(o.Reason, "answered by the session that held the conversation")
+		} else {
+			o.Reason = joinNote(o.Reason, "passed back by the session that held the conversation")
+		}
+		if _, _, err := s.st.RecordOutcome(ctx, o); err != nil {
+			s.log.Warn("watch: held wake", "event", o.EventID, "err", err)
+			continue
+		}
+		if err := s.st.DropHeldOutcome(ctx, o.Subscriber, o.EventID); err != nil {
+			s.log.Warn("watch: held wake", "event", o.EventID, "err", err)
+		}
+	}
 }
 
 // testJudge replaces the broker in tests.
@@ -272,6 +325,14 @@ func (s *Service) judge() Judge {
 }
 
 func (s *Service) record(ctx context.Context, sub, source string, e store.FeedEntry, view map[string]any, d Decision) (int64, bool, error) {
+	o, err := s.outcome(sub, source, e, view, d)
+	if err != nil {
+		return 0, false, err
+	}
+	return s.st.RecordOutcome(ctx, o)
+}
+
+func (s *Service) outcome(sub, source string, e store.FeedEntry, view map[string]any, d Decision) (store.Outcome, error) {
 	o := store.Outcome{
 		Subscriber: sub, Source: source, Seq: e.Seq, EventID: e.ID, AccountID: e.AccountID, ChatID: e.ChatID,
 		Watcher: d.Watcher, WatcherVersion: d.WatcherVersion, Model: d.Model, ModelVersion: d.ModelVersion,
@@ -282,7 +343,7 @@ func (s *Service) record(ctx context.Context, sub, source string, e store.FeedEn
 		b, _ := json.Marshal(view)
 		o.View = b
 	}
-	return s.st.RecordOutcome(ctx, o)
+	return o, nil
 }
 
 // ---- objects ----

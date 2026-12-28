@@ -115,6 +115,34 @@ type ConversationHold struct {
 	feedSeq int64
 }
 
+// SetCompanions tells the store which other accounts' events a bot account
+// sees as its own (connectors.CompanionAccounts): a Lark bot's documents. Its
+// conversations cover them too.
+func (s *Store) SetCompanions(f func(account string) []string) {
+	s.companionsMu.Lock()
+	s.companions = f
+	s.companionsMu.Unlock()
+}
+
+// accounts are the accounts whose feed carries h's conversation, and SQL
+// placeholders for them.
+func (s *Store) accounts(h ConversationHold) (string, []any) {
+	marks, args := "?", []any{h.Account}
+	s.companionsMu.Lock()
+	f := s.companions
+	s.companionsMu.Unlock()
+	if f == nil {
+		return marks, args
+	}
+	for _, a := range f(h.Account) {
+		if a != "" && a != h.Account {
+			marks += ",?"
+			args = append(args, a)
+		}
+	}
+	return marks, args
+}
+
 // ErrNoHold is returned for a hold that does not exist or has ended.
 var ErrNoHold = errors.New("no such conversation hold, or it has ended")
 
@@ -299,48 +327,65 @@ const notContent = `'reaction', 'edit', 'delete', 'system'`
 // NewHeldMessages returns the messages of h's conversation that reached the
 // account since the last call, oldest first, without those bots (the account's
 // own sender ids) sent, and remembers how far it read. Only what the account
-// itself saw counts: a hold never opens the archive of anyone else.
-func (s *Store) NewHeldMessages(ctx context.Context, h ConversationHold, bots []string, now time.Time) ([]event.Message, error) {
+// itself saw counts: a hold never opens the archive of anyone else. Reactions
+// to posts in the conversation (any session's) come apart: nobody waits for an answer to one, so
+// they are handed over without a turn.
+func (s *Store) NewHeldMessages(ctx context.Context, h ConversationHold, bots []string, now time.Time) (msgs, reactions []event.Message, err error) {
 	var head int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM event_feed`).Scan(&head); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if head <= h.feedSeq {
-		return nil, nil
+		return nil, nil, nil
 	}
+	marks, args := s.accounts(h)
+	// A reaction may lack its chat (Lark does not say it): it is known by the post it is on.
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT DISTINCT f.event_id FROM event_feed f JOIN messages m ON m.id = f.event_id
-		 WHERE f.seq > ? AND f.seq <= ? AND f.account_id = ? AND f.chat_id = ? AND m.sender_id != ''
-		   AND m.kind NOT IN (`+notContent+`) ORDER BY m.ts`, h.feedSeq, head, h.Account, h.ChatID)
+		`SELECT DISTINCT f.event_id, m.kind FROM event_feed f JOIN messages m ON m.id = f.event_id
+		 WHERE f.seq > ? AND f.seq <= ? AND f.account_id IN (`+marks+`) AND m.sender_id != ''
+		   AND ((m.chat_id = ? AND m.kind NOT IN (`+notContent+`))
+		     OR (m.kind = 'reaction' AND m.reply_to IN (SELECT message_id FROM conversation_posts WHERE account = ? AND chat_id = ?)))
+		 ORDER BY m.ts`, append(append([]any{h.feedSeq, head}, args...), h.ChatID, h.Account, h.ChatID)...)
 	if err != nil {
-		return nil, fmt.Errorf("held messages: %w", err)
+		return nil, nil, fmt.Errorf("held messages: %w", err)
 	}
-	var ids []string
+	type found struct{ id, kind string }
+	var ids []found
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var f found
+		if err := rows.Scan(&f.id, &f.kind); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		ids = append(ids, id)
+		ids = append(ids, f)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	since, _ := time.Parse(time.RFC3339Nano, h.Since)
-	var out []event.Message
-	for _, id := range ids {
-		m, ok, err := s.MessageByID(ctx, id)
+	for _, f := range ids {
+		m, ok, err := s.MessageByID(ctx, f.id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !ok || isOneOf(m.Sender.PlatformUserID, bots) || m.TS.Before(since) {
 			continue
 		}
+		if f.kind == event.KindReaction {
+			// On a post of this conversation (its chat is the post's, whether or not Lark said so).
+			at := m
+			at.ChatID = h.ChatID
+			if over, held, err := s.HoldOver(ctx, h.Account, at, now); err != nil {
+				return nil, nil, err
+			} else if held && over.ID == h.ID {
+				reactions = append(reactions, m)
+			}
+			continue
+		}
 		// A thread held on its own is not also the chat's holder's.
 		if over, held, err := s.HoldOver(ctx, h.Account, m, now); err != nil {
-			return nil, err
+			return nil, nil, err
 		} else if !held || over.ID != h.ID {
 			continue
 		}
@@ -348,16 +393,16 @@ func (s *Store) NewHeldMessages(ctx context.Context, h ConversationHold, bots []
 			`INSERT OR IGNORE INTO conversation_turns(hold_id, message_id, ts, at, state) VALUES (?,?,?,?,?)`,
 			h.ID, m.ID, stamp(m.TS), stamp(now), TurnWaiting)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			out = append(out, m)
+			msgs = append(msgs, m)
 		}
 	}
 	// A crash before the messages are handed over leaves them waiting, and a
 	// waiting message is passed to the runtime in the end.
 	_, err = s.db.ExecContext(ctx, `UPDATE conversation_holds SET feed_seq = MAX(feed_seq, ?) WHERE id = ?`, head, h.ID)
-	return out, err
+	return msgs, reactions, err
 }
 
 // SetTurn records what became of a waiting message, by its id. It reports
@@ -401,6 +446,29 @@ func (s *Store) TurnState(ctx context.Context, id int64, messageID string) (stri
 	return state, err
 }
 
+// HoldAccountsOn are the accounts with a hold on the chat in the last 60
+// days, ended or not (an answer outlives its hold).
+func (s *Store) HoldAccountsOn(ctx context.Context, chatID string) ([]string, error) {
+	rows, err := s.roDB.QueryContext(ctx, `SELECT DISTINCT account FROM conversation_holds WHERE chat_id = ? AND since >= ?`,
+		chatID, stamp(time.Now().AddDate(0, 0, -maxHoldDaysStore)))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// maxHoldDaysStore is the longest a hold lasts.
+const maxHoldDaysStore = 60
+
 // Answered reports whether a holder answered the message, under any hold.
 func (s *Store) Answered(ctx context.Context, account, messageID string) (bool, error) {
 	var n int
@@ -412,8 +480,9 @@ func (s *Store) Answered(ctx context.Context, account, messageID string) (bool, 
 // Unread reports whether h's reader has yet to reach a message the account saw.
 func (s *Store) Unread(ctx context.Context, h ConversationHold, messageID string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM event_feed WHERE event_id = ? AND account_id = ? AND seq > ?)`,
-		messageID, h.Account, h.feedSeq).Scan(&n)
+	marks, args := s.accounts(h)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM event_feed WHERE event_id = ? AND account_id IN (`+marks+`) AND seq > ?)`,
+		append(append([]any{messageID}, args...), h.feedSeq)...).Scan(&n)
 	return n > 0, err
 }
 
@@ -455,7 +524,8 @@ func (s *Store) ConversationText(ctx context.Context, h ConversationHold, bots [
 	if err := s.learnThread(ctx, &h); err != nil {
 		return nil, err
 	}
-	args := []any{h.ChatID, h.Account}
+	seen, accts := s.accounts(h)
+	args := append([]any{h.ChatID}, accts...)
 	marks := "''"
 	for _, b := range bots {
 		marks += ",?"
@@ -467,7 +537,7 @@ func (s *Store) ConversationText(ctx context.Context, h ConversationHold, bots [
 		scan = 500
 	}
 	rows, err := s.roDB.QueryContext(ctx, `SELECT m.id FROM messages m WHERE m.chat_id = ?
-		  AND (EXISTS (SELECT 1 FROM event_feed f WHERE f.event_id = m.id AND f.account_id = ?) OR m.sender_id IN (`+marks+`))
+		  AND (EXISTS (SELECT 1 FROM event_feed f WHERE f.event_id = m.id AND f.account_id IN (`+seen+`)) OR m.sender_id IN (`+marks+`))
 		  AND m.kind NOT IN (`+notContent+`) AND m.sender_id != '' ORDER BY m.ts DESC LIMIT ?`, append(args, scan)...)
 	if err != nil {
 		return nil, fmt.Errorf("conversation: %w", err)
@@ -506,6 +576,29 @@ func (s *Store) ConversationText(ctx context.Context, h ConversationHold, bots [
 	}
 	slices.Reverse(out)
 	return out, nil
+}
+
+// PostRoots are the conversations sessions posted in since then, as
+// {chat id, root id}: the thread of each post (the post itself when it began
+// one), newest first.
+func (s *Store) PostRoots(ctx context.Context, since time.Time) ([][2]string, error) {
+	rows, err := s.roDB.QueryContext(ctx,
+		`SELECT chat_id, CASE WHEN root_id != '' THEN root_id ELSE message_id END AS root, MAX(at) AS last
+		 FROM conversation_posts WHERE at >= ? GROUP BY chat_id, root ORDER BY last DESC LIMIT 500`, stamp(since))
+	if err != nil {
+		return nil, fmt.Errorf("post roots: %w", err)
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var r [2]string
+		var last string
+		if err := rows.Scan(&r[0], &r[1], &last); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // dmPostDays is how long a post in a direct chat explains what is said after.

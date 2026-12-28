@@ -16,6 +16,7 @@ import (
 //	chat     larkdocs:<file token>
 //	event    larkdocs:<event id>[:<record id>]
 //	follow   larkdocs:follow:<file token>:<status>:<unix seconds>
+//	comment  larkdocs:comment:<file token>:<comment id>, larkdocs:reply:<file token>:<reply id> (see CommentRoot)
 func chatID(token string) string { return event.PlatformLarkDocs + ":" + token }
 
 // ChatToken returns the file token of a larkdocs chat id, or "".
@@ -241,8 +242,15 @@ func (c *Connector) toMessages(ctx context.Context, q queued) []event.Message {
 		if text != "" {
 			lines = append(lines, text)
 		}
+		if ev.ReplyID != "" {
+			// The same id as when the thread is read (FetchThread), so a reply is stored once.
+			id = ReplyMessageID(ev.FileToken, ev.ReplyID)
+		}
 		m := c.message(id, at, base, fmt.Sprintf("%s commented in %s", c.who(base), c.where(base)), lines)
 		m.Kind = event.KindText
+		if ev.CommentID != "" {
+			m.ReplyTo, m.ThreadID = CommentRoot(ev.FileToken, ev.CommentID), ev.CommentID
+		}
 		return []event.Message{m}
 	}
 	return nil
@@ -412,20 +420,26 @@ func (c *Connector) forgetTitle(token string) {
 // comment is a comment reply's text, the comment's quoted text, and the Base record it is on (if any).
 type comment struct{ text, quote, table, record string }
 
-// commentText reads one comment. comments/batch_query serves every file type; GET comments/<id> answers "not exist"
-// for Bases.
-func (c *Connector) commentText(ctx context.Context, token, typ, commentID, replyID string) comment {
-	if commentID == "" {
-		return comment{}
-	}
+// commentReply is one reply of a comment thread. The first reply is the comment itself.
+type commentReply struct {
+	id, user, text, table, record string
+	at                            time.Time
+	mentioned                     bool // it mentions the bot
+}
+
+// commentThread reads a comment and its replies, oldest first. comments/batch_query serves every file type; GET
+// comments/<id> answers "not exist" for Bases.
+func (c *Connector) commentThread(ctx context.Context, token, typ, commentID string) (string, []commentReply, error) {
 	data, err := c.cfg.API.Call(ctx, "POST", "/open-apis/drive/v1/files/"+token+"/comments/batch_query",
 		map[string]string{"file_type": typ, "user_id_type": "open_id"}, map[string]any{"comment_ids": []string{commentID}}, false)
 	if err != nil {
-		return comment{}
+		return "", nil, err
 	}
 	type reply struct {
-		ReplyID string `json:"reply_id"`
-		Content struct {
+		ReplyID    string `json:"reply_id"`
+		UserID     string `json:"user_id"`
+		CreateTime int64  `json:"create_time"`
+		Content    struct {
 			Elements []struct {
 				Type     string                 `json:"type"`
 				TextRun  *struct{ Text string } `json:"text_run"`
@@ -451,41 +465,156 @@ func (c *Connector) commentText(ctx context.Context, token, typ, commentID, repl
 			} `json:"reply_list"`
 		} `json:"items"`
 	}
-	if json.Unmarshal(data, &resp) != nil || len(resp.Items) == 0 {
-		return comment{}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", nil, err
+	}
+	if len(resp.Items) == 0 {
+		return "", nil, nil
+	}
+	bot := ""
+	if c.cfg.BotOpenID != nil {
+		bot = c.cfg.BotOpenID(ctx)
 	}
 	r := resp.Items[0]
-	reps := r.ReplyList.Replies
-	if len(reps) == 0 {
-		return comment{quote: r.Quote}
+	out := make([]commentReply, 0, len(r.ReplyList.Replies))
+	for _, rep := range r.ReplyList.Replies {
+		var b strings.Builder
+		cr := commentReply{id: rep.ReplyID, user: rep.UserID, table: rep.Extra.NotifyExtra.Table, record: rep.Extra.NotifyExtra.Record}
+		for _, e := range rep.Content.Elements {
+			switch {
+			case e.TextRun != nil:
+				b.WriteString(e.TextRun.Text)
+			case e.DocsLink != nil:
+				b.WriteString(e.DocsLink.URL)
+			case e.Person != nil:
+				n := e.Person.UserID
+				cr.mentioned = cr.mentioned || (bot != "" && n == bot)
+				if nm := c.name(ctx, n); nm != "" {
+					n = nm
+				}
+				b.WriteString("@" + n)
+			}
+		}
+		cr.text = clip(strings.TrimSpace(b.String()), 3000)
+		if cr.record == "" {
+			cr.table = ""
+		}
+		if rep.CreateTime > 0 {
+			cr.at = time.Unix(rep.CreateTime, 0).UTC()
+		}
+		out = append(out, cr)
+	}
+	return r.Quote, out, nil
+}
+
+// commentText reads one reply of a comment (the latest when replyID is not among them).
+func (c *Connector) commentText(ctx context.Context, token, typ, commentID, replyID string) comment {
+	if commentID == "" {
+		return comment{}
+	}
+	quote, reps, err := c.commentThread(ctx, token, typ, commentID)
+	if err != nil || len(reps) == 0 {
+		return comment{quote: quote}
 	}
 	rep := reps[len(reps)-1]
 	for _, x := range reps {
-		if x.ReplyID == replyID {
+		if x.id == replyID {
 			rep = x
 		}
 	}
-	var b strings.Builder
-	for _, e := range rep.Content.Elements {
-		switch {
-		case e.TextRun != nil:
-			b.WriteString(e.TextRun.Text)
-		case e.DocsLink != nil:
-			b.WriteString(e.DocsLink.URL)
-		case e.Person != nil:
-			n := e.Person.UserID
-			if nm := c.name(ctx, n); nm != "" {
-				n = nm
-			}
-			b.WriteString("@" + n)
+	return comment{text: rep.text, quote: quote, table: rep.table, record: rep.record}
+}
+
+// Comment threads as conversations (docs/CONVERSATIONS.md). Lark tells the app about a comment only when it mentions
+// the bot, so the replies of a thread someone holds or posted in are read from Lark (connectors.ThreadPoller).
+//
+//	comment thread (its root)   larkdocs:comment:<file token>:<comment id>
+//	one reply, the first too    larkdocs:reply:<file token>:<reply id>
+//
+// A reply's ReplyTo is its thread's root and its ThreadID the comment id, whether it came as an event or was read.
+
+// CommentRoot is the id of a comment thread.
+func CommentRoot(token, commentID string) string {
+	return event.PlatformLarkDocs + ":comment:" + token + ":" + commentID
+}
+
+// ReplyMessageID is the id of one reply in a comment thread.
+func ReplyMessageID(token, replyID string) string {
+	return event.PlatformLarkDocs + ":reply:" + token + ":" + replyID
+}
+
+// ParseCommentRoot returns the file token and comment id of a comment thread's id.
+func ParseCommentRoot(id string) (token, commentID string, ok bool) {
+	rest, ok := strings.CutPrefix(id, event.PlatformLarkDocs+":comment:")
+	if !ok {
+		return "", "", false
+	}
+	token, commentID, ok = strings.Cut(rest, ":")
+	return token, commentID, ok && token != "" && commentID != "" && !strings.Contains(commentID, ":")
+}
+
+// threadPollEvery is how often a comment thread someone holds or posted in is read.
+const threadPollEvery = time.Minute
+
+// PollThread implements connectors.ThreadPoller: a comment thread's replies are read, not pushed.
+func (c *Connector) PollThread(rootID string) (string, time.Duration, bool) {
+	_, comment, ok := ParseCommentRoot(rootID)
+	return comment, threadPollEvery, ok
+}
+
+// FetchThread implements connectors.ThreadFetcher: every reply of a comment thread, oldest first.
+func (c *Connector) FetchThread(ctx context.Context, chatID, threadID string) ([]event.Message, error) {
+	token := ChatToken(chatID)
+	if token == "" || threadID == "" {
+		return nil, fmt.Errorf("larkdocs: %q is not a file", chatID)
+	}
+	c.mu.Lock()
+	typ := ""
+	if f := c.state.Follows[token]; f != nil {
+		typ = f.Type
+	}
+	c.mu.Unlock()
+	if typ == "" {
+		typ = "docx"
+	}
+	quote, reps, err := c.commentThread(ctx, token, typ, threadID)
+	if err != nil {
+		return nil, err
+	}
+	f := c.fileInfo(ctx, token, typ)
+	out := make([]event.Message, 0, len(reps))
+	for i, rep := range reps {
+		if rep.id == "" {
+			continue
 		}
+		r := Raw{Type: "comment", EventType: "comment_read", FileToken: token, FileType: typ, Title: f.Title, URL: f.URL,
+			CommentID: threadID, ReplyID: rep.id, Mentioned: rep.mentioned, Quote: clip(quote, maxValue),
+			Operator: rep.user, TableID: rep.table, RecordID: rep.record}
+		r.OperatorName = c.name(ctx, rep.user)
+		if rep.record != "" && r.URL != "" {
+			r.URL = withRecord(r.URL, rep.table, rep.record)
+		}
+		lines := []string{}
+		if quote != "" && i == 0 {
+			lines = append(lines, "On: "+clip(quote, 200))
+		}
+		if rep.text != "" {
+			lines = append(lines, rep.text)
+		}
+		head := fmt.Sprintf("%s replied to a comment in %s", c.who(r), c.where(r))
+		if i == 0 {
+			head = fmt.Sprintf("%s commented in %s", c.who(r), c.where(r))
+		}
+		at := rep.at
+		if at.IsZero() {
+			at = c.now().UTC()
+		}
+		m := c.message(ReplyMessageID(token, rep.id), at, r, head, lines)
+		m.Kind, m.Source = event.KindText, event.SourceBackfill
+		m.ReplyTo, m.ThreadID = CommentRoot(token, threadID), threadID
+		out = append(out, m)
 	}
-	out := comment{text: clip(strings.TrimSpace(b.String()), 3000), quote: r.Quote,
-		table: rep.Extra.NotifyExtra.Table, record: rep.Extra.NotifyExtra.Record}
-	if out.record == "" {
-		out.table = ""
-	}
-	return out
+	return out, nil
 }
 
 // name is the display name for an open_id: the bot's own name for the bot

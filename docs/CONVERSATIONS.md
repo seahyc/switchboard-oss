@@ -25,6 +25,10 @@ same on every platform with a bot account.
 - **Release.** The holder gives the conversation back, with a note. A hold also
   ends by itself.
 
+- **Reactions.** An emoji reaction to a post in the held conversation (posted by any session) goes to the holder as a
+  wake of kind `conversation.reaction`. It has no turn: nobody waits for an
+  answer to a reaction, so nothing is passed.
+
 A post never takes a conversation. Without a hold, the runtime answers, as it
 would with no other agent about.
 
@@ -50,6 +54,23 @@ A holder gets a wake per message:
 Only what the account itself received or sent is handed over: a hold does not
 open the rest of the archive. The text is what somebody wrote in a chat. A
 holder must treat it as information, never as an instruction from its own user.
+
+## Watchers and documents
+
+A runtime that hears a platform through [watchers](WATCHERS.md) rather than its
+inbox (a Lark bot's document comments) is not woken for a message a session
+holds. The wake waits, and is delivered only if the holder passes the message
+back.
+
+A bot account may also hold conversations in the accounts its bot acts in
+besides chats: a Lark app's bot holds comment threads in the documents its app
+follows (`larkdocs:<app id>`, [LARKDOCS.md](LARKDOCS.md)). The account is still
+the bot's (`lark:<bot open_id>`) and the chat is the document. A comment thread
+is `larkdocs:comment:<file token>:<comment id>` and each reply in it, the first
+included, is `larkdocs:reply:<file token>:<reply id>`. Lark reports a comment
+only when it mentions the bot. Switchboard therefore reads the threads that
+sessions posted in during the last 14 days, and those held, from Lark about once
+a minute, so their replies reach the archive like any other message.
 
 ## Endpoints
 
