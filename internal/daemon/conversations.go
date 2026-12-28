@@ -207,35 +207,41 @@ func (d *Daemon) wakePromises(ctx context.Context, now time.Time) error {
 		if err != nil {
 			return err
 		}
-		if _, err := d.store.AppendWake(ctx, p.Target, id, "switchboard", body, now); err != nil {
-			return err
-		}
 		targets := []string{p.Target}
 		if fb := d.promiseFallback; again && fb != "" && fb != p.Target {
-			// The runtime reads it as one of its events: the configured fields (who it is for) go in too.
-			var event map[string]any
-			if err := json.Unmarshal(body, &event); err != nil {
-				return err
-			}
-			for k, v := range d.promiseFallbackFields {
-				event[k] = v
-			}
-			event["id"], event["source"] = id, "promises"
-			fbBody, err := json.Marshal(event)
-			if err != nil {
-				return err
-			}
-			if _, err := d.store.AppendWake(ctx, fb, id, "switchboard", fbBody, now); err != nil {
-				return err
-			}
 			targets = append(targets, fb)
+		}
+		for _, target := range targets {
+			b := body
+			if target == d.promiseFallback {
+				if b, err = d.asRuntimeEvent(body, id); err != nil {
+					return err
+				}
+			}
+			if _, err := d.store.AppendWake(ctx, target, id, "switchboard", b, now); err != nil {
+				return err
+			}
 		}
 		if err := d.store.PromiseWoken(ctx, p, now); err != nil {
 			return err
 		}
-		d.log.Info("promise: still open, owner woken", "promise", p.ID, "targets", targets, "again", p.Reminded > 0)
+		d.log.Info("promise: still open, owner woken", "promise", p.ID, "targets", targets, "again", again)
 	}
 	return nil
+}
+
+// asRuntimeEvent makes a promise wake one of the fallback runtime's events: it
+// reads its wakes as events, so the configured fields (who it is for) go in.
+func (d *Daemon) asRuntimeEvent(body []byte, id string) ([]byte, error) {
+	var event map[string]any
+	if err := json.Unmarshal(body, &event); err != nil {
+		return nil, err
+	}
+	for k, v := range d.promiseFallbackFields {
+		event[k] = v
+	}
+	event["id"], event["source"] = id, "promises"
+	return json.Marshal(event)
 }
 
 // wakeSafe makes a message id fit a wake's id.

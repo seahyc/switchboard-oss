@@ -78,6 +78,9 @@ func main() {
 		botRequestAcksPerChat = flag.Int("bot-request-chat-acks", 3, "with -bot-request-window, the most requests acknowledged in one chat in 24 hours")
 		botRequestAcksPerDay  = flag.Int("bot-request-daily-acks", 20, "with -bot-request-window, the most requests acknowledged in all chats in 24 hours")
 		promiseFallbackFields = flag.String("promise-fallback-fields", "", `JSON object added to the -promise-fallback wake, which that runtime reads as one of its events (e.g. {"userId":1,"chatId":1})`)
+		promiseFindAccount    = flag.String("promise-find-account", "", "bot account (e.g. lark:ou_…) whose sends are read for promises by themselves, with the watch broker's judge; empty = off")
+		promiseFindSubscriber = flag.String("promise-find-subscriber", "", "subscriber whose decision-model budget finding promises spends (needs a scope)")
+		promiseZone           = flag.String("promise-zone", "UTC", "time zone in which a promise's \"tomorrow\" or \"6:30pm\" is meant (IANA name)")
 		promiseFallback       = flag.String("promise-fallback", "", "wake target also woken when a promise is still open 40 minutes after it was due (the bot account's runtime, e.g. chris); empty = the promise's owner only")
 		botGroupWindow        = flag.Duration("bot-group-window", 0, "with -bot-allow-file, also serve the allowed people in group chats: the bot account's inbox shows their group messages that @mention the bot, and the bot may write in a group for this long after one of them mentioned it there (e.g. 24h; 0 = direct chats only). Group messages from anyone else, @all included, stay hidden")
 		_                     = flag.Int("bot-rate-per-min", 0, "deprecated and ignored: a bot account's sends are capped per account (the accounts file's rate limits)")
@@ -341,6 +344,7 @@ func main() {
 		BotGroupWindow:        *botGroupWindow,
 		PromiseFallback:       *promiseFallback,
 		PromiseFallbackFields: fallbackFields(*promiseFallbackFields),
+		PromiseFind:           daemon.PromiseFind{Account: *promiseFindAccount, Subscriber: *promiseFindSubscriber, Zone: zoneOf(*promiseZone)},
 		BotRequests:           daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
 		BotRequestProof:       daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
 		Watch:                 watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *watchContextDir),
@@ -778,4 +782,14 @@ func fallbackFields(raw string) map[string]any {
 		os.Exit(2)
 	}
 	return out
+}
+
+// zoneOf reads -promise-zone; a bad name stops the daemon.
+func zoneOf(name string) *time.Location {
+	z, err := time.LoadLocation(name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "-promise-zone: %v\n", err)
+		os.Exit(2)
+	}
+	return z
 }

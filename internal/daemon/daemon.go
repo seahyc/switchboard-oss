@@ -108,6 +108,8 @@ type Daemon struct {
 	botAllow              map[string][]string // platform → allowed senders; nil = unrestricted (bot.go)
 	promiseFallback       string
 	promiseFallbackFields map[string]any
+	promiseFind           PromiseFind
+	promiseJudge          promiseJudge
 	botGroupWindow        time.Duration   // with botAllow, how long a group mention lets the bot write in that group; 0 = never (bot.go)
 	botRequests           BotRequests     // with botAllow, requests from everyone else (botrequests.go)
 	botProof              BotRequestProof // what an approval needs besides the bot credential (botproof.go)
@@ -143,6 +145,9 @@ type Config struct {
 	// PromiseFallbackFields are added to the fallback's wake, which its
 	// runtime reads as one of its events: who the event is for, for example.
 	PromiseFallbackFields map[string]any
+	// PromiseFind finds promises in a bot account's sends by itself
+	// (promisefind.go). Its Account empty: off.
+	PromiseFind PromiseFind
 	// BotRequests, with BotAllow, files messages to the bot from anyone not
 	// on the list as requests for the bot's owner to approve (botrequests.go).
 	// Off when its Window is zero.
@@ -354,6 +359,7 @@ func New(cfg Config) (*Daemon, error) {
 		botGroupWindow:        cfg.BotGroupWindow,
 		promiseFallback:       cfg.PromiseFallback,
 		promiseFallbackFields: cfg.PromiseFallbackFields,
+		promiseFind:           cfg.PromiseFind,
 		botRequests:           cfg.BotRequests.withDefaults(),
 		botProof:              cfg.BotRequestProof,
 		events:                make(chan event.Message, 4096), // buffer so the live socket never blocks on projection
@@ -1939,6 +1945,7 @@ func (d *Daemon) Run(ctx context.Context, addr string) error {
 	// Held conversations of the bot accounts (conversations.go).
 	d.store.SetCompanions(func(account string) []string { return d.holdSeen(ctx, account) })
 	go d.runConversations(ctx)
+	go d.runPromiseFind(ctx)
 
 	// Subscribers' watchers and decision models over their scoped feeds.
 	if d.watch != nil {

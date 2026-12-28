@@ -92,6 +92,28 @@ timer again from the new due time. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise
 survives restarts and nobody has to remember it.
 
+### Found by themselves
+
+With `-promise-find-account=<bot account>`, Switchboard also finds promises
+nobody recorded. Every text the account sends, from any of its sessions, is
+asked once whether it promises something later. The judge is the watch
+broker's decision model (Jev), charged to `-promise-find-subscriber`'s budget.
+It only answers yes or no. Code does the rest:
+
+- the promise is the sentence that promises;
+- the due time is a day and time stated in the text, read in `-promise-zone`
+  ("tomorrow at 6:30pm", "by Friday", "in 30 minutes", "31 Dec 09:00"), else
+  6pm on the next working day;
+- the owner is the session that recorded the post, else the account's runtime
+  (`-promise-fallback`).
+
+A text without a word about the future is never asked, and neither is an
+automatic acknowledgement ("Got your request"). Each open promise's chat is
+then read as messages reach the archive. When the judge says a later message,
+the bot's or the other person's, delivers the promise or makes it no longer
+owed, the promise ends as `done`, with that message in its reason. In a thread,
+only the thread is read.
+
 ## Endpoints
 
 A credential needs `send_as` for the account; holding also needs `wake_target`,
