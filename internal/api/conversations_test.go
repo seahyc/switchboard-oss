@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +24,15 @@ func (b *accountBotBackend) ConversationTurn(ctx context.Context, account, id, s
 }
 func (b *accountBotBackend) ConversationRoute(context.Context, string, string) (ConversationRoute, error) {
 	return ConversationRoute{}, nil
+}
+
+// The promise finder of these tests waits on lark:om_stuck.
+func (b *accountBotBackend) PromiseFindAccount() string { return "lark:ou_bot" }
+func (b *accountBotBackend) SkipUnreadPromise(_ context.Context, message string) (string, string, error) {
+	if message != "oldest" && message != "lark:om_stuck" {
+		return "", "", ErrNotOldestUnread
+	}
+	return "lark:om_stuck", "lark:om_after", nil
 }
 
 func (b *accountBotBackend) MessageLinkAs(_ context.Context, _, id string) (string, error) {
@@ -63,6 +73,9 @@ func TestConversationsThroughTheirCredentials(t *testing.T) {
 		got, body := call(t, srv, c.method, c.path, c.token, c.body)
 		if got != c.want {
 			t.Errorf("%s: %d %v, want %d", c.name, got, body, c.want)
+		}
+		if c.want == 200 && strings.HasPrefix(c.name, "skip") && (body["skipped"] != "lark:om_stuck" || body["next"] != "lark:om_after") {
+			t.Errorf("%s: %v", c.name, body)
 		}
 		if p, _ := body["promise"].(map[string]any); c.name == "move" && p["next_wake"] != "2026-12-30T10:30:00Z" {
 			t.Errorf("the owner's move waits a grace: %v", p) // a move to now wakes at once
@@ -108,6 +121,11 @@ func TestPromisesThroughTheirCredentials(t *testing.T) {
 		{"neither", "POST", "/conversations/promises/update", "rt", `{"id":1,"state":"open","reason":"x"}`, 400},
 		{"done", "POST", "/conversations/promises/update", "tc", `{"id":1,"state":"done","reason":"posted"}`, 200},
 		{"done twice", "POST", "/conversations/promises/update", "rt", `{"id":1,"state":"dropped","reason":"x"}`, 409},
+		{"skip, not the oldest", "POST", "/conversations/promises/skip", "rt", `{"message":"lark:om_1"}`, 409},
+		{"skip, not the account's", "POST", "/conversations/promises/skip", "e2e", `{"message":"lark:om_stuck"}`, 403},
+		{"skip, no message", "POST", "/conversations/promises/skip", "rt", `{}`, 400},
+		{"skip", "POST", "/conversations/promises/skip", "rt", `{"message":"lark:om_stuck"}`, 200},
+		{"skip the oldest", "POST", "/conversations/promises/skip", "rt", `{"message":"oldest"}`, 200},
 	} {
 		got, body := call(t, srv, c.method, c.path, c.token, c.body)
 		if got != c.want {

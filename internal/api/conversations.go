@@ -131,7 +131,7 @@ func conversationPath(r *http.Request) bool {
 		return p == "/conversations" || p == "/conversations/route" || p == "/conversations/promises"
 	case http.MethodPost:
 		return p == "/conversations/posts" || p == "/conversations/holds" || p == "/conversations/release" || p == "/conversations/turn" ||
-			p == "/conversations/promises" || p == "/conversations/promises/update"
+			p == "/conversations/promises" || p == "/conversations/promises/update" || p == "/conversations/promises/skip"
 	}
 	return false
 }

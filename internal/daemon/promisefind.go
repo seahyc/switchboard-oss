@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 	"github.com/seahyc/switchboard-oss/internal/watch"
@@ -209,9 +210,12 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 			if now.Before(retryAt) {
 				continue
 			}
+			if cursor, err = d.promiseCursor(ctx, cfg.Account); err != nil { // a skip by hand moves it
+				d.log.Warn("promises: cursor not read", "err", err)
+				continue
+			}
 			next, unread, findErr := d.findPromises(ctx, cfg, cursor, now)
 			if next != cursor {
-				cursor = next
 				if err := d.store.SetMeta(ctx, promiseCursorKey+cfg.Account, strconv.FormatInt(next, 10)); err != nil {
 					d.log.Warn("promises: cursor not kept", "err", err)
 				}
@@ -614,20 +618,24 @@ func (d *Daemon) promiseAlert(ctx context.Context, cfg PromiseFind, unread *even
 	v, _ := d.store.GetMeta(ctx, key)
 	last, _ := strconv.ParseInt(v, 10, 64)
 	var id, text, state string
+	fields := map[string]any{"account": cfg.Account}
 	switch {
 	case unread != nil && now.Sub(later(unread.TS, started)) >= promiseStale && (last == 0 || now.Sub(time.Unix(last, 0)) >= promiseAlertEvery):
 		id, state = fmt.Sprintf("promise-alert-%d", now.Unix()), strconv.FormatInt(now.Unix(), 10)
-		text = fmt.Sprintf("Switchboard's promise finder for %s cannot read message %s, sent %s: %v. Nothing is dropped: "+
-			"it and the messages after it wait, and are read when the judge answers.", cfg.Account, unread.ID,
-			unread.TS.UTC().Format(time.RFC3339), err)
+		text = fmt.Sprintf("Switchboard's promise finder for %s cannot read message %s in %s, sent %s: %v. Nothing is dropped: "+
+			"it and the messages after it wait, and are read when the judge answers. Run `conv-watcher promise skip %s` to skip it "+
+			"(it is then never read for promises).", cfg.Account, unread.ID, unread.ChatID, unread.TS.UTC().Format(time.RFC3339), err, unread.ID)
+		fields = map[string]any{"account": cfg.Account, "message": unread.ID, "chat": unread.ChatID,
+			"since": unread.TS.UTC().Format(time.RFC3339), "error": err.Error()}
 	case unread == nil && err == nil && last != 0:
 		id = fmt.Sprintf("promise-alert-%d-ok", last)
 		text = fmt.Sprintf("Switchboard's promise finder for %s is reading again; the messages that waited are read.", cfg.Account)
 	default:
 		return
 	}
-	body, _ := json.Marshal(map[string]any{"id": id, "kind": AlertWakeKind, "source": "promises", "owner": cfg.AlertOwner,
-		"text": text, "recovered": state == ""})
+	fields["id"], fields["kind"], fields["source"], fields["owner"] = id, AlertWakeKind, "promises", cfg.AlertOwner
+	fields["text"], fields["recovered"] = text, state == ""
+	body, _ := json.Marshal(fields)
 	if _, err := d.store.AppendWake(ctx, cfg.AlertTarget, id, "switchboard", body, now); err != nil {
 		d.log.Warn("promises: alert not sent", "err", err)
 	} else if err := d.store.SetMeta(ctx, key, state); err != nil {
@@ -641,4 +649,38 @@ func later(a, b time.Time) time.Time {
 	}
 	return b
 
+}
+
+// PromiseFindAccount is the account whose sends the promise finder reads ("":
+// off).
+func (d *Daemon) PromiseFindAccount() string { return d.promiseFind.Account }
+
+// SkipUnreadPromise moves the promise finder past the oldest unread message,
+// if that is message (or message is "oldest"): it is then never read for
+// promises. It answers that message and the next unread one ("" if none).
+func (d *Daemon) SkipUnreadPromise(ctx context.Context, message string) (skipped, next string, err error) {
+	account := d.promiseFind.Account
+	cursor, err := d.promiseCursor(ctx, account)
+	if err != nil {
+		return "", "", err
+	}
+	senders, err := d.botSenderIDs(ctx, account)
+	if err != nil {
+		return "", "", err
+	}
+	sent, seqs, err := d.store.SentBy(ctx, senders, cursor, 2)
+	if err != nil {
+		return "", "", err
+	}
+	if len(sent) == 0 || (message != "oldest" && sent[0].ID != message) {
+		return "", "", api.ErrNotOldestUnread
+	}
+	if err := d.store.SetMeta(ctx, promiseCursorKey+account, strconv.FormatInt(seqs[0], 10)); err != nil {
+		return "", "", err
+	}
+	d.log.Warn("promises: skipped by hand, never read for promises", "message", sent[0].ID)
+	if len(sent) > 1 {
+		next = sent[1].ID
+	}
+	return sent[0].ID, next, nil
 }

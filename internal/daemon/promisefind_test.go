@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/seahyc/switchboard-oss/internal/api"
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 	"github.com/seahyc/switchboard-oss/internal/watch"
@@ -363,6 +365,13 @@ func TestPromiseUnreadAlert(t *testing.T) {
 	if a := alerts(); len(a) != 1 || !strings.Contains(texts[0], "lark:om_m") || !strings.Contains(texts[0], "Nothing is dropped") {
 		t.Fatalf("alert: %v %q", a, texts)
 	}
+	page, _ := d.store.Wakes(ctx, "ops", 0, 1)
+	var wake map[string]any
+	json.Unmarshal(page.Wakes[0].Event, &wake)
+	if wake["message"] != "lark:om_m" || wake["chat"] != "lark:oc_k" || wake["account"] != "lark:ou_bot" || wake["recovered"] != false ||
+		wake["since"] != now.Add(-30*time.Minute).UTC().Format(time.RFC3339) || !strings.Contains(texts[0], "conv-watcher promise skip lark:om_m") {
+		t.Fatalf("alert fields: %v", wake)
+	}
 	round(now.Add(5 * time.Hour))
 	if a := alerts(); len(a) != 1 {
 		t.Fatalf("alerted again within 6 hours: %v", a)
@@ -413,5 +422,50 @@ func TestPromiseUnreadAlert(t *testing.T) {
 		if strings.Contains(k, "send the notes") {
 			t.Fatalf("asked about a message with no owner: %s", k)
 		}
+	}
+}
+
+// A stuck message is skipped by hand: only the oldest unread one, and the
+// finder then reads on from the message after it.
+func TestPromiseSkipByHand(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	d.promiseFallback = "chris"
+	d.promiseFind = PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC}
+	ctx := context.Background()
+	f := &fakePromiseJudge{asked: map[string]int{}}
+	d.promiseJudge = f.ask
+	at := time.Now().Add(-10 * time.Minute)
+	for i, text := range []string{"A malformed one, later.", "We'll tidy the dashboard later.", "We'll send the notes later."} {
+		m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_yc", ChatID: "lark:oc_k", ChatType: event.ChatGroup,
+			Sender: event.Sender{PlatformUserID: "ou_bot"}, TS: at.Add(time.Duration(i) * time.Second), Kind: event.KindText, Text: text,
+			Source: event.SourceLive, Raw: json.RawMessage(`{}`)}
+		m.SetID(fmt.Sprintf("om_%d", i))
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := d.promiseFind
+	d.store.SetMeta(ctx, promiseCursorKey+cfg.Account, "0") // read from the start
+	cursor, _ := d.promiseCursor(ctx, cfg.Account)
+	if _, unread, err := d.findPromises(ctx, cfg, cursor, time.Now()); err == nil || unread.ID != "lark:om_0" {
+		t.Fatalf("not stuck: %v %v", unread, err)
+	}
+	if _, _, err := d.SkipUnreadPromise(ctx, "lark:om_1"); !errors.Is(err, api.ErrNotOldestUnread) {
+		t.Fatalf("skipped a message that is not the oldest: %v", err)
+	}
+	if again, _ := d.promiseCursor(ctx, cfg.Account); again != cursor {
+		t.Fatalf("a refused skip moved the cursor: %d → %d", cursor, again)
+	}
+	skipped, next, err := d.SkipUnreadPromise(ctx, "oldest")
+	if err != nil || skipped != "lark:om_0" || next != "lark:om_1" {
+		t.Fatalf("skip: %q %q %v", skipped, next, err)
+	}
+	cursor, _ = d.promiseCursor(ctx, cfg.Account)
+	if _, unread, err := d.findPromises(ctx, cfg, cursor, time.Now()); err != nil || unread != nil {
+		t.Fatalf("finder after the skip: %v %v", unread, err)
+	}
+	open, _ := d.store.Promises(ctx, "", false)
+	if len(open) != 2 || f.asked["promise: A malformed one, later."] != 1 {
+		t.Fatalf("after the skip: %+v, %v", open, f.asked)
 	}
 }

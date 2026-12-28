@@ -141,10 +141,18 @@ With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
 "switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
 "promises"`) when the oldest unread message is over an hour old (counted from
 no earlier than the daemon's start, so a backlog after a restart waits its
-hour). The wake's
-`text` names the message, says why it is not read, and that nothing is
-dropped. It comes again every 6 hours while that lasts, and once more
-(`recovered: true`) when the message is read, also after a restart.
+hour). The wake carries `account`, `message` (the unread message's id), `chat`,
+`since` (when it was sent) and `error`; its `text` says the same, that nothing
+is dropped, and how to skip it. It comes again every 6 hours while that lasts,
+and once more (`recovered: true`) when the message is read, also after a
+restart.
+
+A message the model will never answer can be skipped by hand: `POST
+/conversations/promises/skip` with `{"message": "<id>"}` (or `"oldest"`), by a
+credential that may act as the finder's account. If it is the oldest unread
+message, the finder moves past it (it is never read for promises) and answers
+`{"skipped": "<id>", "next": "<next unread id, or empty>"}`; otherwise 409, and
+nothing changes.
 
 Each open promise's chat is then read as messages reach the archive. Only the
 promising side's later messages are asked, the bot's or the account owner's:
