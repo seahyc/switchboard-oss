@@ -160,7 +160,8 @@ func evalOne(ctx context.Context, d *Daemon, cfg PromiseFind, m event.Message) e
 		return o
 	}
 	sentences := splitSentences(text)
-	scores, err := d.sentenceScores(ctx, cfg, "", view, sentences)
+	sentences = sentences[max(0, len(sentences)-maxSentences):]
+	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
 	if err != nil {
 		o.Err = err.Error()
 		return o
@@ -172,7 +173,7 @@ func evalOne(ctx context.Context, d *Daemon, cfg PromiseFind, m event.Message) e
 	if o.What == "" {
 		return o
 	}
-	due, assumed, err := d.readDue(ctx, cfg, "", text, o.What, m.TS)
+	due, assumed, err := d.readDue(ctx, cfg, text, o.What, m.TS)
 	if err != nil {
 		o.Err = err.Error()
 		return o

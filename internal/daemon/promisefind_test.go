@@ -40,6 +40,7 @@ func TestDueFrom(t *testing.T) {
 		"next week":            {choices("day", "next_week", "time", "none"), "2027-01-04 18:00"},
 		"shortly":              {choices("day", "hours", "within", "120"), "2026-12-28 19:29"},
 		"soon, no length":      {choices("day", "hours"), "2026-12-28 20:29"},
+		"a few minutes":        {choices("day", "minutes"), "2026-12-28 17:59"},
 		"in two weeks":         {choices("day", "weeks", "weeks", "2", "time", "none"), "2027-01-11 18:00"},
 		"end of month":         {choices("day", "end_month", "time", "none"), "2026-12-31 18:00"},
 		"monday, said monday":  {choices("day", "monday", "time", "morning"), "2027-01-04 09:00"},
@@ -171,8 +172,8 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 // and messages already read are never asked. A message is one promise at most,
 // in the sentences that promise without waiting for the addressee; an offer
 // alone is not one. A promise with no time stated is due at the default,
-// marked assumed. A judge that is down leaves the message to be read again,
-// keeping what it answered; a refused message is passed. Later messages from
+// marked assumed. A judge that is down leaves the message to be read again
+// from the start; a refused message is passed. Later messages from
 // the promising side deliver, move or drop a promise.
 func TestPromisesFoundAndSettled(t *testing.T) {
 	d, _ := accountBotDaemon(t)
@@ -211,13 +212,14 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 
 	f.down = true
 	cursor, err := d.findPromises(ctx, cfg, 0, time.Now())
+	d.promiseHealth.roundDone(ctx, d, cfg, time.Now())
 	if err != nil || cursor == 0 || !d.promiseHealth.waiting(time.Now()) {
 		t.Fatalf("cursor %d, %v, waiting %v: the skipped messages are passed, and the finder pauses", cursor, err, d.promiseHealth.waiting(time.Now()))
 	}
 	if open, _ := d.store.Promises(ctx, "", false); len(open) != 0 {
 		t.Fatalf("found with the judge down: %+v", open)
 	}
-	f.down, f.failOnce = false, "p0" // the sentence call fails once: the first answer is kept
+	f.down, f.failOnce = false, "p0" // the sentence call fails once: the message is read again
 	next, err := d.findPromises(ctx, cfg, cursor, time.Now())
 	if err != nil || next != cursor {
 		t.Fatalf("cursor %d after %d, %v", next, cursor, err)
@@ -251,11 +253,11 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 		later.MessageID != "lark:om_v" || !later.DueAssumed || !strings.HasSuffix(later.Due, "T18:00:00Z") {
 		t.Fatalf("promises: %+v / %+v", tomorrow, later)
 	}
-	// The data message: asked while the judge was down, then answered once and
-	// kept while its sentence call failed and was asked again.
+	// The data message: asked while the judge was down, then again in the
+	// round its sentence call failed, and once more.
 	for k, n := range f.asked {
 		if strings.Contains(k, "queue") || strings.Contains(k, "Status card") ||
-			(strings.HasPrefix(k, "promise: ") && n > 2) || (strings.HasPrefix(k, "promise: The data") && n != 2) {
+			(strings.HasPrefix(k, "promise: ") && n > 3) || (strings.HasPrefix(k, "promise: The data") && n != 3) {
 			t.Errorf("asked %d times: %s", n, k)
 		}
 	}
@@ -293,21 +295,26 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	}
 }
 
-// A judge that keeps failing pauses the finder longer and longer; after 15
-// minutes, or at once for a budget, the alert target is woken, not again
-// within 6 hours, and once more when the judge answers.
+// Health is taken per round. A round with a failed call pauses the finder
+// longer and longer; after 15 minutes of such rounds, at once for a daily cap
+// or for five refusals in a row, the alert target is woken, not again within
+// 6 hours, and once more after a round with no failure (even one with no
+// calls). An open alert survives a restart. A message read again for 6 hours
+// while other calls are answered is skipped and named.
 func TestPromiseJudgeAlerts(t *testing.T) {
 	d, _ := accountBotDaemon(t)
 	ctx := context.Background()
 	cfg := PromiseFind{Account: "lark:ou_bot", AlertTarget: "ops", AlertOwner: "owner-thread"}
 	h := &d.promiseHealth
 	t0 := time.Date(2026, 12, 29, 1, 0, 0, 0, time.UTC)
+	var texts []string
 	wakes := func() []string {
 		page, err := d.store.Wakes(ctx, "ops", 0, 50)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var out []string
+		texts = nil
 		for _, w := range page.Wakes {
 			var e map[string]any
 			json.Unmarshal(w.Event, &e)
@@ -315,41 +322,90 @@ func TestPromiseJudgeAlerts(t *testing.T) {
 				t.Errorf("alert: %v", e)
 			}
 			out = append(out, w.ID)
+			texts = append(texts, e["text"].(string))
 		}
 		return out
 	}
+	round := func(at time.Duration, errs ...error) {
+		for _, err := range errs {
+			h.judged(err, t0.Add(at))
+		}
+		h.roundDone(ctx, d, cfg, t0.Add(at))
+	}
+	want := func(n int, why string) {
+		t.Helper()
+		if got := wakes(); len(got) != n {
+			t.Fatalf("%s: %d alerts %v, want %d", why, len(got), got, n)
+		}
+	}
 	down := errors.New("jev: HTTP 503")
-	h.judged(ctx, d, cfg, down, t0)
+	rejected := fmt.Errorf("%w: HTTP 422", watch.ErrRejected)
+	round(0, down)
 	if !h.waiting(t0.Add(59*time.Second)) || h.waiting(t0.Add(61*time.Second)) {
 		t.Fatal("first pause is a minute")
 	}
-	h.judged(ctx, d, cfg, down, t0.Add(2*time.Minute))
+	round(2*time.Minute, down)
 	if !h.waiting(t0.Add(3*time.Minute)) || h.waiting(t0.Add(5*time.Minute)) {
 		t.Fatal("second pause is two minutes")
 	}
-	if len(wakes()) != 0 {
-		t.Fatal("alerted before 15 minutes")
-	}
-	h.judged(ctx, d, cfg, down, t0.Add(16*time.Minute))
-	h.judged(ctx, d, cfg, down, t0.Add(5*time.Hour))
-	if n := len(wakes()); n != 1 {
-		t.Fatalf("%d alerts, want 1 within 6 hours", n)
-	}
-	h.judged(ctx, d, cfg, nil, t0.Add(6*time.Hour))
-	if w := wakes(); len(w) != 2 || !strings.HasSuffix(w[1], "-ok") || h.waiting(t0.Add(6*time.Hour)) {
+	want(0, "before 15 minutes")
+	round(16*time.Minute, down)
+	round(5*time.Hour, down)
+	want(1, "within 6 hours")
+	round(6 * time.Hour) // a round with no calls clears it
+	if w := wakes(); !strings.HasSuffix(w[1], "-ok") || h.waiting(t0.Add(6*time.Hour)) {
 		t.Fatalf("recovery: %v", w)
 	}
-	h.judged(ctx, d, cfg, fmt.Errorf("%w: %w: 30 calls", watch.ErrBudget, watch.ErrMinuteCap), t0.Add(6*time.Hour+time.Minute))
-	if n := len(wakes()); n != 2 {
-		t.Fatalf("the minute's cap alerted: %d", n)
+	round(6*time.Hour+time.Minute, fmt.Errorf("%w: %w: 30 calls", watch.ErrBudget, watch.ErrMinuteCap))
+	want(2, "the minute's cap")
+	round(6*time.Hour + 2*time.Minute)
+	round(11*time.Hour, down) // hours after the last failure: not 15 minutes of failing
+	want(2, "a failure long after a passed round")
+	// A round that fails while other calls are answered still fails.
+	for at := 11*time.Hour + time.Minute; at <= 11*time.Hour+20*time.Minute; at += time.Minute {
+		round(at, nil, down)
 	}
-	h.judged(ctx, d, cfg, nil, t0.Add(6*time.Hour+2*time.Minute))
-	h.judged(ctx, d, cfg, fmt.Errorf("%w: 500 calls today", watch.ErrBudget), t0.Add(7*time.Hour))
-	if n := len(wakes()); n != 3 {
-		t.Fatalf("a budget stop alerts at once: %d", n)
+	if want(3, "failing rounds with answered calls"); h.pause <= judgePauseFirst {
+		t.Fatalf("pause %s did not grow", h.pause)
 	}
-	h.judged(ctx, d, cfg, fmt.Errorf("%w: HTTP 422", watch.ErrRejected), t0.Add(8*time.Hour))
-	if n := len(wakes()); n != 4 || h.waiting(t0.Add(8*time.Hour)) {
-		t.Fatalf("a refused request is a working judge: %d alerts", n)
+	round(12 * time.Hour)
+	round(13*time.Hour, fmt.Errorf("%w: 500 calls today", watch.ErrBudget))
+	want(5, "a daily cap alerts at once")
+	round(13*time.Hour + time.Minute)
+	round(14*time.Hour, rejected, rejected, rejected, rejected)
+	if want(6, "four refusals"); h.waiting(t0.Add(14*time.Hour)) || h.rejectingAll() {
+		t.Fatal("four refusals stopped the finder")
+	}
+	round(14*time.Hour+time.Minute, rejected)
+	if want(7, "five refusals in a row"); !strings.Contains(texts[6], "every message is rejected") || !h.rejectingAll() {
+		t.Fatalf("five refusals: %q", texts[6])
+	}
+	round(14*time.Hour+3*time.Minute, rejected) // a refusal is not a recovery
+	want(7, "a sixth refusal")
+	round(14*time.Hour+10*time.Minute, nil)
+	want(8, "an answer after refusals")
+	// A message read again for 6 hours while other calls are answered is
+	// skipped and named; with nothing answered it waits.
+	s := t0.Add(20 * time.Hour)
+	if h.notRead("lark:om_a", s) || h.notRead("lark:om_a", s.Add(7*time.Hour)) {
+		t.Fatal("skipped with no call answered")
+	}
+	h.judged(nil, s.Add(7*time.Hour))
+	if h.notRead("lark:om_a", s.Add(5*time.Hour)) || !h.notRead("lark:om_a", s.Add(7*time.Hour)) {
+		t.Fatal("not skipped after 6 hours")
+	}
+	round(27*time.Hour, down)
+	round(27*time.Hour+16*time.Minute, down)
+	round(28 * time.Hour)
+	if want(10, "after a skip"); !strings.Contains(texts[8], "lark:om_a") || !strings.Contains(texts[9], "lark:om_a") {
+		t.Fatalf("the skipped message is not named: %q", texts[8:])
+	}
+	// An alert not cleared before a restart is cleared after it.
+	round(29*time.Hour, fmt.Errorf("%w: 500 calls today", watch.ErrBudget))
+	want(11, "a daily cap")
+	d.promiseHealth = promiseHealth{}
+	round(30 * time.Hour)
+	if w := wakes(); len(w) != 12 || !strings.HasSuffix(w[11], "-ok") {
+		t.Fatalf("no recovery after a restart: %v", w)
 	}
 }

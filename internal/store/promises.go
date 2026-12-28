@@ -126,7 +126,8 @@ func (s *Store) promiseDue(due, sent time.Time, assumed bool) (time.Time, bool) 
 	return EndOfNextWorkingDay(sent.In(z)), true
 }
 
-// messageTime is when an archived message was sent (or, not archived, now).
+// messageTime is when an archived message was sent (or, not archived yet,
+// now: the time the promise is added).
 func (s *Store) messageTime(ctx context.Context, id string, now time.Time) time.Time {
 	var ts string
 	if s.roDB.QueryRowContext(ctx, `SELECT ts FROM messages WHERE id = ?`, id).Scan(&ts) == nil {
@@ -208,11 +209,15 @@ func (s *Store) EndPromise(ctx context.Context, id int64, state, reason string, 
 	return oneChanged(res, err, id)
 }
 
-// MovePromise gives an open promise a new due time, set by a message sent at
-// sent; it wakes its owner as if new. A due time before sent becomes the
-// default, marked assumed.
+// MovePromise gives an open promise a new due time; it wakes its owner as if
+// new. A move read from a message sent at sent cannot go before it: that
+// becomes the default, marked assumed. With sent zero (the owner moved it
+// itself) the time is kept as given, so "now" or a past time wakes at once.
 func (s *Store) MovePromise(ctx context.Context, id int64, due time.Time, reason string, sent, now time.Time) error {
-	due, assumed := s.promiseDue(due, sent, false)
+	assumed := false
+	if !sent.IsZero() {
+		due, assumed = s.promiseDue(due, sent, false)
+	}
 	res, err := s.db.ExecContext(ctx, `UPDATE conversation_promises SET due = ?, due_assumed = ?, next_wake = ?, reminded = 0, reason = ?, updated_at = ?
 		WHERE id = ? AND state = ?`, dueStamp(due), assumed, dueStamp(due.Add(PromiseGrace)), reason, stamp(now), id, PromiseOpen)
 	return oneChanged(res, err, id)

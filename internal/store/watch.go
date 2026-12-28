@@ -757,20 +757,6 @@ func (s *Store) WatchUsage(ctx context.Context, sub, day string) (int, float64, 
 	return calls, cost, err
 }
 
-// RecostWatchUsageOnce counts every subscriber's calls on day at perCall
-// dollars each, once per store: usage recorded before calls were counted at
-// their tokens.
-func (s *Store) RecostWatchUsageOnce(ctx context.Context, day string, perCall float64) error {
-	const key = "watch_usage_token_cost"
-	if done, err := s.GetMeta(ctx, key); err != nil || done != "" {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE watch_usage SET cost_usd = calls * ? WHERE day = ?`, perCall, day); err != nil {
-		return err
-	}
-	return s.SetMeta(ctx, key, day)
-}
-
 // PruneOutcomes deletes decisions older than cutoff, a batch at a time (they
 // share the feed's retention), and returns how many it deleted.
 func (s *Store) PruneOutcomes(ctx context.Context, cutoff time.Time, batch int) (int64, error) {

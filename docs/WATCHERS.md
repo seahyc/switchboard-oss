@@ -178,9 +178,8 @@ model with `"action": "decide:<name>"`; a subscriber can also ask one directly,
   `-jev-usd-per-mtok` (default $0.042 per million; output is free), or at
   `-jev-cost-per-call` (default $0.00005) when it reports none; that estimate
   is also what a call is checked against the daily dollars with before it runs.
-  A call that fails without an answer is not counted. Usage recorded before
-  calls were counted at their tokens is counted again at the estimate for the
-  day the daemon first starts with this, so old charges do not stop it.
+  A call that fails without an answer is not counted for the day, but it
+  takes its place in the minute's cap.
 
 ## Outcomes, delivery, audit
 

@@ -58,8 +58,9 @@ const (
 	sentenceYes  = 0.5
 	dueSure      = 0.5
 	settledYes   = 0.8
-	// maxSentences is how many sentences one call asks about (two questions each).
-	maxSentences = 16
+	// maxSentences is how many sentences are asked about, the message's last
+	// (where promises are made), in one call of two questions each.
+	maxSentences = 20
 )
 
 var promiseCriteria = &watch.Criteria{
@@ -167,20 +168,7 @@ func (d *Daemon) asker() promiseAsker {
 
 func (d *Daemon) ask(ctx context.Context, cfg PromiseFind, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, error) {
 	a, _, err := d.asker()(ctx, cfg.Subscriber, "", watch.Recipe{}, view, qs)
-	d.promiseHealth.judged(ctx, d, cfg, err, time.Now())
-	return a, err
-}
-
-// askKept asks, unless the same call for the same message was answered on an
-// earlier try: a message that needs several calls keeps what it got.
-func (d *Daemon) askKept(ctx context.Context, cfg PromiseFind, msg, call string, view map[string]any, qs map[string]watch.Question) (map[string]watch.Answer, error) {
-	if a, ok := d.promiseHealth.kept(msg, call); ok {
-		return a, nil
-	}
-	a, err := d.ask(ctx, cfg, view, qs)
-	if err == nil {
-		d.promiseHealth.keep(msg, call, a)
-	}
+	d.promiseHealth.judged(err, time.Now())
 	return a, err
 }
 
@@ -225,6 +213,9 @@ func (d *Daemon) runPromiseFind(ctx context.Context) {
 		if err := d.settlePromises(ctx, cfg, time.Now()); err != nil && ctx.Err() == nil {
 			d.log.Warn("promises: settling failed", "err", err)
 		}
+		if ctx.Err() == nil {
+			d.promiseHealth.roundDone(ctx, d, cfg, time.Now())
+		}
 	}
 }
 
@@ -246,7 +237,9 @@ func (d *Daemon) promiseCursor(ctx context.Context, account string) (int64, erro
 // findPromises reads each text the account sent that reached the archive
 // after cursor, once it is promiseSettle old; it answers how far it got. It
 // stops at the first message it could not read (the judge was down or over
-// its budget), so that message is read again next round, never skipped.
+// its budget), so that message is read again next round. Only a message read
+// again for stuckAfter while other calls were answered is skipped, and named
+// in the alert.
 func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64, now time.Time) (int64, error) {
 	senders, err := d.botSenderIDs(ctx, cfg.Account)
 	if err != nil {
@@ -261,10 +254,16 @@ func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64
 			break // its session's post may not be recorded yet
 		}
 		done, err := d.findPromise(ctx, cfg, m)
-		if err != nil || !done {
+		if err != nil {
 			return cursor, err
 		}
-		d.promiseHealth.forget(m.ID)
+		if !done && !d.promiseHealth.notRead(m.ID, now) {
+			return cursor, nil
+		}
+		if !done {
+			d.log.Error("promises: not read for hours while the judge answers other calls, skipping it", "message", m.ID)
+		}
+		d.promiseHealth.read(m.ID)
 		cursor = seqs[i]
 	}
 	return cursor, nil
@@ -290,7 +289,7 @@ func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 		return err == nil, err
 	}
 	found, err := d.readPromise(ctx, cfg, m)
-	if errors.Is(err, watch.ErrRejected) {
+	if errors.Is(err, watch.ErrRejected) && !d.promiseHealth.rejectingAll() {
 		d.log.Error("promises: the judge refuses this message, passing it", "message", m.ID, "err", err)
 		return true, nil
 	}
@@ -339,7 +338,7 @@ func (s sentenceScore) score() float64 { return s.P * (1 - s.Waits) }
 func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Message) (*foundPromise, error) {
 	text := clipText(strings.TrimSpace(m.Text), 4000)
 	view := map[string]any{"source": m.Platform, "kind": "message", "text": text, "chat_type": m.ChatType}
-	a, err := d.askKept(ctx, cfg, m.ID, "promise", view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
+	a, err := d.ask(ctx, cfg, view, map[string]watch.Question{"promise": {Instructions: promiseQuestion, Criteria: promiseCriteria}})
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +346,8 @@ func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 		return nil, nil
 	}
 	sentences := splitSentences(text)
-	scores, err := d.sentenceScores(ctx, cfg, m.ID, view, sentences)
+	sentences = sentences[max(0, len(sentences)-maxSentences):]
+	scores, err := d.sentenceScores(ctx, cfg, view, sentences)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +355,7 @@ func (d *Daemon) readPromise(ctx context.Context, cfg PromiseFind, m event.Messa
 	if what == "" {
 		return nil, nil
 	}
-	due, assumed, err := d.readDue(ctx, cfg, m.ID, text, what, m.TS)
+	due, assumed, err := d.readDue(ctx, cfg, text, what, m.TS)
 	if err != nil {
 		return nil, err
 	}
@@ -374,24 +374,22 @@ func promiseWhat(sentences []string, scores []sentenceScore) string {
 	return clipText(strings.Join(picked, " "), 300)
 }
 
-// sentenceScores asks, for each sentence, whether it promises something and
-// whether that waits for the addressee.
-func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, msg string, view map[string]any, sentences []string) ([]sentenceScore, error) {
+// sentenceScores asks, in one call, whether each sentence promises something
+// and whether that waits for the addressee.
+func (d *Daemon) sentenceScores(ctx context.Context, cfg PromiseFind, view map[string]any, sentences []string) ([]sentenceScore, error) {
+	qs := map[string]watch.Question{}
+	for i, s := range sentences {
+		quoted := strconv.Quote(s)
+		qs["p"+strconv.Itoa(i)] = watch.Question{Instructions: sentenceQuestion + quoted, Criteria: promiseCriteria}
+		qs["w"+strconv.Itoa(i)] = watch.Question{Instructions: waitsQuestion + quoted, Criteria: waitsCriteria}
+	}
+	a, err := d.ask(ctx, cfg, view, qs)
+	if err != nil {
+		return nil, err
+	}
 	scores := make([]sentenceScore, len(sentences))
-	for start := 0; start < len(sentences); start += maxSentences {
-		qs := map[string]watch.Question{}
-		for i := start; i < min(start+maxSentences, len(sentences)); i++ {
-			quoted := strconv.Quote(sentences[i])
-			qs["p"+strconv.Itoa(i)] = watch.Question{Instructions: sentenceQuestion + quoted, Criteria: promiseCriteria}
-			qs["w"+strconv.Itoa(i)] = watch.Question{Instructions: waitsQuestion + quoted, Criteria: waitsCriteria}
-		}
-		a, err := d.askKept(ctx, cfg, msg, "sentences:"+strconv.Itoa(start), view, qs)
-		if err != nil {
-			return nil, err
-		}
-		for i := start; i < min(start+maxSentences, len(sentences)); i++ {
-			scores[i] = sentenceScore{P: a["p"+strconv.Itoa(i)].P, Waits: a["w"+strconv.Itoa(i)].P}
-		}
+	for i := range sentences {
+		scores[i] = sentenceScore{P: a["p"+strconv.Itoa(i)].P, Waits: a["w"+strconv.Itoa(i)].P}
 	}
 	return scores, nil
 }
@@ -429,8 +427,8 @@ func splitSentences(text string) []string {
 // readDue asks when the promise in sentence is due, and works out the time in
 // cfg.Zone. With nothing stated, or answers that are not sure, it is the end of
 // the next working day, assumed.
-func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, msg, text, sentence string, sent time.Time) (time.Time, bool, error) {
-	a, err := d.askKept(ctx, cfg, msg, "due", map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
+func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, text, sentence string, sent time.Time) (time.Time, bool, error) {
+	a, err := d.ask(ctx, cfg, map[string]any{"source": "message", "kind": "message", "text": text, "subject": sentence}, dueQuestions)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -442,10 +440,11 @@ func (d *Daemon) readDue(ctx context.Context, cfg PromiseFind, msg, text, senten
 }
 
 // endOfDay is when a day ends for a promise: 6pm. soon is "shortly" or "in a
-// bit" with no time given.
+// bit" with no time given, and minutes "a few minutes" with no number.
 const (
 	endOfDay = store.PromiseEndOfDay
 	soon     = 3 * time.Hour
+	minutes  = 30 * time.Minute
 )
 
 var dayTimes = map[string]int{"morning": 9, "noon": 12, "afternoon": 15, "evening": endOfDay, "night": 21}
@@ -468,7 +467,7 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 		case day == "hours":
 			return now.Add(soon), true // "shortly": a few hours
 		}
-		return time.Time{}, false
+		return now.Add(minutes), true // "in a few minutes"
 	}
 	// A sure day with an unsure time of day ends at endOfDay, as a day with
 	// no time does.
@@ -652,7 +651,7 @@ func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Pro
 	case "dropped":
 		err = d.store.EndPromise(ctx, p.ID, store.PromiseDropped, reason, now)
 	case "moved":
-		due, assumed, derr := d.readDue(ctx, cfg, "", m.Text, p.What, m.TS)
+		due, assumed, derr := d.readDue(ctx, cfg, m.Text, p.What, m.TS)
 		if derr != nil {
 			return false, derr
 		}

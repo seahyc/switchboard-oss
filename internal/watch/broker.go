@@ -122,14 +122,6 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 		cfg.Now = time.Now
 	}
 	b := &Broker{cfg: cfg, minute: map[string][]time.Time{}}
-	if cfg.Store != nil {
-		// Calls used to count a flat $0.002; today's rows from then are
-		// counted again at the estimate, once, so they do not spend the
-		// daily dollars on the day this starts.
-		if err := cfg.Store.RecostWatchUsageOnce(context.Background(), b.day(), cfg.CostPerCall); err != nil {
-			return nil, fmt.Errorf("watch usage: %w", err)
-		}
-	}
 	if cfg.JevKeyFile != "" {
 		raw, err := os.ReadFile(cfg.JevKeyFile)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -234,15 +226,6 @@ const (
 	DefaultCostPerCall = 0.00005
 )
 
-// untake gives back the minute slot take reserved, for a call that failed.
-func (b *Broker) untake(sub string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if ts := b.minute[sub]; len(ts) > 0 {
-		b.minute[sub] = ts[:len(ts)-1]
-	}
-}
-
 // Judge implements Judge: it checks the budget, builds the recipe's context
 // within the subscriber's scope, and asks Jev.
 func (b *Broker) Judge(ctx context.Context, sub string, m ModelRef, view map[string]any) (float64, float64, error) {
@@ -291,7 +274,8 @@ func (b *Broker) Ask(ctx context.Context, sub, model string, r Recipe, view map[
 	}
 	answers, tokens, err := b.ask(ctx, model, state, qs)
 	if err != nil && tokens == 0 {
-		b.untake(sub) // nothing was billed: a failed call does not use the caps
+		// Nothing was billed: a failed call is not counted for the day. It
+		// keeps its minute slot, so the minute's cap holds in an outage.
 		return nil, 0, err
 	}
 	cost := b.cfg.CostPerCall

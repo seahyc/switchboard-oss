@@ -89,10 +89,12 @@ promise in a sentence. The runtime's copy also carries the fields of
 id as `id` and `source: "promises"`, so a runtime that reads its wakes as events
 can take it as one. A promise stays open until the session
 marks it `done` or `dropped`, or moves it, each with a reason. A move starts the
-timer again from the new due time. A due time earlier than the message that set
-it is never right: recorded or moved to one, the promise gets the default (6pm
-on the next working day after that message, in `-promise-zone`), marked
-`due_assumed`. Whether a message promised something is for
+timer again from the new due time; a session's own move to now or a past time
+wakes it at once. A due time earlier than the message that set it is never
+right: a promise recorded with one, or moved to one by a later message, gets
+the default (6pm on the next working day after that message, in
+`-promise-zone`), marked `due_assumed`. A message not archived yet counts as
+sent when the promise is recorded. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise
 survives restarts and nobody has to remember it.
 
@@ -108,7 +110,8 @@ budget. The model only picks among typed answers; it never writes the record.
   cards), one of the request queue's own posts (Switchboard records the id of
   each acknowledgement it sends with `ack_for`), and a message already read.
 - Asked once: may the message promise something later? Below 0.4 it does not.
-- Otherwise one more call asks each sentence whether it promises something,
+- Otherwise one more call asks each sentence (the last 20 of a long message,
+  where promises are made) whether it promises something,
   and whether that waits for the person addressed ("send me the link and I'll
   review it" is an offer, not a promise; nor is a default that stands unless
   they reply, "if nobody objects, the call stays on Thursday"). The message is a promise if a
@@ -122,27 +125,34 @@ budget. The model only picks among typed answers; it never writes the record.
   the calendar in `-promise-zone`. Nothing stated, or a day the model is
   unsure of (below 0.5), gives 6pm on the next working day, and the promise is
   marked `due_assumed`; its wake says so. So is a promise tied to an event with
-  no time of its own: it never gets an hour nobody gave. A sure day with an unsure time ends
-  at 6pm; "shortly" with no length is three hours.
+  no time of its own: it never gets an hour nobody gave. A sure day with an
+  unsure time ends at 6pm; "shortly" with no length is three hours, "in a few
+  minutes" thirty minutes.
 - The owner is the session that recorded the post, else the account's runtime
   (`-promise-fallback`).
 
-If the model cannot answer, the message stays where it is and is read again
-after a pause: a minute at first, doubling to 30 minutes while it keeps
-failing. What a message was already answered is kept, so it makes progress
-call by call, and a failed call does not count against the subscriber's caps.
-Only a request the model refuses as malformed or too large (HTTP 400, 413 or
-422) is passed, with an error in the log; a refused pair while settling is
-passed the same way. The finder's place in the archive is kept from its first
-start and across restarts, so no message is skipped.
+If the model cannot answer, the message stays where it is and is read again,
+from its first question, in a later round. A round (every 30 seconds) in which
+any call failed pauses the finder: a minute at first, doubling to 30 minutes
+while rounds keep failing. A round with no failure, even one with no calls,
+clears it. A failed call is not counted against the subscriber's daily caps.
+A request the model refuses as malformed or too large (HTTP 400, 413 or 422)
+is passed, with an error in the log, and a refused pair while settling is
+passed the same way; but after five refusals in a row the finder takes it that
+every request is refused (a wrong `-jev-model`, say) and keeps the messages
+instead. One message that cannot be read for 6 hours while the model answers
+other calls is skipped, with an error in the log, and named in the alert. The
+finder's place in the archive is kept from its first start and across
+restarts.
 
 With `-promise-alert-target=<target>`, Switchboard wakes that target (`kind:
 "switchboard.alert"`, `owner` from `-promise-alert-owner`, `source:
-"promises"`) when the model has failed for 15 minutes for any reason other
-than a refused request, or at once when a daily budget cap stops it. The wake's
-`text` says what stopped it, since when, and that nothing is dropped. It
-comes again every 6 hours while that lasts, and once more (`recovered: true`)
-when the model answers again.
+"promises"`) when rounds have failed for 15 minutes, or at once when a daily
+budget cap stops the model or it has refused five requests in a row. The
+wake's `text` says what stopped it, since when, that nothing is dropped, and
+any message skipped. It comes again every 6 hours while that lasts, and once
+more (`recovered: true`) after the first round with no failure. An alert not
+yet cleared is kept in the store, so the recovery comes even after a restart.
 
 Each open promise's chat is then read as messages reach the archive. Only the
 promising side's later messages are asked, the bot's or the account owner's:

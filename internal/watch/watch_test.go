@@ -640,16 +640,13 @@ func TestHeldWakeWaitsForTheHolder(t *testing.T) {
 
 // Ask sends several typed questions in one call, and the call is counted at
 // the tokens the judge reports. A call that fails without an answer is not
-// counted against the caps; only a malformed or oversized request is refused
-// for good. Today's usage from before tokens were counted is counted again at
-// the estimate, once.
+// counted for the day (it still takes its place in the minute's cap); only a
+// malformed or oversized request is refused for good.
 func TestAskCountsTokensAndFailures(t *testing.T) {
 	st := openStore(t)
 	ctx := context.Background()
-	day := time.Now().UTC().Format("2006-01-02")
-	if _, _, err := st.AddWatchUsage(ctx, "bot", day, 100, 0.2); err != nil { // 100 calls at the old $0.002
-		t.Fatal(err)
-	}
+	now := time.Now()
+	day := now.UTC().Format("2006-01-02")
 	status := 200
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -664,15 +661,10 @@ func TestAskCountsTokensAndFailures(t *testing.T) {
 	defer srv.Close()
 	key := filepath.Join(t.TempDir(), "key")
 	os.WriteFile(key, []byte("k-test"), 0o600)
-	g := Grant{Scope: &store.Scope{Accounts: []string{"*"}}, Budget: Budget{CallsPerMinute: 2, CallsPerDay: 1000, USDPerDay: 0.01}}
-	b, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, JevKeyFile: key, JevURL: srv.URL})
+	g := Grant{Scope: &store.Scope{Accounts: []string{"*"}}, Budget: Budget{CallsPerMinute: 5, CallsPerDay: 1000, USDPerDay: 0.01}}
+	b, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, JevKeyFile: key, JevURL: srv.URL,
+		Now: func() time.Time { return now }})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, cost, _ := st.WatchUsage(ctx, "bot", day); cost > 0.006 {
-		t.Fatalf("old charges still count $%v today", cost)
-	}
-	if _, err := NewBroker(BrokerConfig{Store: st, Grants: map[string]Grant{"bot": g}, JevKeyFile: key, JevURL: srv.URL}); err != nil {
 		t.Fatal(err)
 	}
 	ask := func() (map[string]Answer, float64, error) {
@@ -693,7 +685,7 @@ func TestAskCountsTokensAndFailures(t *testing.T) {
 		t.Fatalf("a thousand tokens counted as $%v", cost)
 	}
 	calls, _, _ := st.WatchUsage(ctx, "bot", day)
-	for _, code := range []int{401, 402, 429, 503, 401, 503} { // more failures than the minute's cap of 2
+	for _, code := range []int{401, 402, 429, 503} {
 		status = code
 		if _, _, err := ask(); err == nil || errors.Is(err, ErrRejected) || errors.Is(err, ErrBudget) {
 			t.Fatalf("HTTP %d: %v", code, err)
@@ -702,6 +694,10 @@ func TestAskCountsTokensAndFailures(t *testing.T) {
 	if after, _, _ := st.WatchUsage(ctx, "bot", day); after != calls {
 		t.Fatalf("failed calls counted: %d → %d", calls, after)
 	}
+	if _, _, err := ask(); !errors.Is(err, ErrMinuteCap) { // the sixth call in the minute, in an outage
+		t.Fatalf("the minute's cap did not hold: %v", err)
+	}
+	now = now.Add(time.Minute + time.Second)
 	for _, code := range []int{400, 413, 422} {
 		status = code
 		if _, _, err := ask(); !errors.Is(err, ErrRejected) {

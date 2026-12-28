@@ -147,6 +147,16 @@ func TestPromiseDueNeverBeforeItsMessage(t *testing.T) {
 	if p, _, _ = d.store.PromiseByID(ctx, p.ID); p.Due != "2026-12-29T10:00:00Z" || !p.DueAssumed {
 		t.Fatalf("moved to before its message: %s assumed %v", p.Due, p.DueAssumed)
 	}
+	// The owner's own move (no message) is kept as given: a past time wakes at once.
+	if err := d.store.MovePromise(ctx, p.ID, sent.Add(-time.Hour), "now", time.Time{}, found); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, _ = d.store.PromiseByID(ctx, p.ID); p.Due != "2026-12-28T12:29:00Z" || p.DueAssumed {
+		t.Fatalf("the owner's move: %s assumed %v", p.Due, p.DueAssumed)
+	}
+	if due, _ := d.store.DuePromises(ctx, found); len(due) != 1 || due[0].ID != p.ID {
+		t.Fatalf("a move to the past does not wake at once: %+v", due)
+	}
 	// Found late: due an hour before it was recorded, so the first wake is
 	// at once and the second PromiseAgain after it.
 	other := archive("lark:om_other", "I'll check the logs in 20 minutes.", found.Add(-2*time.Hour))
