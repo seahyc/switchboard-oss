@@ -304,6 +304,64 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	}
 }
 
+// Only a message posted after the promise settles it: not one the archive took
+// in later (an old message backfilled), even when the promise's own message is
+// missing from the archive. A move to a time already past is not made.
+func TestPromiseSettledOnlyByLaterMessages(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	ctx := context.Background()
+	f := &fakePromiseJudge{asked: map[string]int{}}
+	d.promiseJudge = f.ask
+	cfg := PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC}
+	now := time.Now().UTC()
+	send := func(id, text string, at time.Time) {
+		m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_yc", ChatID: "lark:oc_k", ChatType: event.ChatGroup,
+			Sender: event.Sender{PlatformUserID: "ou_bot"}, TS: at, Kind: event.KindText, Text: text, Source: event.SourceLive,
+			Raw: json.RawMessage(`{}`)}
+		m.SetID(id)
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("om_older", "Moving the dashboard to Friday instead.", now.AddDate(0, -6, 0))
+	send("om_here", "We'll tidy the dashboard later.", now.Add(-time.Minute))
+	add := func(message string) store.Promise {
+		p, err := d.store.AddPromise(ctx, store.Promise{Account: cfg.Account, ChatID: "lark:oc_k", MessageID: message,
+			Target: "t3", Session: "t3:lead", What: "We'll tidy the dashboard later."}, now.Add(time.Hour), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	kept, missing := add("lark:om_here"), add("lark:om_never_archived")
+	send("om_backfilled", "Moving the dashboard to Friday instead.", now.AddDate(0, -6, 0))
+	if err := d.settlePromises(ctx, cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []store.Promise{kept, missing} {
+		if got, _, _ := d.store.PromiseByID(ctx, p.ID); got.State != store.PromiseOpen || got.Due != p.Due {
+			t.Fatalf("settled by an older message: %+v", got)
+		}
+	}
+	if len(f.asked) != 0 {
+		t.Fatalf("asked about older messages: %v", f.asked)
+	}
+	send("om_late", "Moving the dashboard to Friday instead.", now.Add(time.Minute))
+	if err := d.settlePromises(ctx, cfg, now.AddDate(0, 1, 0)); err != nil { // Friday is past by then
+		t.Fatal(err)
+	}
+	if got, _, _ := d.store.PromiseByID(ctx, missing.ID); got.Due != missing.Due {
+		t.Fatalf("moved to a time already past: %+v", got)
+	}
+	send("om_later", "Moving the dashboard to Friday instead!", now.Add(2*time.Minute))
+	if err := d.settlePromises(ctx, cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := d.store.PromiseByID(ctx, missing.ID); got.Due == missing.Due || !strings.Contains(got.Reason, "moved by lark:om_later") {
+		t.Fatalf("a later move was not made: %+v", got)
+	}
+}
+
 // A message the judge refuses stays unread, and so does every message after
 // it; a refused settle pair is asked again and its promise stays open. When
 // the oldest unread message is over an hour old, the alert target is woken,
