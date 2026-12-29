@@ -3,6 +3,7 @@ package lark
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -93,6 +94,40 @@ func TestBotSendFileVideoAndVoice(t *testing.T) {
 		sent, err := fileConnector(t, fake).BotSendFile(context.Background(), connectors.BotFileRequest{ChatID: "lark:oc_1", Name: name, Data: []byte("data")})
 		if err != nil || sent.Format != "file" || fake.sends[0]["msg_type"] != want || !strings.Contains(fake.sends[0]["content"].(string), "file_1") {
 			t.Errorf("%s: %+v %v %v", name, sent, err, fake.sends)
+		}
+	}
+}
+
+// box is an mp4 box around its content.
+func box(kind string, content []byte) []byte {
+	return append(append(binary.BigEndian.AppendUint32(nil, uint32(8+len(content))), kind...), content...)
+}
+
+// Lark stores a video without a cover as an unsupported message.
+func TestBotSendFileVideoHasACoverAndALength(t *testing.T) {
+	head := make([]byte, 100)
+	binary.BigEndian.PutUint32(head[12:], 1000)
+	binary.BigEndian.PutUint32(head[16:], 19840)
+	film := append(box("ftyp", []byte("isom")), box("moov", box("mvhd", head))...)
+	fake := &fakeLarkFiles{}
+	if _, err := fileConnector(t, fake).BotSendFile(context.Background(), connectors.BotFileRequest{ChatID: "lark:oc_1", Name: "film.mp4", Data: film}); err != nil {
+		t.Fatal(err)
+	}
+	var content map[string]any
+	_ = json.Unmarshal([]byte(fake.sends[0]["content"].(string)), &content)
+	if fake.sends[0]["msg_type"] != "media" || content["image_key"] != "img_1" || content["file_key"] != "file_1" || content["duration"] != 19840.0 {
+		t.Fatalf("%v %v", fake.uploads, content)
+	}
+	long := make([]byte, 100)
+	long[0] = 1
+	binary.BigEndian.PutUint32(long[20:], 90000)
+	binary.BigEndian.PutUint64(long[24:], 180000)
+	if got := mp4Duration(box("moov", box("mvhd", long))); got != 2000 {
+		t.Errorf("64-bit header: %d", got)
+	}
+	for _, broken := range [][]byte{nil, []byte("moov"), {0, 0, 0, 2, 'm', 'o', 'o', 'v'}, {0xff, 0xff, 0xff, 0xff, 'm', 'o', 'o', 'v'}, box("moov", box("mvhd", nil)), film[:len(film)-50]} {
+		if got := mp4Duration(broken); got != 0 {
+			t.Errorf("broken file: %d", got)
 		}
 	}
 }
