@@ -86,6 +86,17 @@ func TestBotSendFileImageAndFile(t *testing.T) {
 	}
 }
 
+// Lark refuses an mp4 or opus upload sent as a plain file (code 230055).
+func TestBotSendFileVideoAndVoice(t *testing.T) {
+	for name, want := range map[string]string{"film.MP4": "media", "note.opus": "audio", "notes.txt": "file"} {
+		fake := &fakeLarkFiles{}
+		sent, err := fileConnector(t, fake).BotSendFile(context.Background(), connectors.BotFileRequest{ChatID: "lark:oc_1", Name: name, Data: []byte("data")})
+		if err != nil || sent.Format != "file" || fake.sends[0]["msg_type"] != want || !strings.Contains(fake.sends[0]["content"].(string), "file_1") {
+			t.Errorf("%s: %+v %v %v", name, sent, err, fake.sends)
+		}
+	}
+}
+
 func TestBotSendFileRefusedImageGoesAsAFile(t *testing.T) {
 	fake := &fakeLarkFiles{refuseImage: true}
 	c := fileConnector(t, fake)
