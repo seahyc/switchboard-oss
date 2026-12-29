@@ -190,9 +190,9 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 }
 
 // wakePromises is the safety net under each owner's own scheduler: it wakes
-// the owner of a promise still open store.PromiseGrace after the due time, and
-// store.PromiseAgain later wakes it and the fallback target (the account's
-// runtime), for an owner whose machine is off. The wake id names the promise
+// the owner of a promise still open store.PromiseGrace after the due time and,
+// store.PromiseAgain after that first wake, wakes it again with the fallback
+// target (the account's runtime), for an owner whose machine is off. The wake id names the promise
 // and the time it is for, so a retry after a crash is the same wake.
 func (d *Daemon) wakePromises(ctx context.Context, now time.Time) error {
 	due, err := d.store.DuePromises(ctx, now)

@@ -174,6 +174,12 @@ model with `"action": "decide:<name>"`; a subscriber can also ask one directly,
 - **Budgets per subscriber** (subscribers file, `"budget": {"calls_per_minute",
   "calls_per_day", "usd_per_day"}`; default 10, 500, $1). When a budget is
   spent the decision becomes a digest with the reason. It is never dropped.
+  A call is counted at the input tokens the judge reports, at
+  `-jev-usd-per-mtok` (default $0.042 per million; output is free), or at
+  `-jev-cost-per-call` (default $0.00005) when it reports none; that estimate
+  is also what a call is checked against the daily dollars with before it runs.
+  A call that fails without an answer is not counted for the day, but it
+  takes its place in the minute's cap.
 
 ## Outcomes, delivery, audit
 

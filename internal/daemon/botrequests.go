@@ -45,9 +45,9 @@ func (r BotRequests) withDefaults() BotRequests {
 	return r
 }
 
-// recordAck counts an acknowledgement that was posted.
-func (d *Daemon) recordAck(ctx context.Context, req connectors.BotSendRequest) {
-	if err := d.store.RecordBotRequestAck(ctx, platformOf(req.ChatID), req.AckFor, req.ChatID, time.Now()); err != nil {
+// recordAck counts an acknowledgement that was posted, as sentID.
+func (d *Daemon) recordAck(ctx context.Context, req connectors.BotSendRequest, sentID string) {
+	if err := d.store.RecordBotRequestAck(ctx, platformOf(req.ChatID), req.AckFor, req.ChatID, sentID, time.Now()); err != nil {
 		d.log.Error("bot request: ack record failed", "id", req.AckFor, "err", err)
 	}
 }

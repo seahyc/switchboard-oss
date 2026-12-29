@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 //	POST /conversations/promises         record one: the message, what, and when it is due
 //	GET  /conversations/promises         open ones (all=1: every state)
 //	POST /conversations/promises/update  {id, state: done|dropped, reason} or {id, due, reason}
+//	POST /conversations/promises/skip    {message: <id>|"oldest"}: the finder passes the message it waits on
 //
 // Like a hold, a promise needs send_as for the account and a wake_target: the
 // owner is woken there when it is due.
@@ -38,8 +40,12 @@ func PromiseText(p store.Promise, again bool) string {
 	if again {
 		late = "40 minutes"
 	}
+	due := p.Due
+	if p.DueAssumed {
+		due += " (assumed: no time was stated)"
+	}
 	return fmt.Sprintf("Promise %d, made by %s as %s in %s (message %s), is still open %s after it was due at %s: %s",
-		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, p.Due, p.What)
+		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, due, p.What)
 }
 
 // PromiseBody is the body of POST /conversations/promises.
@@ -73,6 +79,44 @@ func (s *Server) promiseRoutes() {
 	s.mux.HandleFunc("GET /conversations/promises", s.handlePromises)
 	s.mux.HandleFunc("POST /conversations/promises", s.handlePromiseAdd)
 	s.mux.HandleFunc("POST /conversations/promises/update", s.handlePromiseUpdate)
+	s.mux.HandleFunc("POST /conversations/promises/skip", s.handlePromiseSkip)
+}
+
+// PromiseSkipBackend moves the promise finder past the message it waits on.
+type PromiseSkipBackend interface {
+	PromiseFindAccount() string
+	SkipUnreadPromise(ctx context.Context, message string) (skipped, next string, err error)
+}
+
+// ErrNotOldestUnread is the backend's answer when the message is not the one
+// the finder waits on: 409, nothing changed.
+var ErrNotOldestUnread = errors.New("not the oldest unread message")
+
+func (s *Server) handlePromiseSkip(w http.ResponseWriter, r *http.Request) {
+	be, ok := s.be.(PromiseSkipBackend)
+	if !ok || be.PromiseFindAccount() == "" {
+		writeErr(w, http.StatusNotImplemented, errors.New("the promise finder is off"))
+		return
+	}
+	var b struct {
+		Message string `json:"message"`
+	}
+	if err := decodeJSON(r, &b); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if !fieldsOK(w, promiseLimits, map[string]string{"message_id": b.Message}, "message_id") || !mayActAs(w, r, be.PromiseFindAccount()) {
+		return
+	}
+	skipped, next, err := be.SkipUnreadPromise(r.Context(), b.Message)
+	switch {
+	case errors.Is(err, ErrNotOldestUnread):
+		writeErr(w, http.StatusConflict, err)
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, err)
+	default:
+		writeJSON(w, map[string]string{"skipped": skipped, "next": next})
+	}
 }
 
 func (s *Server) handlePromiseAdd(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +194,7 @@ func (s *Server) handlePromiseUpdate(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		err = st.MovePromise(ctx, b.ID, due, b.Reason, now)
+		err = st.MovePromise(ctx, b.ID, due, 0, b.Reason, now)
 	case b.Due == "" && (b.State == store.PromiseDone || b.State == store.PromiseDropped):
 		err = st.EndPromise(ctx, b.ID, b.State, b.Reason, now)
 	default:
