@@ -24,7 +24,7 @@ const (
 
 // BotSendFile implements connectors.BotFileSender: uploads the file as the
 // app (tenant token) and sends it as the bot, as an image message when it is an
-// image Lark takes, otherwise as a file message.
+// image Lark takes, otherwise as a video, voice or file message.
 func (c *Connector) BotSendFile(ctx context.Context, req connectors.BotFileRequest) (connectors.BotSent, error) {
 	switch {
 	case !strings.HasPrefix(req.ChatID, event.PlatformLark+":"):
@@ -58,7 +58,7 @@ func (c *Connector) BotSendFile(ctx context.Context, req connectors.BotFileReque
 		return connectors.BotSent{}, err
 	}
 	content, _ := json.Marshal(map[string]string{"file_key": key})
-	id, err := c.botSendOnce(ctx, send, "file", string(content), dedupeKey(req.Key, "file"))
+	id, err := c.botSendOnce(ctx, send, larkFileMessage(req.Name), string(content), dedupeKey(req.Key, "file"))
 	if err != nil {
 		return connectors.BotSent{}, err
 	}
@@ -125,6 +125,18 @@ func larkFileType(name string) string {
 		return "opus"
 	}
 	return "stream"
+}
+
+// larkFileMessage is the message type an upload is sent as. Lark refuses a file
+// uploaded as mp4 or opus in a plain file message (code 230055).
+func larkFileMessage(name string) string {
+	switch larkFileType(name) {
+	case "mp4":
+		return "media"
+	case "opus":
+		return "audio"
+	}
+	return "file"
 }
 
 var _ connectors.BotFileSender = (*Connector)(nil)
