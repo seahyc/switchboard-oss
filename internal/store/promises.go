@@ -300,6 +300,16 @@ func (s *Store) PromiseChecked(ctx context.Context, id, seq int64) error {
 	return err
 }
 
+// ChatSeqBefore is where the archive stands in a chat for messages sent a
+// minute or more before t (0: none). Stored times vary in their fraction, so
+// they compare as text only to the second; callers check the exact time.
+func (s *Store) ChatSeqBefore(ctx context.Context, chatID string, t time.Time) (int64, error) {
+	var n int64
+	err := s.roDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE chat_id = ? AND ts < ?`,
+		chatID, t.UTC().Add(-time.Minute).Format("2006-01-02T15:04:05Z")).Scan(&n)
+	return n, err
+}
+
 // MessageSeqOf is where a message is in the archive (0: not there).
 func (s *Store) MessageSeqOf(ctx context.Context, id string) (int64, error) {
 	var n int64

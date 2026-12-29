@@ -521,14 +521,34 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 		if err != nil {
 			return err
 		}
-		if from == 0 {
-			if from, err = d.store.MessageSeqOf(ctx, p.MessageID); err != nil {
-				return err
-			}
-		}
-		made, _, err := d.store.MessageByID(ctx, p.MessageID)
+		// Only what was posted after the promise, in its thread, can settle it.
+		// Its own message may be missing from the archive: then the promise's
+		// creation time and its root's thread stand in.
+		made, found, err := d.store.MessageByID(ctx, p.MessageID)
 		if err != nil {
 			return err
+		}
+		if !found {
+			if made.TS, err = time.Parse(time.RFC3339Nano, p.CreatedAt); err != nil {
+				return fmt.Errorf("promise %d: created at %q: %w", p.ID, p.CreatedAt, err)
+			}
+			if p.RootID != "" {
+				root, _, err := d.store.MessageByID(ctx, p.RootID)
+				if err != nil {
+					return err
+				}
+				made.ThreadID = root.ThreadID
+			}
+		}
+		if from == 0 {
+			if found {
+				from, err = d.store.MessageSeqOf(ctx, p.MessageID)
+			} else {
+				from, err = d.store.ChatSeqBefore(ctx, p.ChatID, made.TS)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		later, seqs, err := d.store.ChatSince(ctx, p.ChatID, from, 20)
 		if err != nil {
@@ -536,7 +556,8 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 		}
 		checked, closed := from, false
 		for i, m := range later {
-			if m.ID == p.MessageID || (made.ThreadID != "" && m.ThreadID != made.ThreadID) || strings.TrimSpace(m.Text) == "" || !ours(m) {
+			if m.ID == p.MessageID || !m.TS.After(made.TS) || (made.ThreadID != "" && m.ThreadID != made.ThreadID) ||
+				strings.TrimSpace(m.Text) == "" || !ours(m) {
 				checked = seqs[i]
 				continue
 			}
@@ -582,8 +603,8 @@ func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Pro
 		if derr != nil {
 			return false, derr
 		}
-		if assumed {
-			return false, nil // moved, but to no time it said: leave it as it was
+		if assumed || !due.After(now) {
+			return false, nil // moved, but to no time it said, or to one already past: leave it as it was
 		}
 		err = d.store.MovePromise(ctx, p.ID, due, store.PromiseGrace, reason, now)
 	}
