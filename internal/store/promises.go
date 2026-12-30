@@ -12,9 +12,9 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/event"
 )
 
-// Promises: what an agent said, as a bot account, that it would do later
+// Promises: what someone said they would do later, kept under a bot account
 // (docs/CONVERSATIONS.md, "Promises"). Each is kept with the message that made
-// it, who owes it and when. The owner's own scheduler wakes it at the due
+// it or a note of its source, who owes it and when. The owner's own scheduler wakes it at the due
 // time; the daemon is the safety net. If the promise is still open a little
 // after the due time it wakes the owner's target, and later the fallback
 // target too. A promise ends only when its owner says it was kept, moved or
@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS conversation_promises (
     reminded   INTEGER NOT NULL DEFAULT 0,
     next_wake  TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    owed_by    TEXT NOT NULL DEFAULT '',
+    owed_to    TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_conversation_promises_wake ON conversation_promises(state, next_wake);
 `
@@ -61,7 +64,7 @@ const (
 // ErrNoPromise: no such promise, or not one the caller may see.
 var ErrNoPromise = errors.New("no such promise")
 
-// Promise is one thing an agent said it would do.
+// Promise is one thing someone said they would do.
 type Promise struct {
 	ID        int64  `json:"id"`
 	Account   string `json:"account"`
@@ -71,7 +74,12 @@ type Promise struct {
 	Target    string `json:"target"`
 	Session   string `json:"session"`
 	What      string `json:"what"`
-	Due       string `json:"due"`
+	// By owes it (empty: Session), To is who it is owed to, Source where it
+	// was made.
+	By     string `json:"by,omitempty"`
+	To     string `json:"to,omitempty"`
+	Source string `json:"source,omitempty"`
+	Due    string `json:"due"`
 	// DueAssumed: no due time was stated (or it could not be read), so Due is
 	// the default, the end of the next working day.
 	DueAssumed bool   `json:"due_assumed,omitempty"`
@@ -87,12 +95,12 @@ type Promise struct {
 // dueStamp is a fixed-width time, so stored times compare as text.
 func dueStamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
 
-const promiseColumns = `id, account, chat_id, root_id, message_id, target, session, what, due, due_assumed, state, reason, reminded, next_wake, created_at, updated_at`
+const promiseColumns = `id, account, chat_id, root_id, message_id, target, session, what, due, due_assumed, state, reason, reminded, next_wake, created_at, updated_at, owed_by, owed_to, source`
 
 func scanPromise(row interface{ Scan(...any) error }) (Promise, error) {
 	var p Promise
 	err := row.Scan(&p.ID, &p.Account, &p.ChatID, &p.RootID, &p.MessageID, &p.Target, &p.Session, &p.What, &p.Due, &p.DueAssumed, &p.State,
-		&p.Reason, &p.Reminded, &p.NextWake, &p.CreatedAt, &p.UpdatedAt)
+		&p.Reason, &p.Reminded, &p.NextWake, &p.CreatedAt, &p.UpdatedAt, &p.By, &p.To, &p.Source)
 	return p, err
 }
 
@@ -100,16 +108,17 @@ func scanPromise(row interface{ Scan(...any) error }) (Promise, error) {
 // the same thing to the same owner is recorded once.
 func (s *Store) AddPromise(ctx context.Context, p Promise, due, now time.Time) (Promise, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+promiseColumns+` FROM conversation_promises
-		WHERE account = ? AND message_id = ? AND session = ? AND what = ? AND state = ?`, p.Account, p.MessageID, p.Session, p.What, PromiseOpen)
+		WHERE account = ? AND message_id = ? AND session = ? AND what = ? AND owed_to = ? AND state = ?`, p.Account, p.MessageID, p.Session, p.What, p.To,
+		PromiseOpen)
 	if old, err := scanPromise(row); err == nil {
 		return old, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return Promise{}, fmt.Errorf("promise: %w", err)
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO conversation_promises
-		(account, chat_id, root_id, message_id, target, session, what, due, due_assumed, state, next_wake, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.Account, p.ChatID, p.RootID, p.MessageID, p.Target, p.Session, p.What,
-		dueStamp(due), p.DueAssumed, PromiseOpen, dueStamp(due.Add(PromiseGrace)), stamp(now), stamp(now))
+		(account, chat_id, root_id, message_id, target, session, what, due, due_assumed, state, next_wake, created_at, updated_at, owed_by, owed_to, source)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.Account, p.ChatID, p.RootID, p.MessageID, p.Target, p.Session, p.What,
+		dueStamp(due), p.DueAssumed, PromiseOpen, dueStamp(due.Add(PromiseGrace)), stamp(now), stamp(now), p.By, p.To, p.Source)
 	if err != nil {
 		return Promise{}, fmt.Errorf("promise: %w", err)
 	}

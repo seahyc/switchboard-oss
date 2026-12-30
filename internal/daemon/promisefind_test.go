@@ -334,6 +334,12 @@ func TestPromiseSettledOnlyByLaterMessages(t *testing.T) {
 		return p
 	}
 	kept, missing := add("lark:om_here"), add("lark:om_never_archived")
+	// One with no chat is left alone and holds up nothing.
+	noChat, err := d.store.AddPromise(ctx, store.Promise{Account: cfg.Account, Target: "t3", Session: "t3:lead",
+		What: "We'll tidy the dashboard later.", Source: "a call"}, now.Add(time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	send("om_backfilled", "Moving the dashboard to Friday instead.", now.AddDate(0, -6, 0))
 	if err := d.settlePromises(ctx, cfg, now); err != nil {
 		t.Fatal(err)
@@ -359,6 +365,10 @@ func TestPromiseSettledOnlyByLaterMessages(t *testing.T) {
 	}
 	if got, _, _ := d.store.PromiseByID(ctx, missing.ID); got.Due == missing.Due || !strings.Contains(got.Reason, "moved by lark:om_later") {
 		t.Fatalf("a later move was not made: %+v", got)
+	}
+	got, _, err := d.store.PromiseByID(ctx, noChat.ID)
+	if seq, _ := d.store.PromiseCheckedSeq(ctx, noChat.ID); err != nil || got != noChat || seq != 0 {
+		t.Fatalf("the promise with no chat was touched: %+v, checked %d, %v", got, seq, err)
 	}
 }
 

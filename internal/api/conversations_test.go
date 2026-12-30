@@ -143,3 +143,36 @@ func TestPromisesThroughTheirCredentials(t *testing.T) {
 		}
 	}
 }
+
+// A promise made with no message is recorded with its source; one with neither,
+// or with half a message, is refused.
+func TestPromiseWithoutAMessage(t *testing.T) {
+	srv := wakeServer(t)
+	add := func(fields string) string {
+		return `{"account":"lark:ou_bot","session":"s1","what":"send the draft","due":"2026-12-29T10:30:00Z"` + fields + `}`
+	}
+	for _, c := range []struct {
+		name, fields string
+		want         int
+	}{
+		{"neither message nor source", ``, 400},
+		{"blank source", `,"source":" "`, 400},
+		{"message without chat", `,"message_id":"lark:om_1","source":"a call"`, 400},
+		{"chat without message", `,"chat_id":"lark:oc_1","source":"a call"`, 400},
+		{"source too long", `,"source":"` + strings.Repeat("x", 501) + `"`, 400},
+		{"with a source", `,"source":"a call","by":"a colleague","to":"the team"`, 200},
+	} {
+		if got, body := call(t, srv, "POST", "/conversations/promises", "rt", add(c.fields)); got != c.want {
+			t.Errorf("%s: %d %v, want %d", c.name, got, body, c.want)
+		}
+	}
+	_, body := call(t, srv, "GET", "/conversations/promises", "rt", "")
+	ps, _ := body["promises"].([]any)
+	if len(ps) != 1 {
+		t.Fatalf("promises: %v", body)
+	}
+	if p := ps[0].(map[string]any); p["source"] != "a call" || p["by"] != "a colleague" || p["to"] != "the team" ||
+		p["chat_id"] != "" || p["message_id"] != "" {
+		t.Errorf("promise: %v", p)
+	}
+}

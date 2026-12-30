@@ -517,6 +517,9 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 	ours := func(m event.Message) bool { return m.Sender.IsSelf || slices.Contains(bots, m.Sender.PlatformUserID) }
 	var stuck error // a pair with no answer holds only its own promise
 	for _, p := range open {
+		if p.ChatID == "" {
+			continue // made outside Lark: no chat to read
+		}
 		from, err := d.store.PromiseCheckedSeq(ctx, p.ID)
 		if err != nil {
 			return err

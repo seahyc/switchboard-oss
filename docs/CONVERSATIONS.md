@@ -94,6 +94,13 @@ wakes it at once, with no grace. Whether a message promised something is for
 the session to say. The record and the timer are Switchboard's, so a promise
 survives restarts and nobody has to remember it.
 
+A promise need not come from a message of the bot's: one made in an agent chat,
+in another app or by a colleague is recorded with `source` (a link or a short
+description) instead of `chat_id` and `message_id`. `by` says who owes it
+(empty: the recording session) and `to` who it is owed to. With no message there
+is no chat to read, so it ends only when a session ends it; it is due and wakes
+like any other.
+
 ### Found by themselves
 
 With `-promise-find-account=<bot account>`, Switchboard also finds promises
@@ -185,7 +192,7 @@ where the messages go ([SUBSCRIBERS.md](SUBSCRIBERS.md)).
 | `POST /conversations/release` | `{id, note?}`. What was waiting is passed. |
 | `POST /conversations/turn` | `{account, message_id, state}`: `answered` or `passed`. |
 | `GET /conversations?account=&chat_id=&days=&all=1` | active holds (ended ones too with `all=1`) and recent posts. Readers and the administrator may call it as well. |
-| `POST /conversations/promises` | `{account, chat_id, message_id, session, what, due, root_id?}`. `due` is an RFC 3339 time within a year. The same open promise from the same message and session is recorded once. Answers `{promise}`. |
+| `POST /conversations/promises` | `{account, session, what, due, chat_id?, message_id?, root_id?, by?, to?, source?}`. `message_id` or `source` is required; `chat_id` and `message_id` go together. `due` is an RFC 3339 time within a year. The same open promise from the same message and session is recorded once. Answers `{promise}`. |
 | `GET /conversations/promises?account=&all=1` | open promises, soonest due first (every state with `all=1`). Readers and the administrator may call it as well. |
 | `POST /conversations/promises/update` | `{id, reason}` with `due` (move it) or `state`: `done` or `dropped`. |
 | `GET /conversations/route?account=&message_id=` | `{held?, state?, later?}`: who answers a message now. `state` is `waiting` with `held`, else `answered`, `passed` or absent. `later` lists what the bot and its owner have said in the message's thread since (`[{id, by: "bot"\|"owner", ts}]`), so that a runtime waiting to answer can see it is settled; the thread is read from the platform for it, at most every 5 minutes. With `&link=1`, `link` opens the message in the platform's own app. |

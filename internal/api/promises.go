@@ -1,19 +1,21 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/seahyc/switchboard-oss/internal/store"
 )
 
-// Promises a session made as a bot account (docs/CONVERSATIONS.md, "Promises"):
+// Promises a session keeps under a bot account (docs/CONVERSATIONS.md, "Promises"):
 //
-//	POST /conversations/promises         record one: the message, what, and when it is due
+//	POST /conversations/promises         record one: the message or source, what, and when it is due
 //	GET  /conversations/promises         open ones (all=1: every state)
 //	POST /conversations/promises/update  {id, state: done|dropped, reason} or {id, due, reason}
 //	POST /conversations/promises/skip    {message: <id>|"oldest"}: the finder passes the message it waits on
@@ -44,8 +46,16 @@ func PromiseText(p store.Promise, again bool) string {
 	if p.DueAssumed {
 		due += " (assumed: no time was stated)"
 	}
-	return fmt.Sprintf("Promise %d, made by %s as %s in %s (message %s), is still open %s after it was due at %s: %s",
+	if p.MessageID == "" {
+		return fmt.Sprintf("Promise %d, owed by %s to %s, recorded by %s (source: %s), is still open %s after it was due at %s: %s",
+			p.ID, cmp.Or(p.By, p.Session), cmp.Or(p.To, "us"), p.Session, p.Source, late, due, p.What)
+	}
+	text := fmt.Sprintf("Promise %d, made by %s as %s in %s (message %s), is still open %s after it was due at %s: %s",
 		p.ID, p.Session, p.Account, p.ChatID, p.MessageID, late, due, p.What)
+	if p.To != "" {
+		text += fmt.Sprintf(" Owed to %s.", p.To)
+	}
+	return text
 }
 
 // PromiseBody is the body of POST /conversations/promises.
@@ -58,13 +68,18 @@ type PromiseBody struct {
 	What      string `json:"what"`
 	// Due is when it is owed (RFC 3339).
 	Due string `json:"due"`
+	// By owes it (empty: Session), To is who it is owed to, and Source says
+	// where it was made. A promise has a message, a source, or both.
+	By     string `json:"by"`
+	To     string `json:"to"`
+	Source string `json:"source"`
 }
 
 // maxPromiseDays bounds how far ahead a promise may be due.
 const maxPromiseDays = 365
 
 var promiseLimits = map[string]int{"account": 200, "chat_id": 300, "root_id": 300, "message_id": 300, "session": 200,
-	"what": 2000, "due": 64, "reason": 2000, "state": 16}
+	"what": 2000, "by": 200, "to": 200, "source": 500, "due": 64, "reason": 2000, "state": 16}
 
 func promiseDue(w http.ResponseWriter, value string) (time.Time, bool) {
 	due, err := time.Parse(time.RFC3339, value)
@@ -126,8 +141,17 @@ func (s *Server) handlePromiseAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !fieldsOK(w, promiseLimits, map[string]string{"account": b.Account, "chat_id": b.ChatID, "root_id": b.RootID,
-		"message_id": b.MessageID, "session": b.Session, "what": b.What, "due": b.Due},
-		"account", "chat_id", "message_id", "session", "what", "due") || !mayActAs(w, r, b.Account) {
+		"message_id": b.MessageID, "session": b.Session, "what": b.What, "due": b.Due, "by": b.By, "to": b.To, "source": b.Source},
+		"account", "session", "what", "due") || !mayActAs(w, r, b.Account) {
+		return
+	}
+	b.ChatID, b.MessageID, b.Source = strings.TrimSpace(b.ChatID), strings.TrimSpace(b.MessageID), strings.TrimSpace(b.Source)
+	if (b.ChatID == "") != (b.MessageID == "") {
+		writeErr(w, http.StatusBadRequest, errors.New("chat_id and message_id go together: give both or neither"))
+		return
+	}
+	if b.MessageID == "" && b.Source == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("a promise needs message_id (with chat_id) or source, where it was made"))
 		return
 	}
 	target := principalOf(r).WakeTarget
@@ -140,7 +164,7 @@ func (s *Server) handlePromiseAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, err := s.be.Store().AddPromise(r.Context(), store.Promise{Account: b.Account, ChatID: b.ChatID, RootID: b.RootID,
-		MessageID: b.MessageID, Target: target, Session: b.Session, What: b.What}, due, time.Now())
+		MessageID: b.MessageID, Target: target, Session: b.Session, What: b.What, By: b.By, To: b.To, Source: b.Source}, due, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
