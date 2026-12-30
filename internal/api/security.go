@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -30,6 +31,8 @@ type Policy struct {
 	// one-time codes, card numbers and NRIC/FINs (see redact.go). Off by
 	// default: the zero Policy redacts.
 	ShowSensitiveToReaders bool
+	// ReadLog, when set, gets a line per request (readlog.go).
+	ReadLog *slog.Logger
 }
 
 // Capabilities is what GET /capabilities reports for the presented credential.
@@ -104,6 +107,7 @@ func outboundPath(r *http.Request) bool {
 
 func SecureHandler(next http.Handler, policy Policy) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logRead(r, policy)
 		// Responses hold private messages: never cache, sniff, frame or run them.
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")

@@ -20,10 +20,10 @@ No phone offers an official way to read its texts from elsewhere. So the phone p
 
    ```sh
    switchboardd -db /srv/texts/texts.db -addr 127.0.0.1:8717 -api-token-file /srv/texts/api-token \
-     -sms-listen 127.0.0.1:8718 -sms-keys-file /srv/texts/sms-keys
+     -sms-listen 127.0.0.1:8718 -sms-keys-file /srv/texts/sms-keys -log-reads
    ```
 
-   `-sms-listen` serves `POST /sms` and nothing else, so a TLS reverse proxy can publish that one path without a way into the API. Publish only that listener.
+   `-sms-listen` serves `POST /sms` and nothing else, so a TLS reverse proxy can publish that one path without a way into the API. Publish only that listener. A proxy in a container cannot reach `127.0.0.1`: listen on the address its network has on the host (`172.18.0.1:8718`, say) and let only that network in. A public address is refused.
 
 3. On the phone, run this for every message, without asking:
 
@@ -44,5 +44,6 @@ No phone offers an official way to read its texts from elsewhere. So the phone p
 - **One-time codes are blanked** (`[code]`) and links cut to their site before anything is stored or logged. This works by pattern, for English and Chinese. An unusual code can slip through, and some ordinary numbers get blanked.
 - **Deletion.** A text is deleted for good after `-sms-keep` (a year by default), also from search and the event log. Copies you made elsewhere are not.
 - **Silence.** After two days without a text from the first device, one system message appears in the account's own chat (`sms:alex`).
+- **Who read.** `-log-reads` logs a line per call to the API: the name of the credential and the first part of the path, never a query or an answer. A program that opens the database file itself is not in it.
 - **Off.** The keys file is read again when it changes. Remove a line and that device is refused at its next post. Add a line `pause` and texts are accepted and thrown away. To wipe everything, stop the daemon and delete its folder.
 - **Read-only.** Texts cannot be sent, and texts from before the setup cannot be fetched.

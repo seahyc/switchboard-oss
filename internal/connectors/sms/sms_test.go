@@ -166,6 +166,18 @@ func TestCodesNearAWarningOrInMalayAreBlanked(t *testing.T) {
 	}
 }
 
+// A number that could be a code goes, even from a payment alert; what was paid and to whom stays.
+func TestPaymentsWithAnUnclearNumberKeepTheirAmount(t *testing.T) {
+	for text, want := range map[string]string{
+		"SGD 125.50 spent on card *2345 at GROCER on 11/12/26. Never share your OTP.":                               "SGD 125.50 spent on card *[code] at GROCER on [code]. Never share your OTP.",
+		"Card ending 2345 was charged SGD 12.50 at SHOP 0123. Do not disclose your PIN, password or OTP to anyone.": "Card ending [code] was charged SGD 12.50 at SHOP [code]. Do not disclose your PIN, password or OTP to anyone.",
+	} {
+		if got := BlankCodes(text); got.Text != want {
+			t.Errorf("%q\n became %q", text, got.Text)
+		}
+	}
+}
+
 func TestLongHostileTextsAreCheckedQuickly(t *testing.T) {
 	for _, bit := range []string{"1 ", "a-1", "a.", "code ", "1,", "aA1-", "://", "otp:", "\n", "x1.", "9-9 ", "SGD 1"} {
 		start := time.Now()
@@ -366,7 +378,7 @@ func TestOneNoticeWhenThePhoneGoesSilent(t *testing.T) {
 
 func TestListensOnlyAtHome(t *testing.T) {
 	r := newRig(t)
-	for _, addr := range []string{"0.0.0.0:8718", ":8718", "192.0.2.1:8718"} {
+	for _, addr := range []string{"0.0.0.0:8718", "[::]:8718", ":8718", "192.0.2.1:8718", "8.8.8.8:8718"} {
 		if _, err := New(Config{Addr: addr, KeysFile: r.keys, StatePath: r.db + ".s", Archive: r.st}); err == nil {
 			t.Errorf("%s was accepted", addr)
 		}

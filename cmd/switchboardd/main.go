@@ -73,6 +73,7 @@ func main() {
 		jevCost               = flag.Float64("jev-cost-per-call", watch.DefaultCostPerCall, "dollars one judge call is estimated at against a subscriber's daily budget before it runs (and counted at when the judge reports no tokens)")
 		jevPrice              = flag.Float64("jev-usd-per-mtok", watch.DefaultUSDPerMTok, "the judge's price in dollars per million input tokens: each call is counted at the tokens it reports")
 		watchContextDir       = flag.String("watch-context-dir", "", "read-only directory decision models' context files are read from (a subscriber reads only the files its context_files allow)")
+		logReads              = flag.Bool("log-reads", false, "log who calls the API: the credential's name and the first part of the path, never a query or an answer")
 		subscribersFile       = flag.String("subscribers-file", "", "private JSON file of scoped read credentials: {\"subscribers\":[{\"name\",\"token_sha256\",\"scope\":{\"accounts\":[…],\"platforms\",\"chats\",\"exclude_chats\"}}]}. Each reads only its accounts' events through /feed, /events, /chats, /read, /message and /search")
 		botAllowFile          = flag.String("bot-allow-file", "", "private file listing the only people a bot serves, one <platform>:<user id> per line (lark:ou_…): the bot account's inbox (GET /accounts/<account>/inbox) shows only their direct messages to the bot, and the bot writes only in the direct chats where they wrote to it in the last two weeks (default: everyone)")
 		botRequestWindow      = flag.Duration("bot-request-window", 0, "with -bot-allow-file, also take requests from everyone else: the bot account's inbox shows their direct messages to the bot and group messages that @mention it (never @all) with class needs_approval; the bot may post one short acknowledgement per request (POST /accounts/<account>/send with ack_for), and after the owner's approval (POST /accounts/<account>/request) reply to that request for this long (e.g. 2h; 0 = off)")
@@ -131,7 +132,7 @@ func main() {
 		oeTokenFile      = flag.String("openenvelope-token-file", "", "private file holding an OpenEnvelope read token with the events scope")
 		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
 		oePoll           = flag.Duration("openenvelope-poll-interval", openenvelope.DefaultPollInterval, "how often the OpenEnvelope feed is polled (at least 5s)")
-		smsListen        = flag.String("sms-listen", "", "loopback address on which the owner's phone posts text messages (POST /sms, nothing else is served there), e.g. 127.0.0.1:8718; use a daemon, database and system user of their own (docs/SMS.md)")
+		smsListen        = flag.String("sms-listen", "", "address on which the owner's phone posts text messages (POST /sms, nothing else is served there), e.g. 127.0.0.1:8718, or a private one that a reverse proxy in a container can reach; use a daemon, database and system user of their own (docs/SMS.md)")
 		smsKeysFile      = flag.String("sms-keys-file", "", "private file with a line per sending device: <feed>:<member>:sha256=<hash of its token>, the phone first")
 		smsState         = flag.String("sms-state", "", "text message state file (default: sms-state.json beside -db)")
 		smsKeep          = flag.Duration("sms-keep", sms.DefaultKeep, "how long a text message is kept")
@@ -279,6 +280,10 @@ func main() {
 	})
 	var subscribers []api.Subscriber
 	var dataClasses []store.DataClass
+	var readLog *slog.Logger
+	if *logReads {
+		readLog = logger
+	}
 	if *subscribersFile != "" {
 		sf, err := api.LoadSubscribersFile(*subscribersFile)
 		if err != nil {
@@ -358,7 +363,7 @@ func main() {
 		BotRequests:         daemon.BotRequests{Window: *botRequestWindow, PerChat: *botRequestAcksPerChat, PerDay: *botRequestAcksPerDay},
 		BotRequestProof:     daemon.BotRequestProof{OwnerChats: splitNonEmpty(*botRequestOwnerChats), Signers: requestSigners},
 		Watch:               watchConfig(*watchOn, *jevKeyFile, *jevModel, *jevCost, *jevPrice, *watchContextDir),
-		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted},
+		APIPolicy:           api.Policy{AdminToken: adminToken, ReadToken: readToken, AllowOutbound: *allowOutbound, Outbound: outbound, Subscribers: subscribers, ShowSensitiveToReaders: *readUnredacted, ReadLog: readLog},
 		SelfIDs:             splitNonEmpty(*selfIDs),
 		GBrain:              gb,
 		QRDir:               *qrDir,

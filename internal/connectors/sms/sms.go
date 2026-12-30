@@ -68,7 +68,7 @@ type Archive interface {
 
 // Config configures the connector.
 type Config struct {
-	Addr      string // loopback address to listen on
+	Addr      string // loopback or private address to listen on
 	KeysFile  string // private file, a line per device: <feed>:<member>:sha256=<hash of its token>
 	StatePath string // private file remembering when a text last came, for the notice that they stopped
 	Keep      time.Duration
@@ -111,8 +111,8 @@ func New(cfg Config) (*Connector, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sms: listen address: %w", err)
 	}
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		return nil, errors.New("sms: the listener must bind to a loopback address; put a reverse proxy with TLS in front")
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback() && !ip.IsPrivate()) {
+		return nil, errors.New("sms: the listener must bind to a loopback or private address; put a reverse proxy with TLS in front")
 	}
 	if cfg.KeysFile == "" || cfg.StatePath == "" || cfg.Archive == nil {
 		return nil, errors.New("sms: a keys file, a state file and an archive are required")
