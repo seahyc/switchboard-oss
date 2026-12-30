@@ -23,7 +23,7 @@ import (
 const (
 	sent    = "Thu, 10 Dec 2026 09:14:05 +0800"
 	sentMS  = "1796865270000" // Lark's internal_date: 25 s after the Date header
-	body    = "Hi YC,\n\nCan we move Friday's review to 3pm? The deck is at https://docs.example.com/d/42.\n\nThanks,\nAlice\n-- \nAlice Tan | Example Co"
+	body    = "Hi Sam,\n\nCan we move Friday's review to 3pm? The deck is at https://docs.example.com/d/42.\n\nThanks,\nAlice\n-- \nAlice Tan | Example Co"
 	subject = "Moving Friday's review"
 )
 
@@ -56,7 +56,7 @@ func gmailCopy(t *testing.T, account, msgID, gmailID string, extra ...*gmailapi.
 func larkCopy(t *testing.T, account, msgID string, extra map[string]any) event.Message {
 	t.Helper()
 	// Lark Mail renders the same mail from its HTML part.
-	html := "<div>Hi YC,</div><div><br></div><div>Can we move Friday&#39;s review to 3pm? The deck is at " +
+	html := "<div>Hi Sam,</div><div><br></div><div>Can we move Friday&#39;s review to 3pm? The deck is at " +
 		"<a href=\"https://docs.example.com/d/42\">https://docs.example.com/d/42</a>.</div><div><br></div>" +
 		"<div>Thanks,<br>Alice</div><div>-- </div><div>Alice Tan | Example Co</div>"
 	raw := map[string]any{
@@ -184,7 +184,7 @@ func TestMailThreadAcrossMailboxes(t *testing.T) {
 	defer s.Close()
 	ctx := context.Background()
 	orig := gmailCopy(t, "yc@example.com", "root-1@mail.example.com", "g1")
-	// YC answers from Lark Mail; only the work mailbox has the reply.
+	// The owner answers from Lark Mail; only the work mailbox has the reply.
 	reply := larkCopy(t, "yc@example.org", "reply-2@lark.example.org", map[string]any{
 		"subject": "Re: " + subject, "head_from": map[string]string{"mail_address": "yc@example.org"},
 		"to": []map[string]string{{"mail_address": "alice@example.com"}}, "cc": []map[string]string{},

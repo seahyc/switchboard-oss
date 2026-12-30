@@ -30,7 +30,7 @@ type Caller interface {
 
 // HTTPCaller is the real Caller: the REST API of a GitLab instance.
 type HTTPCaller struct {
-	BaseURL string // e.g. https://gitlab.glints.com
+	BaseURL string // e.g. https://gitlab.example.com
 	Client  *http.Client
 }
 

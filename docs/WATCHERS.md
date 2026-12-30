@@ -149,7 +149,7 @@ against the budget); their decisions are `pending_model`.
 
 ```json
 {
-  "instructions": "Does this need YC's assistant to act or reply today?",
+  "instructions": "Does this need my assistant to act or reply today?",
   "criteria": {"true": "…", "false": "…"},
   "threshold": 0.7, "above": "wake", "below": "digest",
   "recipe": {"actor": true, "chat_history": 5, "chat_relevance": true,

@@ -67,7 +67,7 @@ Each flag also reads `SWITCHBOARD_<FLAG>` (upper snake case).
 | flag | meaning |
 |------|---------|
 | `-gitlab-token-file` | private (0600) file with a personal access token (`read_api`); turns the connector on |
-| `-gitlab-url` | instance URL, default `https://gitlab.glints.com` |
+| `-gitlab-url` | instance URL, e.g. `https://gitlab.example.com` or `https://gitlab.com`; required, there is no default |
 | `-gitlab-projects` | comma-separated project ids or paths (`group/app`) to poll |
 | `-gitlab-watch` | comma-separated `<project>:<iid>` MRs to follow whatever their reviewers say |
 | `-gitlab-interval` | poll interval, default 60s |
