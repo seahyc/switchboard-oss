@@ -23,7 +23,7 @@ No phone offers an official way to read its texts from elsewhere. So the phone p
      -sms-listen 127.0.0.1:8718 -sms-keys-file /srv/texts/sms-keys -log-reads
    ```
 
-   `-sms-listen` serves `POST /sms` and nothing else, so a TLS reverse proxy can publish that one path without a way into the API. Publish only that listener. A proxy in a container cannot reach `127.0.0.1`: listen on the address its network has on the host (`172.18.0.1:8718`, say) and let only that network in. A public address is refused.
+   `-sms-listen` serves `POST /sms` and nothing else, so a TLS reverse proxy can publish that one path without a way into the API. Publish only that listener. A proxy in a container cannot reach `127.0.0.1`: listen on the gateway address of its network, which is the host as the container sees it, and let only that network in. A public address is refused.
 
 3. On the phone, run this for every message, without asking:
 
