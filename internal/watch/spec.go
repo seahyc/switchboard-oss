@@ -115,7 +115,7 @@ type Recipe struct {
 	ChatHistory int `json:"chat_history,omitempty"`
 	// ChatRelevance: the subscriber's recent decisions in this chat and how many were useful.
 	ChatRelevance bool `json:"chat_relevance,omitempty"`
-	// Files: context files (YC's priorities, brain facts) by path relative to
+	// Files: context files (the owner's priorities, brain facts) by path relative to
 	// the context directory; each must match the subscriber's allow list.
 	Files []string `json:"files,omitempty"`
 	// BotContext: the note the subscriber publishes about its current work.

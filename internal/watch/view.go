@@ -1,5 +1,5 @@
 // Package watch runs the watchers and decision models that subscribers (the
-// bots, YC's tools) own, over each subscriber's scoped feed.
+// bots, the owner's tools) own, over each subscriber's scoped feed.
 //
 // A watcher is declarative: a jq match, an optional jq transform, and an action
 // (wake, digest, drop, or decide:<model>). The jq runs embedded (gojq) with no

@@ -35,7 +35,7 @@ var (
 	ben     = obj{"id": 6, "username": "ben", "name": "Ben Tan"}
 )
 
-// fakeGL is an in-memory GitLab: project 7 ("glints/app").
+// fakeGL is an in-memory GitLab: project 7 ("acme/app").
 type fakeGL struct {
 	mu       sync.Mutex
 	calls    []string
@@ -53,9 +53,9 @@ func newFake() *fakeGL {
 // mr adds or replaces MR iid in project 7. extra overrides fields.
 func (f *fakeGL) mr(iid int, updated string, extra obj) {
 	m := obj{"id": 1000 + iid, "iid": iid, "project_id": 7, "title": fmt.Sprintf("Change %d", iid), "state": "opened",
-		"web_url": fmt.Sprintf("https://gitlab.example.com/glints/app/-/merge_requests/%d", iid), "sha": "",
+		"web_url": fmt.Sprintf("https://gitlab.example.com/acme/app/-/merge_requests/%d", iid), "sha": "",
 		"created_at": at(-300), "updated_at": updated, "author": ann, "description": "", "user_notes_count": 0,
-		"reviewers": []obj{}, "assignees": []obj{}, "references": obj{"full": fmt.Sprintf("glints/app!%d", iid)}}
+		"reviewers": []obj{}, "assignees": []obj{}, "references": obj{"full": fmt.Sprintf("acme/app!%d", iid)}}
 	for k, v := range extra {
 		m[k] = v
 	}
@@ -114,7 +114,7 @@ func (f *fakeGL) Call(_ context.Context, token, method, path string, q url.Value
 	}
 	p := strings.TrimPrefix(path, "/projects/")
 	proj, rest, _ := strings.Cut(p, "/")
-	if proj != "7" && proj != "glints%2Fapp" {
+	if proj != "7" && proj != "acme%2Fapp" {
 		return Response{Status: 404, Body: json.RawMessage(`{}`)}, nil
 	}
 	switch {
@@ -296,12 +296,12 @@ func TestNoteEventShape(t *testing.T) {
 	if m.Sender.PlatformUserID != "ann" || m.Sender.DisplayName != "Ann Lee" || m.Sender.IsSelf {
 		t.Fatalf("sender: %+v", m.Sender)
 	}
-	if want := `Ann Lee commented on MR !1 "Change 1": Looks good @chris-bot? https://gitlab.example.com/glints/app/-/merge_requests/1`; m.Text != want {
+	if want := `Ann Lee commented on MR !1 "Change 1": Looks good @chris-bot? https://gitlab.example.com/acme/app/-/merge_requests/1`; m.Text != want {
 		t.Fatalf("text: %q", m.Text)
 	}
 	var raw NoteRaw
 	_ = json.Unmarshal(m.Raw, &raw)
-	if raw.ProjectID != 7 || raw.ProjectPath != "glints/app" || raw.MRIID != 1 || raw.MRTitle != "Change 1" || raw.NoteID != 11 ||
+	if raw.ProjectID != 7 || raw.ProjectPath != "acme/app" || raw.MRIID != 1 || raw.MRTitle != "Change 1" || raw.NoteID != 11 ||
 		raw.DiscussionID != "disc1" || raw.System || !raw.Mentioned || !raw.Position || !strings.HasSuffix(raw.URL, "/merge_requests/1") {
 		t.Fatalf("raw: %+v", raw)
 	}
@@ -315,7 +315,7 @@ func TestNoteEventShape(t *testing.T) {
 	v := watch.ViewOf(store.FeedEntry{Event: m, AccountID: m.AccountID, ChatID: m.ChatID}, time.Now())
 	r := v["raw"].(map[string]any)
 	if v["source"] != "gitlab" || v["kind"] != "comment" || v["subject"] != "Change 1" || !strings.HasSuffix(v["link"].(string), "/merge_requests/1") ||
-		r["mentioned"] != true || r["position"] != true || r["mr_iid"] != float64(1) || r["project_path"] != "glints/app" {
+		r["mentioned"] != true || r["position"] != true || r["mr_iid"] != float64(1) || r["project_path"] != "acme/app" {
 		t.Fatalf("view: %v", v)
 	}
 }
@@ -367,7 +367,7 @@ func TestNewVersionIsPush(t *testing.T) {
 	}
 	m := msgs[0]
 	if m.ID != "gitlab:push:7:1:101" || m.Kind != "push" || m.Sender.PlatformUserID != "ann" ||
-		m.Text != `Ann Lee pushed to MR !1 "Change 1" (aaaaaaa→bbbbbbb) https://gitlab.example.com/glints/app/-/merge_requests/1` {
+		m.Text != `Ann Lee pushed to MR !1 "Change 1" (aaaaaaa→bbbbbbb) https://gitlab.example.com/acme/app/-/merge_requests/1` {
 		t.Fatalf("push: %+v", m)
 	}
 	var raw PushRaw
@@ -403,7 +403,7 @@ func TestMergedTransition(t *testing.T) {
 	m := msgs[0]
 	wantID := "gitlab:mr:7:1:merged:" + strconv.FormatInt(t0.Add(8*time.Minute).Unix(), 10)
 	if m.ID != wantID || m.Kind != "merged" || m.Sender.PlatformUserID != "ben" ||
-		m.Text != `MR !1 "Change 1" was merged by Ben Tan https://gitlab.example.com/glints/app/-/merge_requests/1` {
+		m.Text != `MR !1 "Change 1" was merged by Ben Tan https://gitlab.example.com/acme/app/-/merge_requests/1` {
 		t.Fatalf("merged: %+v", m)
 	}
 	var raw StateRaw
@@ -672,7 +672,7 @@ func TestOpenTokenFileIsRefused(t *testing.T) {
 }
 
 func TestWatchListAndFollowMR(t *testing.T) {
-	e := newEnv(t, func(c *Config) { c.WatchMRs = []string{"glints/app:8"}; c.Projects = nil })
+	e := newEnv(t, func(c *Config) { c.WatchMRs = []string{"acme/app:8"}; c.Projects = nil })
 	e.f.mr(8, at(-5), obj{})
 	e.f.note(8, 81, at(-6), "watching this", nil)
 	e.f.mr(9, at(-5), obj{})
@@ -759,8 +759,8 @@ func TestHTTPCaller(t *testing.T) {
 	}))
 	defer srv.Close()
 	h := HTTPCaller{BaseURL: srv.URL + "/"}
-	r, err := h.Call(context.Background(), "tok-1", "GET", "/projects/glints%2Fapp/merge_requests", url.Values{"state": {"all"}, "iids[]": {"1", "2"}}, nil)
-	if err != nil || r.Status != 200 || gotToken != "tok-1" || gotPath != "/api/v4/projects/glints%2Fapp/merge_requests" {
+	r, err := h.Call(context.Background(), "tok-1", "GET", "/projects/acme%2Fapp/merge_requests", url.Values{"state": {"all"}, "iids[]": {"1", "2"}}, nil)
+	if err != nil || r.Status != 200 || gotToken != "tok-1" || gotPath != "/api/v4/projects/acme%2Fapp/merge_requests" {
 		t.Fatalf("call: %+v %v token=%q path=%q", r, err, gotToken, gotPath)
 	}
 	if q, _ := url.ParseQuery(gotQuery); strings.Join(q["iids[]"], ",") != "1,2" || q.Get("state") != "all" {
@@ -776,7 +776,10 @@ func TestNewRequiresTokenFileAndValidWatch(t *testing.T) {
 	if _, err := New(Config{}); err == nil {
 		t.Fatal("a token file is required")
 	}
-	if _, err := New(Config{TokenFile: "x", StatePath: filepath.Join(t.TempDir(), "s.json"), WatchMRs: []string{"nocolon"}}); err == nil {
+	if _, err := New(Config{TokenFile: "x"}); err == nil {
+		t.Fatal("an instance URL is required")
+	}
+	if _, err := New(Config{TokenFile: "x", URL: "https://gitlab.example.com", StatePath: filepath.Join(t.TempDir(), "s.json"), WatchMRs: []string{"nocolon"}}); err == nil {
 		t.Fatal("bad watch entry accepted")
 	}
 }

@@ -54,7 +54,6 @@ import (
 
 // Defaults and limits.
 const (
-	DefaultURL          = "https://gitlab.glints.com"
 	DefaultPollInterval = 60 * time.Second
 	firstLookback       = time.Hour
 	endedKeep           = 7 * 24 * time.Hour
@@ -71,7 +70,7 @@ const (
 type Config struct {
 	API       Caller // default: HTTPCaller on URL
 	TokenFile string // private file holding a GitLab personal access token (read_api)
-	URL       string // default https://gitlab.glints.com
+	URL       string // the GitLab instance, e.g. https://gitlab.example.com; required
 	Projects  []string
 	// WatchMRs are MRs followed whatever their reviewers say: "<project>:<iid>", the
 	// project an id or a path ("group/app:42").
@@ -152,8 +151,9 @@ func New(cfg Config) (*Connector, error) {
 	if strings.TrimSpace(cfg.TokenFile) == "" {
 		return nil, errors.New("gitlab: a token file is required")
 	}
-	if cfg.URL == "" {
-		cfg.URL = DefaultURL
+	// No default: the token is sent to this host, so it must be named.
+	if strings.TrimSpace(cfg.URL) == "" {
+		return nil, errors.New("gitlab: an instance URL is required (-gitlab-url)")
 	}
 	if cfg.StatePath == "" {
 		cfg.StatePath = DefaultStatePath()

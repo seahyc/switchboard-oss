@@ -459,8 +459,8 @@ func TestCardText(t *testing.T) {
 			"Approve?\nDeploy **v2**\nYes No",
 		},
 		"listed card (as Lark delivers another app's card)": {
-			`{"title":"Table Replica Identity Alert","elements":[[],[{"tag":"text","text":"1 table(s) are not REPLICA IDENTITY FULL."},{"tag":"text","text":" Fix: ALTER TABLE."}],[{"tag":"text","text":"public.EmailLogs"},{"tag":"at","user_name":"Ying Cong"}],[{"tag":"img","image_key":"img_x"}]]}`,
-			"Table Replica Identity Alert\n1 table(s) are not REPLICA IDENTITY FULL. Fix: ALTER TABLE.\npublic.EmailLogs @Ying Cong",
+			`{"title":"Table Replica Identity Alert","elements":[[],[{"tag":"text","text":"1 table(s) are not REPLICA IDENTITY FULL."},{"tag":"text","text":" Fix: ALTER TABLE."}],[{"tag":"text","text":"public.ExampleTable"},{"tag":"at","user_name":"Alex Tan"}],[{"tag":"img","image_key":"img_x"}]]}`,
+			"Table Replica Identity Alert\n1 table(s) are not REPLICA IDENTITY FULL. Fix: ALTER TABLE.\npublic.ExampleTable @Alex Tan",
 		},
 		"schema 2.0 body": {
 			`{"schema":"2.0","header":{"title":{"content":"Alert"}},"body":{"elements":[{"tag":"markdown","content":"CPU high"}]}}`,

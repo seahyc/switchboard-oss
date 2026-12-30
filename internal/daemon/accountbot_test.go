@@ -64,10 +64,10 @@ func TestInboxAsTheBotAccount(t *testing.T) {
 func TestDocAsReadsOnlyDocumentsLinkedInTheChat(t *testing.T) {
 	d, _ := accountBotDaemon(t)
 	ctx := context.Background()
-	link := "https://glints.sg.larksuite.com/docx/F3qjddhbaoA0m6xmc77laMZOgwf"
-	ingestLark(t, d, "om_doc", "lark:ou_bot", event.ChatGroup, "ou_ann", "the drill doc: "+link)
+	link := "https://example.sg.larksuite.com/docx/ExampleDocToken000000000001"
+	ingestLark(t, d, "om_doc", "lark:ou_bot", event.ChatGroup, "ou_ann", "the plan doc: "+link)
 	res, err := d.DocAs(ctx, botAccount, link, "lark:oc_group")
-	if err != nil || res.Title != "Chaos Monkey Dry Run (18 Dec)" || !strings.Contains(res.Text, "203.0.113.10") {
+	if err != nil || res.Title != "Release Checklist" || !strings.Contains(res.Text, "203.0.113.10") {
 		t.Fatalf("doc = %+v, %v", res, err)
 	}
 	if _, err := d.DocAs(ctx, botAccount, link, "lark:oc_other"); !errors.Is(err, connectors.ErrBotNotAllowed) {

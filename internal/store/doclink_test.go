@@ -12,10 +12,10 @@ func TestDocLinkedInChat(t *testing.T) {
 	s := openMediaTextStore(t)
 	ctx := context.Background()
 	ts := time.Date(2026, 12, 18, 4, 23, 0, 0, time.UTC)
-	token := "F3qjddhbaoA0m6xmc77laMZOgwf"
+	token := "ExampleDocToken000000000001"
 	ref := "lark:docx:" + token
 	m := event.Message{ID: "lark:om_doc", Platform: "lark", ChatID: "lark:oc_project", TS: ts,
-		Kind: event.KindText, Text: "the drill doc: https://glints.sg.larksuite.com/docx/" + token}
+		Kind: event.KindText, Text: "the plan doc: https://example.sg.larksuite.com/docx/" + token}
 	if _, err := s.Append(ctx, m, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestDocLinkedInChat(t *testing.T) {
 	}
 	// The extractor's row counts even when the message text lost the link.
 	rec := MediaText{ID: m.ID + "@link:0", Source: SourceLink, EventID: m.ID, ChatID: m.ChatID, Platform: "lark",
-		Name: "Chaos Monkey Dry Run (18 Dec)", Ref: ref, MsgTS: ts, Status: TextDone, Extractor: "lark-doc", Text: "..."}
+		Name: "Release Checklist", Ref: ref, MsgTS: ts, Status: TextDone, Extractor: "lark-doc", Text: "..."}
 	if err := s.SaveMediaText(ctx, rec); err != nil {
 		t.Fatal(err)
 	}

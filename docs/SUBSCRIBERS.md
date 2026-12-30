@@ -181,7 +181,7 @@ user's own accounts. What a bot account receives (its inbox) is not redacted:
 it is the bot's own mail.
 
 ```json
-{"name": "chris", "token_sha256": "…", "scope": {"accounts": ["lark:*"]}, "send_as": ["lark:ou_…"]}
+{"name": "assistant", "token_sha256": "…", "scope": {"accounts": ["lark:*"]}, "send_as": ["lark:ou_…"]}
 ```
 
 ### Wakes
