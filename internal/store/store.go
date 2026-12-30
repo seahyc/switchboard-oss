@@ -362,7 +362,8 @@ func (s *Store) migrate() error {
 		return fmt.Errorf("migrate promises: %w", err)
 	}
 	if err := s.addMissingColumns("conversation_promises", map[string]string{"checked_seq": "INTEGER NOT NULL DEFAULT 0",
-		"due_assumed": "INTEGER NOT NULL DEFAULT 0"}); err != nil {
+		"due_assumed": "INTEGER NOT NULL DEFAULT 0", "owed_by": "TEXT NOT NULL DEFAULT ''",
+		"owed_to": "TEXT NOT NULL DEFAULT ''", "source": "TEXT NOT NULL DEFAULT ''"}); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(mediaTextSchema); err != nil {

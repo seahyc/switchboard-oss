@@ -172,3 +172,34 @@ func TestPromiseMovedNowAndFoundLate(t *testing.T) {
 		}
 	}
 }
+
+// A promise with no message wakes its owner too, naming who owes it, to whom
+// and where it was made.
+func TestPromiseWithoutAMessageWakes(t *testing.T) {
+	d, err := New(Config{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	due := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	if _, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", Target: "t3", Session: "t3:abc",
+		What: "send the draft", By: "a colleague", To: "the team", Source: "a call"}, due, due); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.wakePromises(ctx, due.Add(store.PromiseGrace)); err != nil {
+		t.Fatal(err)
+	}
+	page, err := d.store.Wakes(ctx, "t3", 0, 100)
+	if err != nil || len(page.Wakes) != 1 {
+		t.Fatalf("wakes: %+v %v", page.Wakes, err)
+	}
+	var w api.PromiseWake
+	if err := json.Unmarshal(page.Wakes[0].Event, &w); err != nil {
+		t.Fatal(err)
+	}
+	want := "Promise 1, owed by a colleague to the team, recorded by t3:abc (source: a call), " +
+		"is still open 10 minutes after it was due at 2026-12-28T10:00:00Z: send the draft"
+	if w.Text != want {
+		t.Fatalf("text %q, want %q", w.Text, want)
+	}
+}
