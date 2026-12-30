@@ -208,7 +208,8 @@ func (d *Daemon) wakePromises(ctx context.Context, now time.Time) error {
 			return err
 		}
 		targets := []string{p.Target}
-		if fb := d.promiseFallback; again && fb != "" && fb != p.Target {
+		// A promise made outside the account's chats (no message) may be private: only its owner hears of it.
+		if fb := d.promiseFallback; again && fb != "" && fb != p.Target && p.MessageID != "" {
 			targets = append(targets, fb)
 		}
 		for _, target := range targets {

@@ -108,7 +108,7 @@ func scanPromise(row interface{ Scan(...any) error }) (Promise, error) {
 // the same thing to the same owner is recorded once.
 func (s *Store) AddPromise(ctx context.Context, p Promise, due, now time.Time) (Promise, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+promiseColumns+` FROM conversation_promises
-		WHERE account = ? AND message_id = ? AND session = ? AND what = ? AND owed_to = ? AND state = ?`, p.Account, p.MessageID, p.Session, p.What, p.To,
+		WHERE account = ? AND message_id = ? AND session = ? AND what = ? AND owed_by = ? AND owed_to = ? AND state = ?`, p.Account, p.MessageID, p.Session, p.What, p.By, p.To,
 		PromiseOpen)
 	if old, err := scanPromise(row); err == nil {
 		return old, nil

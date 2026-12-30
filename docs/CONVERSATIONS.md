@@ -99,7 +99,9 @@ in another app or by a colleague is recorded with `source` (a link or a short
 description) instead of `chat_id` and `message_id`. `by` says who owes it
 (empty: the recording session) and `to` who it is owed to. With no message there
 is no chat to read, so it ends only when a session ends it; it is due and wakes
-like any other.
+its owner like any other. It may have been made somewhere private, so the
+fallback target is never woken for it, and the same thing owed by someone else
+is another promise.
 
 ### Found by themselves
 
