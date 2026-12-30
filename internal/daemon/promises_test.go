@@ -176,7 +176,7 @@ func TestPromiseMovedNowAndFoundLate(t *testing.T) {
 // A promise with no message wakes its owner too, naming who owes it, to whom
 // and where it was made.
 func TestPromiseWithoutAMessageWakes(t *testing.T) {
-	d, err := New(Config{DBPath: ":memory:"})
+	d, err := New(Config{DBPath: ":memory:", PromiseFallback: "chris", PromiseFallbackFields: map[string]any{"userId": 7, "chatId": 7}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,5 +201,21 @@ func TestPromiseWithoutAMessageWakes(t *testing.T) {
 		"is still open 10 minutes after it was due at 2026-12-28T10:00:00Z: send the draft"
 	if w.Text != want {
 		t.Fatalf("text %q, want %q", w.Text, want)
+	}
+	// The second wake, too, goes to the owner only: the fallback never hears of a promise with no message.
+	if err := d.wakePromises(ctx, due.Add(store.PromiseGrace+store.PromiseAgain)); err != nil {
+		t.Fatal(err)
+	}
+	if page, _ := d.store.Wakes(ctx, "t3", 0, 100); len(page.Wakes) != 2 {
+		t.Fatalf("owner wakes: %+v", page.Wakes)
+	}
+	if page, _ := d.store.Wakes(ctx, "chris", 0, 100); len(page.Wakes) != 0 {
+		t.Fatalf("fallback woken for a promise with no message: %+v", page.Wakes)
+	}
+	// The same thing owed by someone else is another promise.
+	other, err := d.store.AddPromise(ctx, store.Promise{Account: "lark:ou_bot", Target: "t3", Session: "t3:abc",
+		What: "send the draft", By: "someone else", To: "the team", Source: "a call"}, due, due)
+	if err != nil || other.ID == 1 {
+		t.Fatalf("merged with promise 1: %+v %v", other, err)
 	}
 }
