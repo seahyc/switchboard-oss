@@ -3,6 +3,7 @@ module github.com/seahyc/switchboard-oss
 go 1.27.5
 
 require (
+	github.com/dlclark/regexp2 v1.12.0
 	github.com/gotd/td v0.179.0
 	github.com/itchyny/gojq v0.12.20
 	github.com/klauspost/compress v1.20.5
@@ -30,7 +31,6 @@ require (
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
-	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/elliotchance/orderedmap/v3 v3.1.0 // indirect
 	github.com/fatih/color v1.19.0 // indirect

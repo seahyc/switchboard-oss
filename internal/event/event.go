@@ -29,6 +29,9 @@ const (
 	// PlatformOpenEnvelope is an OpenEnvelope server's change feed: its owner's arrivals,
 	// departures and movements, and answers to questions asked on their phone.
 	PlatformOpenEnvelope = "openenvelope"
+	// PlatformSMS is text messages the owner's phone sends in: a sender is a chat. Nobody
+	// verifies a sender's name, and none of the texts are the owner's own words.
+	PlatformSMS = "sms"
 	// PlatformGranola is Granola meeting notes: a meeting is a chat, its summary and its
 	// transcript's speaker turns the messages in it.
 	PlatformGranola = "granola"

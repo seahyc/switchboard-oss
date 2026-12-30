@@ -38,6 +38,7 @@ import (
 	"github.com/seahyc/switchboard-oss/internal/connectors/meta"
 	"github.com/seahyc/switchboard-oss/internal/connectors/openenvelope"
 	"github.com/seahyc/switchboard-oss/internal/connectors/slack"
+	"github.com/seahyc/switchboard-oss/internal/connectors/sms"
 	"github.com/seahyc/switchboard-oss/internal/connectors/telegram"
 	"github.com/seahyc/switchboard-oss/internal/connectors/whatsapp"
 	"github.com/seahyc/switchboard-oss/internal/daemon"
@@ -130,6 +131,10 @@ func main() {
 		oeTokenFile      = flag.String("openenvelope-token-file", "", "private file holding an OpenEnvelope read token with the events scope")
 		oeState          = flag.String("openenvelope-state", "", "OpenEnvelope cursor file (default: ~/.switchboard/openenvelope-state.json)")
 		oePoll           = flag.Duration("openenvelope-poll-interval", openenvelope.DefaultPollInterval, "how often the OpenEnvelope feed is polled (at least 5s)")
+		smsListen        = flag.String("sms-listen", "", "loopback address on which the owner's phone posts text messages (POST /sms, nothing else is served there), e.g. 127.0.0.1:8718; use a daemon, database and system user of their own (docs/SMS.md)")
+		smsKeysFile      = flag.String("sms-keys-file", "", "private file with a line per sending device: <feed>:<member>:sha256=<hash of its token>, the phone first")
+		smsState         = flag.String("sms-state", "", "text message state file (default: sms-state.json beside -db)")
+		smsKeep          = flag.Duration("sms-keep", sms.DefaultKeep, "how long a text message is kept")
 		gitlabTokenFile  = flag.String("gitlab-token-file", "", "private file holding a GitLab personal access token (read_api); turns on the read-only GitLab merge request connector (docs/GITLAB.md)")
 		gitlabURL        = flag.String("gitlab-url", gitlab.DefaultURL, "GitLab instance URL")
 		gitlabProjects   = flag.String("gitlab-projects", "", "comma-separated GitLab project ids or paths whose merge requests are polled")
@@ -541,6 +546,19 @@ func main() {
 		} else {
 			d.Register(oe)
 			logger.Info("registered connector", "platform", "openenvelope")
+		}
+	}
+	if *smsListen != "" {
+		statePath := *smsState
+		if statePath == "" {
+			statePath = filepath.Join(filepath.Dir(*dbPath), "sms-state.json")
+		}
+		sm, err := sms.New(sms.Config{Addr: *smsListen, KeysFile: *smsKeysFile, StatePath: statePath, Keep: *smsKeep, Archive: d.Store(), Logger: logger})
+		if err != nil {
+			logger.Error("sms connector init failed — skipping", "err", err)
+		} else {
+			d.Register(sm)
+			logger.Info("registered connector", "platform", "sms")
 		}
 	}
 	if *gmailOn {
