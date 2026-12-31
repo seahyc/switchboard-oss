@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
+	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 	"github.com/seahyc/switchboard-oss/internal/watch"
@@ -51,6 +52,16 @@ const (
 	// promiseSettle is how long a sent message waits before it is read, so the
 	// session's own record of it (its post) is there first.
 	promiseSettle = time.Minute
+	// promiseThreadEvery is how often an open promise's thread is read from
+	// the platform: live events miss the bot's own replies in a thread.
+	promiseThreadEvery = 5 * time.Minute
+	// promiseThreadFor is how long after its due time a promise's thread is
+	// still read.
+	promiseThreadFor = 3 * 24 * time.Hour
+	// promiseFindMaxAge: an older message reaching the archive (a thread read
+	// from the platform, a backfill) is not read for promises; one found that
+	// late would only wake its owner about the past.
+	promiseFindMaxAge = 24 * time.Hour
 	// promiseRetry is how long the finder waits after any failure.
 	promiseRetry = 2 * time.Minute
 	// promiseStale is how old the oldest unread message may get before the
@@ -279,7 +290,7 @@ func (d *Daemon) findPromises(ctx context.Context, cfg PromiseFind, cursor int64
 // cards), one of the request queue's own posts, a message read already, or one
 // with no owner (no session's post and no fallback).
 func (d *Daemon) findPromise(ctx context.Context, cfg PromiseFind, m event.Message) error {
-	if strings.TrimSpace(m.Text) == "" || m.Kind == event.KindCard {
+	if strings.TrimSpace(m.Text) == "" || m.Kind == event.KindCard || time.Since(m.TS) > promiseFindMaxAge {
 		return nil
 	}
 	if skip, err := d.store.IsBotRequestPost(ctx, m.ID); err != nil || skip {
@@ -406,6 +417,15 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 	}
 	num := func(id string) (int, bool) { n, err := strconv.Atoi(pick(id)); return n, err == nil }
 	day := pick("day")
+	// "Post here by 12:45" read as within minutes or hours: the stated time
+	// counts when it is later today, within a few hours.
+	if h, ok := num("hour"); ok && pick("time") == "clock" && (day == "minutes" || day == "hours") {
+		m, _ := num("minute")
+		y, mo, dd := now.Date()
+		if at := time.Date(y, mo, dd, h, m, 0, 0, now.Location()); at.After(now) && at.Sub(now) <= 6*time.Hour {
+			return at, true
+		}
+	}
 	if mins, ok := num("within"); ok && (day == "minutes" || day == "hours") {
 		return now.Add(time.Duration(mins) * time.Minute), true
 	}
@@ -542,6 +562,30 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 				}
 				made.ThreadID = root.ThreadID
 			}
+		}
+		// The reply that keeps it may be missing from the archive (live events
+		// miss the bot's own replies in a thread), and its message may have been
+		// recalled: the platform's thread tells both, read for a few days.
+		if due, err := time.Parse(time.RFC3339Nano, p.Due); err == nil && now.Before(due.Add(promiseThreadFor)) {
+			platform, _, _ := strings.Cut(p.ChatID, ":")
+			if made.ThreadID != "" {
+				d.readThread(ctx, connectors.BotInboxItem{Platform: platform, ChatID: p.ChatID, ChatType: made.ChatType,
+					ThreadID: made.ThreadID}, promiseThreadEvery)
+			} else if found {
+				d.fillThreadOf(ctx, made) // a thread started under it later
+			}
+			if again, ok, err := d.store.MessageByID(ctx, p.MessageID); err != nil {
+				return err
+			} else if ok {
+				made, found = again, true
+			}
+		}
+		if found && made.Deleted {
+			if err := d.store.EndPromise(ctx, p.ID, store.PromiseDropped, "its message was recalled", now); err != nil {
+				return err
+			}
+			d.log.Info("promise: dropped", "promise", p.ID, "why", "message recalled")
+			continue
 		}
 		if from == 0 {
 			if found {

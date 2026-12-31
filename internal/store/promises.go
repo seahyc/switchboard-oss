@@ -267,12 +267,13 @@ func (s *Store) SentBy(ctx context.Context, senders []string, after int64, limit
 	}
 	args = append(args, after, limit)
 	return s.messageRows(ctx, `SELECT rowid, body FROM messages WHERE sender_id IN (`+marks+`) AND deleted = 0
-		AND kind IN ('text', 'post') AND rowid > ? ORDER BY rowid LIMIT ?`, args...)
+		AND kind IN ('text', 'post', 'edit') AND rowid > ? ORDER BY rowid LIMIT ?`, args...)
 }
 
-// ChatSince are a chat's text messages that reached the archive after seq.
+// ChatSince are a chat's text messages that reached the archive after seq. An
+// edited message is stored as kind edit, with its whole text: the bot edits its posts.
 func (s *Store) ChatSince(ctx context.Context, chatID string, after int64, limit int) ([]event.Message, []int64, error) {
-	return s.messageRows(ctx, `SELECT rowid, body FROM messages WHERE chat_id = ? AND deleted = 0 AND kind IN ('text', 'post')
+	return s.messageRows(ctx, `SELECT rowid, body FROM messages WHERE chat_id = ? AND deleted = 0 AND kind IN ('text', 'post', 'edit')
 		AND rowid > ? ORDER BY rowid LIMIT ?`, chatID, after, limit)
 }
 
