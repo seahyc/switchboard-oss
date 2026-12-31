@@ -191,11 +191,11 @@ session `to` on `to_target` in one step, and the move is recorded. A hold keeps
 its approval, topic, end and answer time; only `title` renames it, if given.
 Ended holds, closed promises, and what `from` has on other targets stay.
 
-The new target then gets, again, each message still waiting for an answer (the
-same wake id as before; its waiting time is not restarted, so a late one is
-still passed to the runtime), and one notice (`kind: "conversation.moved"`, id
-`move-<id>`) listing what is now its own. A runtime that runs a wake id only
-once will not run a waiting message again if the move stays on its own target.
+The new target then gets, again, each message still waiting for an answer (its
+first wake id plus `-moved-<id>`; its waiting time is not restarted, so a late
+one is still passed to the runtime), and one notice (`kind:
+"conversation.moved"`, id `move-<id>`) listing what is now its own. Work never
+moves to the account's own runtime (the promise fallback target).
 A promise the old session was already woken for twice is not woken again until
 it is moved in time; the notice lists it.
 

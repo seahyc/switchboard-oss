@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -60,6 +61,11 @@ func TestMoveASessionsWork(t *testing.T) {
 	}
 	move := store.ConversationMove{Account: convBot, From: "old", FromTarget: "desk", To: "new", ToTarget: "laptop", By: "desk-runtime"}
 
+	d.promiseFallback = "runtime"
+	if _, err := d.ConversationMove(ctx, store.ConversationMove{Account: convBot, From: "old", FromTarget: "desk", To: "new",
+		ToTarget: "runtime"}, "", true); !errors.Is(err, api.ErrMoveToRuntime) {
+		t.Fatalf("moved to the account's runtime: %v", err)
+	}
 	holds, ps, posts, wakes := state()
 	dry, err := d.ConversationMove(ctx, move, "renamed", true)
 	if err != nil {

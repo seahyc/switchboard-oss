@@ -15,6 +15,10 @@ import (
 // ConversationMove implements api.ConversationMoveBackend. The router waits
 // meanwhile, so no message is handed to the old session after it moved.
 func (d *Daemon) ConversationMove(ctx context.Context, m store.ConversationMove, title string, dryRun bool) (store.ConversationMove, error) {
+	// The account's runtime already answers what nobody holds: work never moves to it.
+	if m.ToTarget != m.FromTarget && m.ToTarget == d.promiseFallback {
+		return m, api.ErrMoveToRuntime
+	}
 	// Before anything changes: the wakes below need them.
 	bots, err := d.botSenderIDs(ctx, m.Account)
 	if err != nil {

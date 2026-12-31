@@ -49,6 +49,10 @@ type ConversationMoveBackend interface {
 type subscribersKey struct{}
 
 // runtimeActsAs reports whether target's runtime credential acts as account.
+// ErrMoveToRuntime: the target is the account's own runtime (the fallback),
+// which answers what nobody holds; work is never moved to it.
+var ErrMoveToRuntime = errors.New("work does not move to the account's runtime")
+
 func runtimeActsAs(ctx context.Context, target, account string) bool {
 	subs, _ := ctx.Value(subscribersKey{}).([]Subscriber)
 	return slices.ContainsFunc(subs, func(s Subscriber) bool {
@@ -98,6 +102,10 @@ func (s *Server) handleConversationMove(w http.ResponseWriter, r *http.Request, 
 	}
 	moved, err := be.ConversationMove(r.Context(), store.ConversationMove{Account: b.Account, From: b.From, FromTarget: p.WakeTarget,
 		To: b.To, ToTarget: b.ToTarget, By: p.Name}, b.Title, b.DryRun)
+	if errors.Is(err, ErrMoveToRuntime) {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
 	if err != nil {
 		writeErr(w, botStatus(err), err)
 		return
