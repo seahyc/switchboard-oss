@@ -117,7 +117,9 @@ func (d *Daemon) readThread(ctx context.Context, item connectors.BotInboxItem, g
 		if m.ID == "" || m.ChatID != item.ChatID {
 			continue
 		}
-		if _, found, err := d.store.MessageByID(ctx, m.ID); err != nil || found {
+		// A recall the archive missed is stored too: whoever reads the thread
+		// next, a promise's settler included, then sees it.
+		if old, found, err := d.store.MessageByID(ctx, m.ID); err != nil || (found && (!m.Deleted || old.Deleted)) {
 			continue
 		}
 		if item.ChatType != "" {
