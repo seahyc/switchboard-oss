@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seahyc/switchboard-oss/internal/api"
+	"github.com/seahyc/switchboard-oss/internal/connectors"
 	"github.com/seahyc/switchboard-oss/internal/event"
 	"github.com/seahyc/switchboard-oss/internal/store"
 	"github.com/seahyc/switchboard-oss/internal/watch"
@@ -51,6 +52,9 @@ const (
 	// promiseSettle is how long a sent message waits before it is read, so the
 	// session's own record of it (its post) is there first.
 	promiseSettle = time.Minute
+	// promiseThreadEvery is how often an open promise's thread is read from
+	// the platform: live events miss the bot's own replies in a thread.
+	promiseThreadEvery = 5 * time.Minute
 	// promiseRetry is how long the finder waits after any failure.
 	promiseRetry = 2 * time.Minute
 	// promiseStale is how old the oldest unread message may get before the
@@ -406,6 +410,9 @@ func dueFrom(a map[string]watch.Answer, now time.Time) (time.Time, bool) {
 	}
 	num := func(id string) (int, bool) { n, err := strconv.Atoi(pick(id)); return n, err == nil }
 	day := pick("day")
+	if _, ok := num("hour"); ok && pick("time") == "clock" && (day == "minutes" || day == "hours") {
+		day = "none" // "post here by 12:45": the stated time, not a guessed length
+	}
 	if mins, ok := num("within"); ok && (day == "minutes" || day == "hours") {
 		return now.Add(time.Duration(mins) * time.Minute), true
 	}
@@ -541,6 +548,20 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 					return err
 				}
 				made.ThreadID = root.ThreadID
+			}
+		}
+		// The reply that keeps it may be missing from the archive, and its own
+		// message may have been recalled: the platform's thread tells both.
+		if made.ThreadID != "" {
+			platform, _, _ := strings.Cut(p.ChatID, ":")
+			listed := d.readThread(ctx, connectors.BotInboxItem{Platform: platform, ChatID: p.ChatID, ChatType: made.ChatType,
+				ThreadID: made.ThreadID}, promiseThreadEvery)
+			if i := slices.IndexFunc(listed, func(m event.Message) bool { return m.ID == p.MessageID }); i >= 0 && listed[i].Deleted {
+				if err := d.store.EndPromise(ctx, p.ID, store.PromiseDropped, "its message was recalled", now); err != nil {
+					return err
+				}
+				d.log.Info("promise: dropped", "promise", p.ID, "why", "message recalled")
+				continue
 			}
 		}
 		if from == 0 {

@@ -94,17 +94,23 @@ func (f *threadFills) claim(thread string, gap time.Duration, now time.Time) boo
 // platform: live events miss some replies (another app's, in a group), and a
 // thread without them misleads whoever reads it. Best effort.
 func (d *Daemon) fillThread(ctx context.Context, item connectors.BotInboxItem, gap time.Duration) {
+	d.readThread(ctx, item, gap)
+}
+
+// readThread is fillThread that also answers what the platform listed (nil:
+// not read, because it was read less than gap ago or could not be).
+func (d *Daemon) readThread(ctx context.Context, item connectors.BotInboxItem, gap time.Duration) []event.Message {
 	if item.ThreadID == "" || d.pipe == nil {
-		return
+		return nil
 	}
 	f, ok := d.connectors[item.Platform].(connectors.ThreadFetcher)
 	if !ok || !d.threadFill.claim(item.Platform+":"+item.ThreadID, gap, time.Now()) {
-		return
+		return nil
 	}
 	msgs, err := f.FetchThread(ctx, item.ChatID, item.ThreadID)
 	if err != nil {
 		d.log.Warn("bot thread: platform read failed", "thread", item.ThreadID, "chat", item.ChatID, "err", err)
-		return
+		return nil
 	}
 	stored := 0
 	for _, m := range msgs {
@@ -126,6 +132,7 @@ func (d *Daemon) fillThread(ctx context.Context, item connectors.BotInboxItem, g
 	if stored > 0 {
 		d.log.Info("bot thread: stored messages the archive lacked", "thread", item.ThreadID, "stored", stored)
 	}
+	return msgs
 }
 
 // fillThreadOf completes the archive's copy of the thread a message is in, or
