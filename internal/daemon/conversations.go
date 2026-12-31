@@ -167,17 +167,7 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 		d.log.Info("conversation: reaction handed to its holder", "hold", h.ID, "target", h.Target, "on", m.ReplyTo)
 	}
 	for _, m := range msgs {
-		before, err := d.conversationText(ctx, h, bots)
-		if err != nil {
-			return err
-		}
-		id := fmt.Sprintf("conversation-%d-%s", h.ID, wakeSafe(m.ID))
-		body, err := json.Marshal(api.ConversationWake{ID: id,
-			Kind: api.ConversationWakeKind, Hold: h, Message: conversationMessage(m, bots), Conversation: before})
-		if err != nil {
-			return err
-		}
-		if _, err := d.store.AppendWake(ctx, h.Target, id, "switchboard", body, now); err != nil {
+		if err := d.handOver(ctx, h, m, bots, "", now); err != nil {
 			return err
 		}
 		d.log.Info("conversation: handed to its holder", "hold", h.ID, "target", h.Target, "message", m.ID)
@@ -186,6 +176,23 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 	if passed > 0 {
 		d.log.Info("conversation: no answer in time, passed to the runtime", "hold", h.ID, "messages", passed)
 	}
+	return err
+}
+
+// handOver wakes h's holder with a message that waits for its answer. again
+// marks a second hand-over (after a move), so its wake id differs from the first.
+func (d *Daemon) handOver(ctx context.Context, h store.ConversationHold, m event.Message, bots []string, again string, now time.Time) error {
+	before, err := d.conversationText(ctx, h, bots)
+	if err != nil {
+		return err
+	}
+	id := fmt.Sprintf("conversation-%d-%s%s", h.ID, wakeSafe(m.ID), again)
+	body, err := json.Marshal(api.ConversationWake{ID: id,
+		Kind: api.ConversationWakeKind, Hold: h, Message: conversationMessage(m, bots), Conversation: before})
+	if err != nil {
+		return err
+	}
+	_, err = d.store.AppendWake(ctx, h.Target, id, "switchboard", body, now)
 	return err
 }
 

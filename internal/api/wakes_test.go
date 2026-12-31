@@ -31,7 +31,7 @@ func (b *accountBotBackend) TaskAs(context.Context, string, connectors.BotTaskRe
 	return connectors.BotTaskResult{}, nil
 }
 
-func wakeServer(t *testing.T) *httptest.Server {
+func wakeServer(t *testing.T, more ...string) *httptest.Server {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -43,7 +43,8 @@ func wakeServer(t *testing.T) *httptest.Server {
 		{"name":"chris-runtime","token_sha256":"` + hashOf("rt") + `","scope":{"accounts":[]},"send_as":["lark:ou_bot"],"wake_target":"chris","wake_to":["mamba"]},
 		{"name":"taskctl","token_sha256":"` + hashOf("tc") + `","scope":{"accounts":[]},"wake_to":["chris"],"send_as":["lark:ou_bot"]},
 		{"name":"e2e","token_sha256":"` + hashOf("e2e") + `","scope":{"accounts":[]},"wake_to":["chris","mamba"]},
-		{"name":"lane","token_sha256":"` + hashOf("lane") + `","scope":{"accounts":["*"]}}
+		{"name":"lane","token_sha256":"` + hashOf("lane") + `","scope":{"accounts":["*"]}}` +
+		strings.Join(append([]string{""}, more...), ",") + `
 	]}`))
 	if err != nil {
 		t.Fatal(err)

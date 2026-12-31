@@ -286,7 +286,8 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 		t.Fatalf("not delivered: %+v", p)
 	}
 	moved := got(later.ID)
-	if moved.State != store.PromiseOpen || moved.DueAssumed || moved.Due == later.Due || !strings.Contains(moved.Reason, "moved by lark:om_t") ||
+	// Not "Due differs": on a Thursday the default (next working day) is the Friday it moves to.
+	if moved.State != store.PromiseOpen || moved.DueAssumed || !strings.Contains(moved.Reason, "moved by lark:om_t") ||
 		f.asked["settled: PROMISED: We'll tidy the dashboard later.\n\nLATER MESSAGE:\nMoving the dashboard to Friday instead."] != 1 {
 		t.Fatalf("not moved once: %+v", moved)
 	}

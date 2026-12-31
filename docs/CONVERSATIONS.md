@@ -182,6 +182,27 @@ private. `internal/daemon/promiseeval_test.go` (build tag `promiseeval`) runs
 the finder's own questions over such a set and writes every answer, to check
 a new model or new thresholds before a release.
 
+## Moving a session's work
+
+When a session's work goes to another, say a thread on a new machine,
+`POST /conversations/move` hands over, under one account, everything `from` has
+on the caller's own target: active holds, open promises and posts. They go to
+session `to` on `to_target` in one step, and the move is recorded. A hold keeps
+its approval, topic, end and answer time; only `title` renames it, if given.
+Ended holds, closed promises, and what `from` has on other targets stay.
+
+The new target then gets, again, each message still waiting for an answer (its
+first wake id plus `-moved-<id>`; its waiting time is not restarted, so a late
+one is still passed to the runtime), and one notice (`kind:
+"conversation.moved"`, id `move-<id>`) listing what is now its own. Work never
+moves to the account's own runtime (the promise fallback target).
+A promise the old session was already woken for twice is not woken again until
+it is moved in time; the notice lists it.
+
+`to_target` is the caller's own unless given. Another target must have a runtime
+credential that acts as the account. `dry_run` answers with the same lists and
+changes nothing.
+
 ## Endpoints
 
 A credential needs `send_as` for the account; holding also needs `wake_target`,
@@ -197,6 +218,7 @@ where the messages go ([SUBSCRIBERS.md](SUBSCRIBERS.md)).
 | `POST /conversations/promises` | `{account, session, what, due, chat_id?, message_id?, root_id?, by?, to?, source?}`. `message_id` or `source` is required; `chat_id` and `message_id` go together. `due` is an RFC 3339 time within a year. The same open promise from the same message and session is recorded once. Answers `{promise}`. |
 | `GET /conversations/promises?account=&all=1` | open promises, soonest due first (every state with `all=1`). Readers and the administrator may call it as well. |
 | `POST /conversations/promises/update` | `{id, reason}` with `due` (move it) or `state`: `done` or `dropped`. |
+| `POST /conversations/move` | `{account, from, to, to_target?, title?, dry_run?}`: moves a session's work. Needs `wake_target`. Answers `{dry_run, holds, promises, posts, waiting, move}`; `move` is 0 for a dry run or when there was nothing. |
 | `GET /conversations/route?account=&message_id=` | `{held?, state?, later?}`: who answers a message now. `state` is `waiting` with `held`, else `answered`, `passed` or absent. `later` lists what the bot and its owner have said in the message's thread since (`[{id, by: "bot"\|"owner", ts}]`), so that a runtime waiting to answer can see it is settled; the thread is read from the platform for it, at most every 5 minutes. With `&link=1`, `link` opens the message in the platform's own app. |
 
 Switchboard records the approval; it does not judge it. Whether a session may

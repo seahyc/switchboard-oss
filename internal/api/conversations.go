@@ -25,6 +25,7 @@ import (
 //	POST /conversations/turn                what became of one message: answered or passed
 //	GET  /conversations                     active holds and recent posts
 //	GET  /conversations/route               who answers a message now
+//	POST /conversations/move                a session's work goes to another (move.go)
 //
 // A credential needs send_as for the account; holding also needs wake_target,
 // where the conversation's messages go.
@@ -131,7 +132,8 @@ func conversationPath(r *http.Request) bool {
 		return p == "/conversations" || p == "/conversations/route" || p == "/conversations/promises"
 	case http.MethodPost:
 		return p == "/conversations/posts" || p == "/conversations/holds" || p == "/conversations/release" || p == "/conversations/turn" ||
-			p == "/conversations/promises" || p == "/conversations/promises/update" || p == "/conversations/promises/skip"
+			p == "/conversations/promises" || p == "/conversations/promises/update" || p == "/conversations/promises/skip" ||
+			p == "/conversations/move"
 	}
 	return false
 }
@@ -143,6 +145,7 @@ func (s *Server) conversationRoutes() {
 	s.mux.HandleFunc("POST /conversations/holds", s.conversations(s.handleConversationHold))
 	s.mux.HandleFunc("POST /conversations/release", s.conversations(s.handleConversationRelease))
 	s.mux.HandleFunc("POST /conversations/turn", s.conversations(s.handleConversationTurn))
+	s.mux.HandleFunc("POST /conversations/move", s.conversations(s.handleConversationMove))
 }
 
 func (s *Server) conversations(h func(http.ResponseWriter, *http.Request, ConversationBackend)) http.HandlerFunc {
