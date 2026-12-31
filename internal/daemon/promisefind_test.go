@@ -162,10 +162,14 @@ func (f *fakePromiseJudge) ask(_ context.Context, _, _ string, _ watch.Recipe, v
 			out[id] = watch.Answer{Choice: map[bool]string{true: "clock", false: "none"}[has(subject, "tomorrow", "besok")], Confidence: 0.9}
 		case id == "hour":
 			out[id] = watch.Answer{Choice: "9", Confidence: 0.9}
+		case id == "same": // a general all-clear for other changes is another thing
+			_, later, _ := strings.Cut(text, "LATER MESSAGE:")
+			out[id] = watch.Answer{P: map[bool]float64{true: 0.1, false: 0.95}[has(later, "all clear for")]}
 		case id == "settled":
 			what := "none"
 			switch {
-			case has(text, "done:") && has(subject, "ringkasan"):
+			case has(text, "done:") && has(subject, "ringkasan"), has(text, "all clear") && has(subject, "batch"),
+				has(text, "alert change") && has(subject, "alert"):
 				what = "delivered"
 			case has(text, "moving the dashboard to friday") && has(subject, "dashboard"):
 				what = "moved"
@@ -288,7 +292,7 @@ func TestPromisesFoundAndSettled(t *testing.T) {
 	moved := got(later.ID)
 	// Not "Due differs": on a Thursday the default (next working day) is the Friday it moves to.
 	if moved.State != store.PromiseOpen || moved.DueAssumed || !strings.Contains(moved.Reason, "moved by lark:om_t") ||
-		f.asked["settled: PROMISED: We'll tidy the dashboard later.\n\nLATER MESSAGE:\nMoving the dashboard to Friday instead."] != 1 {
+		f.asked["settled: PROMISE MESSAGE:\nWe'll tidy the dashboard later.\n\nPROMISED: We'll tidy the dashboard later.\n\nLATER MESSAGE:\nMoving the dashboard to Friday instead."] != 1 {
 		t.Fatalf("not moved once: %+v", moved)
 	}
 	send("om_u", "ou_bot", event.KindText, "The dashboard is not needed any more.", start.Add(4*time.Minute))

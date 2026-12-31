@@ -168,6 +168,31 @@ var settledQuestion = watch.Question{
 	},
 }
 
+// sameQuestion and sameCriteria: whether the later message is about the very
+// item the promise is about, not another one in the same thread.
+const sameQuestion = "The text has PROMISE MESSAGE (the whole message the promise was made in), PROMISED (the promise itself) and " +
+	"LATER MESSAGE. Is the later message about the same specific thing the promise is about: the same merge request, release, job, " +
+	"batch, alert, check or question?"
+
+var sameCriteria = &watch.Criteria{
+	True: "The same thing: it names or links the same merge request, service, job, batch or question, or plainly continues that one item.",
+	False: "Another thing, even in the same thread or topic: a different merge request, release or service, another batch or job, " +
+		"a general all-clear for other changes, or it is unclear which item it is about.",
+}
+
+// mergeRequestRef finds merge request numbers: a link (…/merge_requests/306)
+// or a short reference (!306).
+var mergeRequestRef = regexp.MustCompile(`merge_requests/(\d+)|(?:^|[\s(,])!(\d+)\b`)
+
+// mergeRequests are the merge request numbers text names.
+func mergeRequests(text string) []string {
+	var out []string
+	for _, m := range mergeRequestRef.FindAllStringSubmatch(text, -1) {
+		out = append(out, m[1]+m[2])
+	}
+	return out
+}
+
 // waitsQuestion and waitsCriteria tell an offer from a promise: a sentence
 // that commits only once the person addressed acts first is not one.
 const waitsQuestion = "This sentence is from the message in `event.text`, sent by the bot account. Does what it offers happen only after " +
@@ -608,7 +633,7 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 				checked = seqs[i]
 				continue
 			}
-			if closed, err = d.settlePromise(ctx, cfg, p, m, now); err != nil {
+			if closed, err = d.settlePromise(ctx, cfg, p, made, m, now); err != nil {
 				stuck = cmp.Or(stuck, fmt.Errorf("promise %d, message %s: %w", p.ID, m.ID, err))
 				break // asked again next time
 			}
@@ -626,17 +651,28 @@ func (d *Daemon) settlePromises(ctx context.Context, cfg PromiseFind, now time.T
 	return stuck
 }
 
-// settlePromise asks what m does to p and acts on a sure answer; closed is
-// true when p ended (done or dropped). A moved promise stays open, due anew.
-func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Promise, m event.Message, now time.Time) (bool, error) {
-	text := clipText("PROMISED: "+p.What+"\n\nLATER MESSAGE:\n"+m.Text, 4000)
-	a, err := d.ask(ctx, cfg, map[string]any{"source": m.Platform, "kind": "message", "subject": p.What, "text": text,
-		"actor": map[string]any{"name": m.Sender.DisplayName, "id": m.Sender.PlatformUserID}}, map[string]watch.Question{"settled": settledQuestion})
+// settlePromise asks what m does to p, made in message made, and acts on a
+// sure answer; closed is true when p ended (done or dropped). A moved promise
+// stays open, due anew. A thread can carry many releases, so m must be about
+// the same thing: not when the two name merge requests and none is shared, and
+// only when the judge is sure it is the same item.
+func (d *Daemon) settlePromise(ctx context.Context, cfg PromiseFind, p store.Promise, made, m event.Message, now time.Time) (bool, error) {
+	if ours, later := mergeRequests(made.Text+" "+p.What), mergeRequests(m.Text); len(ours) > 0 && len(later) > 0 &&
+		!slices.ContainsFunc(later, func(n string) bool { return slices.Contains(ours, n) }) {
+		return false, nil
+	}
+	text := "PROMISED: " + p.What + "\n\nLATER MESSAGE:\n" + m.Text
+	if strings.TrimSpace(made.Text) != "" {
+		text = "PROMISE MESSAGE:\n" + clipText(made.Text, 2000) + "\n\n" + text
+	}
+	a, err := d.ask(ctx, cfg, map[string]any{"source": m.Platform, "kind": "message", "subject": p.What, "text": clipText(text, 4000),
+		"actor": map[string]any{"name": m.Sender.DisplayName, "id": m.Sender.PlatformUserID}},
+		map[string]watch.Question{"settled": settledQuestion, "same": {Instructions: sameQuestion, Criteria: sameCriteria}})
 	if err != nil {
 		return false, err
 	}
 	what, sure := a["settled"].Choice, a["settled"].Probs[a["settled"].Choice]
-	if sure < settledYes || what == "none" {
+	if sure < settledYes || what == "none" || a["same"].P < settledYes {
 		return false, nil
 	}
 	reason := fmt.Sprintf("%s by %s (judge %.2f)", what, m.ID, sure)
