@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -144,6 +145,9 @@ func SecureHandler(next http.Handler, policy Policy) http.Handler {
 					// to a runtime, which must reach it as they were written, and its
 					// own watchers, models and context (ownConfigPath).
 					h = redacted(next)
+				}
+				if r.URL.Path == "/conversations/move" {
+					r = r.WithContext(context.WithValue(r.Context(), subscribersKey{}, policy.Subscribers))
 				}
 				serveScoped(w, r, h, sub)
 				return

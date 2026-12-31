@@ -69,6 +69,19 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
     PRIMARY KEY (hold_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_conversation_turns_message ON conversation_turns(message_id);
+CREATE TABLE IF NOT EXISTS conversation_moves (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    at           TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    from_session TEXT NOT NULL,
+    from_target  TEXT NOT NULL,
+    to_session   TEXT NOT NULL,
+    to_target    TEXT NOT NULL,
+    by           TEXT NOT NULL,
+    holds        TEXT NOT NULL,
+    promises     TEXT NOT NULL,
+    posts        INTEGER NOT NULL
+);
 `
 
 // States of a message in a held conversation.
