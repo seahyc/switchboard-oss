@@ -185,3 +185,67 @@ func TestDueFromPrefersAStatedClockTime(t *testing.T) {
 		}
 	}
 }
+
+// A thread that carries many releases: an all-clear for another merge request,
+// or for other changes, does not keep a promise about one; a reply about the
+// same thing does. The judge sees the whole message the promise was made in.
+func TestPromiseKeptOnlyByTheSameSubject(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	ctx := context.Background()
+	f := &fakePromiseJudge{asked: map[string]int{}}
+	d.promiseJudge = f.ask
+	cfg := PromiseFind{Account: "lark:ou_bot", Subscriber: "chris", Zone: time.UTC}
+	now := time.Now().UTC()
+	send := func(id, text string, at time.Duration) {
+		m := event.Message{Platform: event.PlatformLark, AccountID: "lark:ou_yc", ChatID: "lark:oc_rel", ChatType: event.ChatGroup,
+			Sender: event.Sender{PlatformUserID: "ou_bot"}, TS: now.Add(-time.Hour + at), Kind: event.KindText, Text: text,
+			ThreadID: "omt_rel", Source: event.SourceLive, Raw: json.RawMessage(`{}`)}
+		m.SetID(id)
+		if _, err := d.pipe.Ingest(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(message, what string) store.Promise {
+		p, err := d.store.AddPromise(ctx, store.Promise{Account: cfg.Account, ChatID: "lark:oc_rel", MessageID: message,
+			Target: "t3", Session: "t3:lead", What: what}, now.Add(time.Hour), now.Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	send("om_push", "Coming up in the push service: https://git.example/push/-/merge_requests/306. Merging it deploys "+
+		"between batches. I'll post here once the 15:30 batch is checked.", 0)
+	push := add("lark:om_push", "I'll post here once the 15:30 batch is checked.")
+	send("om_db", "The second burst waited for the database, busy with reports. We'll post here if anything changes on the API side.", time.Second)
+	db := add("lark:om_db", "Post in the release thread if the API side changes for the database waits.")
+	send("om_alert", "So the batch wasn't affected. I'll change the feed alert to fire only when lag overlaps the read window.", 2*time.Second)
+	alert := add("lark:om_alert", "I'll change the feed alert to fire only when lag overlaps the read window.")
+
+	send("om_other_mr", "All clear for https://git.example/crm/-/merge_requests/1205. Live since 15:14, watched to 15:45, no errors.", time.Minute)
+	send("om_other", "All clear for other changes: the API is live with !8362 and !8365, no restarts, errors at the usual level.", 2*time.Minute)
+	send("om_kept", "The alert change is live: you now get a card only when the feed is late while a batch is being built.", 3*time.Minute)
+	if err := d.settlePromises(ctx, cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	state := func(p store.Promise) store.Promise { got, _, _ := d.store.PromiseByID(ctx, p.ID); return got }
+	if got := state(push); got.State != store.PromiseOpen {
+		t.Errorf("kept by an all-clear for another merge request: %+v", got)
+	}
+	if got := state(db); got.State != store.PromiseOpen {
+		t.Errorf("kept by an all-clear for other changes: %+v", got)
+	}
+	if got := state(alert); got.State != store.PromiseDone || !strings.Contains(got.Reason, "lark:om_kept") {
+		t.Errorf("the same subject did not keep it: %+v", got)
+	}
+	for k := range f.asked {
+		if strings.HasPrefix(k, "settled: ") && strings.Contains(k, "merge_requests/1205") && strings.Contains(k, "merge_requests/306") {
+			t.Errorf("asked although the merge requests differ: %s", k)
+		}
+		if strings.HasPrefix(k, "settled: ") && strings.Contains(k, "PROMISED: I'll change the feed alert") && !strings.Contains(k, "PROMISE MESSAGE:\nSo the batch") {
+			t.Errorf("the judge did not see the whole promise message: %s", k)
+		}
+	}
+	if got := mergeRequests("see !306, https://git.example/a/-/merge_requests/12 and x!9"); strings.Join(got, ",") != "306,12" {
+		t.Errorf("merge requests: %v", got)
+	}
+}
