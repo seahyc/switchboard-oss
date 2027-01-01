@@ -85,6 +85,9 @@ type Connector struct {
 	botThreadSeen botThreadBook
 	// botChatTypes caches chat types looked up for card taps (botChatType).
 	botChatTypes map[string]string
+	// members caches group member lists, which turn names into mentions (botmentions.go).
+	membersMu sync.Mutex
+	members   map[string]memberList
 	// enricher is the memoized contact enricher (shared cache across the projector
 	// adapter and ChatMetadata so repeated open_ids are fetched once).
 	enricher *Enricher

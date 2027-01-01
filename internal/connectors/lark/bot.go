@@ -446,7 +446,8 @@ func readableText(text string, mentions []*larkim.MentionEvent, botID, botName s
 
 // BotSend implements connectors.BotMessenger: sends as the app's bot (tenant
 // token), as Markdown in a post message unless Plain is set. Markdown Lark
-// refuses is sent again as plain text.
+// refuses is sent again as plain text. In a group, "@Full Name" of a member
+// is sent as a real mention.
 func (c *Connector) BotSend(ctx context.Context, req connectors.BotSendRequest) (connectors.BotSent, error) {
 	if !strings.HasPrefix(req.ChatID, event.PlatformLark+":") {
 		return connectors.BotSent{}, fmt.Errorf("lark bot send: chat %q is not a lark chat", req.ChatID)
@@ -461,6 +462,7 @@ func (c *Connector) BotSend(ctx context.Context, req connectors.BotSendRequest) 
 		}
 		return connectors.BotSent{SentID: id, Format: "card"}, nil
 	}
+	req.Text = c.withMentions(ctx, stripPrefix(req.ChatID), req.Text)
 	if !req.Plain {
 		id, err := c.botSendOnce(ctx, req, "post", postContent(req.Text), dedupeKey(req.Key, "md"))
 		if err == nil {
