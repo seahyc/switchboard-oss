@@ -119,7 +119,8 @@ func setup(t *testing.T, notes ...Note) (*fakeGranola, *Connector) {
 	if err := os.WriteFile(key, []byte("grn_test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := New(Config{BaseURL: srv.URL, TokenFile: key, Owner: "Owner@Example.com", StatePath: filepath.Join(dir, "state.json")})
+	c, err := New(Config{BaseURL: srv.URL, TokenFile: key, Owner: "Owner@Example.com", StatePath: filepath.Join(dir, "state.json"),
+		Lookback: 50 * 365 * 24 * time.Hour}) // the notes have fixed dates
 	if err != nil {
 		t.Fatal(err)
 	}
