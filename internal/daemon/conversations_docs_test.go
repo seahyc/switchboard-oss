@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -138,5 +139,51 @@ func TestReactionToAHeldPost(t *testing.T) {
 	}
 	if r := route(t, d, "om_post:rx:ou_ann:THUMBSUP:1"); r.State != "" {
 		t.Fatalf("a reaction waits: %+v", r)
+	}
+}
+
+// react ingests by's emoji on lark:om_post, as seen by the bot, at ts.
+func react(t *testing.T, d *Daemon, by, emoji string, ts time.Time) {
+	t.Helper()
+	m := event.Message{Platform: event.PlatformLark, AccountID: convBot, Sender: event.Sender{PlatformUserID: by},
+		TS: ts, Kind: event.KindReaction, ReplyTo: "lark:om_post", Reactions: []event.Reaction{{Emoji: emoji, By: by}},
+		Source: event.SourceLive, Raw: json.RawMessage(`{}`)}
+	m.SetID(fmt.Sprintf("om_post:rx:%s:%s:%d", by, emoji, ts.UnixNano()))
+	if _, err := d.pipe.Ingest(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A reaction to a post nobody holds goes to the session that posted: once, and no backlog.
+func TestReactionToAPostWithoutAHold(t *testing.T) {
+	d, _ := accountBotDaemon(t)
+	if err := d.ConversationPost(context.Background(), store.ConversationPost{Account: convBot, ChatID: "lark:oc_group",
+		MessageID: "lark:om_post", Target: "desk", Session: "s1", Title: "the thread"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	react(t, d, "ou_ann", "SMILE", now)
+	if got := wakesOf(t, d); len(got) != 0 {
+		t.Fatalf("the backlog was told: %+v", got)
+	}
+	react(t, d, "ou_ann", "OK", now)
+	react(t, d, "", "OK", now)                             // the bot's own carries no sender
+	react(t, d, "ou_old", "OK", now.Add(-2*reactionFresh)) // arrived too late
+	react(t, d, "ou_ann", "OK", now.Add(2*time.Second))    // taken off and put back
+	got := wakesOf(t, d)
+	if len(got) != 1 || got[0].Kind != api.ConversationReactionKind || got[0].Hold.ID != 0 || got[0].Message.SenderID != "ou_ann" ||
+		got[0].Post == nil || got[0].Post.Session != "s1" || got[0].Post.MessageID != "lark:om_post" {
+		t.Fatalf("wakes = %+v", got)
+	}
+	react(t, d, "ou_ann", "OK", now.Add(3*time.Second))
+	react(t, d, "ou_bob", "THUMBSDOWN", now.Add(3*time.Second))
+	if got = wakesOf(t, d); len(got) != 2 || got[1].Message.Emoji != "THUMBSDOWN" {
+		t.Fatalf("wakes = %+v", got)
+	}
+	// Once held, by another session, the holder hears of it and the poster does not.
+	hold(t, d, "", "s2")
+	react(t, d, "ou_eve", "OK", time.Now())
+	if got = wakesOf(t, d); len(got) != 3 || got[2].Hold.Session != "s2" || got[2].Post == nil || got[2].Post.Session != "s1" {
+		t.Fatalf("wakes = %+v", got)
 	}
 }

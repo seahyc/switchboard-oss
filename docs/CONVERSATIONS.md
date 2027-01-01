@@ -25,9 +25,12 @@ same on every platform with a bot account.
 - **Release.** The holder gives the conversation back, with a note. A hold also
   ends by itself.
 
-- **Reactions.** An emoji reaction to a post in the held conversation (posted by any session) goes to the holder as a
-  wake of kind `conversation.reaction`. It has no turn: nobody waits for an
-  answer to a reaction, so nothing is passed.
+- **Reactions.** An emoji reaction to a post goes, as a wake of kind
+  `conversation.reaction`, to whoever holds the conversation, and without a hold
+  to the session that posted (the wake's `hold.id` is 0; `post` names the post,
+  with its text). It has no turn: nobody waits for an answer to a reaction, so
+  nothing is passed. The same person's same emoji on a post is told once, a
+  removed one never, nor one on a post older than 14 days.
 
 A post never takes a conversation. Without a hold, the runtime answers, as it
 would with no other agent about.

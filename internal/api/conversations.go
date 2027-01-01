@@ -61,13 +61,22 @@ type ConversationMessage struct {
 	Emoji string `json:"emoji,omitempty"`
 }
 
-// ConversationWake is the wake a holder's target gets for each message.
+// ConversationWake is the wake a holder's target gets for each message. A
+// reaction's also names the post it is on; without a hold (its id 0) it goes to
+// the session that posted.
 type ConversationWake struct {
 	ID           string                 `json:"id"`
 	Kind         string                 `json:"kind"`
 	Hold         store.ConversationHold `json:"hold"`
 	Message      ConversationMessage    `json:"message"`
 	Conversation []ConversationMessage  `json:"conversation"`
+	Post         *ReactedPost           `json:"post,omitempty"`
+}
+
+// ReactedPost is the post a reaction is on, with its text when it is archived.
+type ReactedPost struct {
+	store.ConversationPost
+	Text string `json:"text,omitempty"`
 }
 
 // ConversationHeld answers a hold: the hold, and the conversation so far.
