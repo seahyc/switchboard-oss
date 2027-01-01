@@ -21,6 +21,7 @@ Every flag below can also be set in the environment as `SWITCHBOARD_<FLAG>` (see
 | Instagram / Messenger | `-meta -meta-token-file PATH` | Requires a separately operated Matrix homeserver and mautrix-meta bridge. It is not bundled or configured as a standalone integration. |
 | Instagram browser | `-ig-browser -ig-session-file PATH -ig-proxy HOST:PORT -ig-expected-egress IP` | Read-only, experimental session-based browsing. Requires exported session data and a proxy whose egress matches the configured address. No session or proxy is supplied. |
 | X browser | `-x-browser -x-session-file PATH -x-proxy HOST:PORT -x-expected-egress IP` | Read-only, experimental session-based browsing. Requires exported session data and a proxy whose egress matches the configured address. No session or proxy is supplied. |
+| Text messages (SMS) | `-sms-listen 127.0.0.1:PORT -sms-keys-file PATH` | The phone posts its texts. Read-only, and meant for a daemon of its own. See [Text messages](SMS.md). |
 
 The documented standalone starter is [WhatsApp](SELF_HOSTING.md#connect-whatsapp). Add these exact Slack flags to the same `switchboardd` invocation as the database, API token, and media-root flags:
 
