@@ -531,9 +531,10 @@ func (s *Store) NewPostReactions(ctx context.Context, since, now time.Time) ([]P
 	if head <= from {
 		return nil, head, nil
 	}
+	// CROSS JOIN: the few new feed rows first, not every reaction there is.
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT DISTINCT m.id, p.message_id, p.account, p.chat_id, p.root_id, p.target, p.session, p.title, p.about, p.at
-		 FROM event_feed f JOIN messages m ON m.id = f.event_id
+		 FROM event_feed f CROSS JOIN messages m ON m.id = f.event_id
 		 JOIN conversation_posts p ON p.message_id = m.reply_to AND p.account = f.account_id
 		 WHERE f.seq > ? AND f.seq <= ? AND m.kind = 'reaction' AND m.sender_id != '' AND p.session != '' AND p.at >= ?
 		 ORDER BY m.ts`, from, head, stamp(since))
