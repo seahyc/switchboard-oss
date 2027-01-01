@@ -130,6 +130,13 @@ func (s *Store) AppendWake(ctx context.Context, target, id, producer string, eve
 	return seq, nil
 }
 
+// WakeKnown says whether target was sent a wake with this id in the last WakeKeep.
+func (s *Store) WakeKnown(ctx context.Context, target, id string) (bool, error) {
+	var known bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM wakes WHERE target = ? AND id = ?)`, target, id).Scan(&known)
+	return known, err
+}
+
 // WakeHead is the highest seq of target's wakes (0 for none).
 func (s *Store) WakeHead(ctx context.Context, target string) (int64, error) {
 	var head int64

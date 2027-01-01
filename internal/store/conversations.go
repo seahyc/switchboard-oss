@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS conversation_holds (
     note           TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_conversation_holds_chat ON conversation_holds(account, chat_id, released_at);
+CREATE TABLE IF NOT EXISTS conversation_cursor (
+    name TEXT PRIMARY KEY,
+    seq  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS conversation_turns (
     hold_id    INTEGER NOT NULL,
     message_id TEXT NOT NULL,
@@ -497,6 +501,89 @@ func (s *Store) Unread(ctx context.Context, h ConversationHold, messageID string
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM event_feed WHERE event_id = ? AND account_id IN (`+marks+`) AND seq > ?)`,
 		append(append([]any{messageID}, args...), h.feedSeq)...).Scan(&n)
 	return n > 0, err
+}
+
+// PostReaction is a reaction to a session's post that no hold covers.
+type PostReaction struct {
+	Post     ConversationPost
+	Reaction event.Message
+}
+
+const postReactionCursor = "post-reactions"
+
+// NewPostReactions returns the reactions, since the last SeenPostReactions, to
+// posts a session made after since in a conversation nobody held when the
+// reaction came (a held one's go with its hold, NewHeldMessages), and how far
+// it read. Like there, only what the account itself saw counts, and never what
+// carries no sender (the account's own). The first call starts at the feed's
+// end: a backlog is not news.
+func (s *Store) NewPostReactions(ctx context.Context, since, now time.Time) ([]PostReaction, int64, error) {
+	var head, from int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM event_feed`).Scan(&head); err != nil {
+		return nil, 0, err
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO conversation_cursor(name, seq) VALUES (?, ?)`, postReactionCursor, head); err != nil {
+		return nil, 0, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT seq FROM conversation_cursor WHERE name = ?`, postReactionCursor).Scan(&from); err != nil {
+		return nil, 0, err
+	}
+	if head <= from {
+		return nil, head, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT DISTINCT m.id, p.message_id, p.account, p.chat_id, p.root_id, p.target, p.session, p.title, p.about, p.at
+		 FROM event_feed f JOIN messages m ON m.id = f.event_id
+		 JOIN conversation_posts p ON p.message_id = m.reply_to AND p.account = f.account_id
+		 WHERE f.seq > ? AND f.seq <= ? AND m.kind = 'reaction' AND m.sender_id != '' AND p.session != '' AND p.at >= ?
+		 ORDER BY m.ts`, from, head, stamp(since))
+	if err != nil {
+		return nil, 0, fmt.Errorf("post reactions: %w", err)
+	}
+	var ids []string
+	var posts []ConversationPost
+	for rows.Next() {
+		var id string
+		var p ConversationPost
+		if err := rows.Scan(&id, &p.MessageID, &p.Account, &p.ChatID, &p.RootID, &p.Target, &p.Session, &p.Title, &p.About, &p.At); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		ids, posts = append(ids, id), append(posts, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	var out []PostReaction
+	for i, id := range ids {
+		m, ok, err := s.MessageByID(ctx, id)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			continue
+		}
+		at := m
+		at.ChatID = posts[i].ChatID // Lark does not say a reaction's chat
+		h, held, err := s.HoldOver(ctx, posts[i].Account, at, now)
+		if err != nil {
+			return nil, 0, err
+		}
+		if held {
+			if opened, err := time.Parse(time.RFC3339Nano, h.Since); err != nil || !m.TS.Before(opened) {
+				continue
+			}
+		}
+		out = append(out, PostReaction{Post: posts[i], Reaction: m})
+	}
+	return out, head, nil
+}
+
+// SeenPostReactions remembers how far NewPostReactions' reactions were handed over.
+func (s *Store) SeenPostReactions(ctx context.Context, seq int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE conversation_cursor SET seq = MAX(seq, ?) WHERE name = ?`, seq, postReactionCursor)
+	return err
 }
 
 // HoldOver returns the active hold m falls under. A thread's own hold comes

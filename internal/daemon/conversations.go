@@ -142,6 +142,9 @@ func (d *Daemon) routeConversations(ctx context.Context, now time.Time) error {
 			errs = append(errs, fmt.Errorf("hold %d: %w", h.ID, err))
 		}
 	}
+	if err := d.routePostReactions(ctx, now); err != nil {
+		errs = append(errs, fmt.Errorf("reactions to posts: %w", err))
+	}
 	return errors.Join(errs...)
 }
 
@@ -155,16 +158,16 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 		return err
 	}
 	for _, m := range reactions {
-		id := fmt.Sprintf("conversation-%d-%s", h.ID, wakeSafe(m.ID))
-		body, err := json.Marshal(api.ConversationWake{ID: id, Kind: api.ConversationReactionKind, Hold: h,
-			Message: conversationMessage(m, bots)})
+		post, ok, err := d.store.PostUnder(ctx, h.Account, event.Message{ChatID: h.ChatID, ReplyTo: m.ReplyTo})
 		if err != nil {
 			return err
 		}
-		if _, err := d.store.AppendWake(ctx, h.Target, id, "switchboard", body, now); err != nil {
+		if !ok {
+			continue
+		}
+		if err := d.handReaction(ctx, h, post, m, bots, now); err != nil {
 			return err
 		}
-		d.log.Info("conversation: reaction handed to its holder", "hold", h.ID, "target", h.Target, "on", m.ReplyTo)
 	}
 	for _, m := range msgs {
 		if err := d.handOver(ctx, h, m, bots, "", now); err != nil {
@@ -177,6 +180,61 @@ func (d *Daemon) routeHold(ctx context.Context, h store.ConversationHold, now ti
 		d.log.Info("conversation: no answer in time, passed to the runtime", "hold", h.ID, "messages", passed)
 	}
 	return err
+}
+
+// reactionFresh is how late a reaction may arrive and still be news.
+const reactionFresh = 24 * time.Hour
+
+// routePostReactions hands the reactions no hold covers to the sessions that
+// posted: a thumbs-up is often the whole answer to what a post asked.
+func (d *Daemon) routePostReactions(ctx context.Context, now time.Time) error {
+	found, seq, err := d.store.NewPostReactions(ctx, now.AddDate(0, 0, -pollPostDays), now)
+	if err != nil {
+		return err
+	}
+	for _, f := range found {
+		bots, err := d.botSenderIDs(ctx, f.Post.Account)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(bots, f.Reaction.Sender.PlatformUserID) || f.Reaction.TS.Before(now.Add(-reactionFresh)) {
+			continue
+		}
+		if err := d.handReaction(ctx, store.ConversationHold{}, f.Post, f.Reaction, bots, now); err != nil {
+			return err
+		}
+	}
+	return d.store.SeenPostReactions(ctx, seq)
+}
+
+// handReaction wakes h's holder, or the poster without one (a zero h). Its
+// wake is named for who reacted how to what, so taking an emoji off and
+// putting it back is not told twice.
+func (d *Daemon) handReaction(ctx context.Context, h store.ConversationHold, post store.ConversationPost, m event.Message, bots []string, now time.Time) error {
+	said := conversationMessage(m, bots)
+	target := h.Target
+	if h.ID == 0 {
+		target = post.Target
+	}
+	id := "reaction-" + wakeSafe(m.ReplyTo+":"+said.SenderID+":"+said.Emoji)
+	if known, err := d.store.WakeKnown(ctx, target, id); err != nil || known {
+		return err
+	}
+	on := &api.ReactedPost{ConversationPost: post}
+	if sent, ok, err := d.store.MessageByID(ctx, m.ReplyTo); err != nil {
+		return err
+	} else if ok {
+		on.Text = conversationMessage(sent, bots).Text
+	}
+	body, err := json.Marshal(api.ConversationWake{ID: id, Kind: api.ConversationReactionKind, Hold: h, Message: said, Post: on})
+	if err != nil {
+		return err
+	}
+	if _, err := d.store.AppendWake(ctx, target, id, "switchboard", body, now); err != nil {
+		return err
+	}
+	d.log.Info("conversation: reaction handed over", "hold", h.ID, "target", target, "on", m.ReplyTo)
+	return nil
 }
 
 // handOver wakes h's holder with a message that waits for its answer. again
